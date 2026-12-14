@@ -2,6 +2,7 @@
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from math import isfinite
 
 
 @dataclass(frozen=True)
@@ -42,26 +43,112 @@ class NativePocaSettings:
     network_settings: object
 
     @classmethod
-    def from_trainer_settings(cls, settings):
-        """Copy the supported POCA values across the legacy config boundary."""
-        hyperparameters = settings.hyperparameters
+    def from_document(cls, document):
+        """Build native round settings from the supported Bees YAML contract."""
+        from mlagents.trainers.settings import (
+            NetworkSettings, RewardSignalSettings, ScheduleType, strict_to_cls,
+        )
+
+        if not isinstance(document, dict):
+            raise ValueError("native learner configuration must be a mapping")
+        behaviors = document.get("behaviors")
+        if not isinstance(behaviors, dict):
+            raise ValueError("native learner configuration has no behavior mapping")
+        behavior = behaviors.get("BeesRL1v1")
+        if not isinstance(behavior, dict) or behavior.get("trainer_type", "ppo") != "poca":
+            raise ValueError("native learner requires a POCA behavior configuration")
+        if behavior.get("init_path") is not None or behavior.get("behavioral_cloning") is not None:
+            raise ValueError("native learner does not accept trainer-side initialization or cloning")
+
+        network = behavior.get("network_settings")
+        if not isinstance(network, dict) or (
+            network.get("normalize") is not True or
+            network.get("hidden_units") != 128 or
+            network.get("num_layers") != 3 or
+            network.get("memory") is not None
+        ):
+            raise ValueError("native learner requires the normalized feed-forward v26 network")
+        try:
+            network_settings = strict_to_cls(network, NetworkSettings)
+        except Exception as error:
+            raise ValueError("native v26 network settings are invalid") from error
+
+        values = behavior.get("hyperparameters")
+        if not isinstance(values, dict):
+            raise ValueError("native POCA hyperparameters must be a mapping")
+        if set(values).difference({
+            "batch_size", "buffer_size", "learning_rate", "learning_rate_schedule",
+            "beta", "beta_schedule", "epsilon", "epsilon_schedule", "lambd", "num_epoch",
+        }):
+            raise ValueError("native POCA configuration contains unsupported hyperparameters")
+        defaults = {
+            "batch_size": 1024,
+            "buffer_size": 10240,
+            "learning_rate": 3.0e-4,
+            "learning_rate_schedule": "linear",
+            "beta": 5.0e-3,
+            "beta_schedule": "linear",
+            "epsilon": 0.2,
+            "epsilon_schedule": "linear",
+            "lambd": 0.95,
+            "num_epoch": 3,
+        }
+        values = dict(values)
+        learning_rate_schedule = values.get(
+            "learning_rate_schedule", defaults["learning_rate_schedule"],
+        )
+        values.setdefault("learning_rate_schedule", learning_rate_schedule)
+        values.setdefault("beta_schedule", learning_rate_schedule)
+        values.setdefault("epsilon_schedule", learning_rate_schedule)
+        values = {name: values.get(name, default)
+                  for name, default in defaults.items()}
+        numeric = ("learning_rate", "beta", "epsilon", "lambd")
+        if any(type(values[name]) not in (int, float) or
+               not isfinite(values[name]) for name in numeric):
+            raise ValueError("native POCA numeric hyperparameters must be finite")
+        if (type(values["batch_size"]) is not int or values["batch_size"] <= 0 or
+            type(values["buffer_size"]) is not int or values["buffer_size"] <= 0 or
+            type(values["num_epoch"]) is not int or values["num_epoch"] <= 0 or
+            values["learning_rate"] <= 0 or values["beta"] < 0 or
+            not 0 < values["epsilon"] < 1 or not 0 <= values["lambd"] <= 1):
+            raise ValueError("native POCA hyperparameters are outside supported ranges")
+        hyperparameters = NativePocaHyperparameters(
+            batch_size=values["batch_size"],
+            buffer_size=values["buffer_size"],
+            learning_rate=float(values["learning_rate"]),
+            learning_rate_schedule=ScheduleType(values["learning_rate_schedule"]),
+            beta=float(values["beta"]),
+            beta_schedule=ScheduleType(values["beta_schedule"]),
+            epsilon=float(values["epsilon"]),
+            epsilon_schedule=ScheduleType(values["epsilon_schedule"]),
+            lambd=float(values["lambd"]),
+            num_epoch=values["num_epoch"],
+        )
+
+        signals = behavior.get("reward_signals", {
+            "extrinsic": {"gamma": 0.99, "strength": 1.0},
+        })
+        if not isinstance(signals, dict):
+            raise ValueError("native POCA reward signals must be a mapping")
+        try:
+            reward_signals = RewardSignalSettings.structure(signals, dict)
+        except Exception as error:
+            raise ValueError("native POCA reward signal settings are invalid") from error
+
+        max_steps = behavior.get("max_steps", 500000)
+        time_horizon = behavior.get("time_horizon", 64)
+        if (type(max_steps) not in (int, float) or not isfinite(max_steps) or
+            type(time_horizon) is not int or time_horizon <= 0):
+            raise ValueError("native POCA max_steps and time_horizon must be positive integers")
+        max_steps = int(float(max_steps))
+        if max_steps <= 0:
+            raise ValueError("native POCA max_steps and time_horizon must be positive integers")
         return cls(
-            max_steps=settings.max_steps,
-            time_horizon=settings.time_horizon,
-            hyperparameters=NativePocaHyperparameters(
-                batch_size=hyperparameters.batch_size,
-                buffer_size=hyperparameters.buffer_size,
-                learning_rate=hyperparameters.learning_rate,
-                learning_rate_schedule=hyperparameters.learning_rate_schedule,
-                beta=hyperparameters.beta,
-                beta_schedule=hyperparameters.beta_schedule,
-                epsilon=hyperparameters.epsilon,
-                epsilon_schedule=hyperparameters.epsilon_schedule,
-                lambd=hyperparameters.lambd,
-                num_epoch=hyperparameters.num_epoch,
-            ),
-            reward_signals=settings.reward_signals,
-            network_settings=settings.network_settings,
+            max_steps=max_steps,
+            time_horizon=time_horizon,
+            hyperparameters=hyperparameters,
+            reward_signals=reward_signals,
+            network_settings=network_settings,
         )
 
     @property

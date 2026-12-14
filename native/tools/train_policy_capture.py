@@ -36,7 +36,6 @@ from native_mission_contract import (
 _RESIDENT_LEARNER = None
 _TORCH_THREAD_COUNT = None
 _TORCH_THREAD_CONFIGURATION_SET = False
-_TRAINER_PLUGINS_REGISTERED = False
 
 
 def clear_resident_learner():
@@ -1890,7 +1889,7 @@ def main(argv=None):
     if not _TORCH_THREAD_CONFIGURATION_SET:
         # Each torchrun rank receives its share of the Hub CPU lease.
         # Bound both Torch's intra-op and inter-op pools before importing
-        # the ML-Agents trainer or launching any parallel optimizer work.
+        # optimizer modules or launching any parallel learner work.
         if args.torch_threads is not None:
             torch.set_num_threads(args.torch_threads)
             torch.set_num_interop_threads(args.torch_threads)
@@ -1899,10 +1898,8 @@ def main(argv=None):
     elif _TORCH_THREAD_COUNT != args.torch_threads:
         raise ValueError("resident learner cannot change Torch thread counts")
     import yaml
-    from mlagents.plugins.trainer_type import register_trainer_plugins
-    from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
     from mlagents.trainers.policy.torch_policy import TorchPolicy
-    from mlagents.trainers.settings import TorchSettings, TrainerSettings
+    from mlagents.trainers.settings import TorchSettings
     from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
     from bees_mlagents_ppo_compat import (
@@ -1988,24 +1985,14 @@ def main(argv=None):
     # not clear that PyTorch default, so implicit critic tensors can still
     # land on CUDA. Reset it for CPU and retain the explicit CUDA index.
     torch.set_default_device(device if device.type == "cuda" else None)
-    global _TRAINER_PLUGINS_REGISTERED
-    if not _TRAINER_PLUGINS_REGISTERED:
-        register_trainer_plugins()
-        _TRAINER_PLUGINS_REGISTERED = True
-
-    behavior = BehaviorIdentifiers.from_name_behavior_id("BeesRL1v1?team=0")
     trainer_config_bytes = args.config.read_bytes()
     trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
-    settings = TrainerSettings.structure(
-        yaml.safe_load(trainer_config_bytes.decode("utf-8"))["behaviors"][behavior.brain_name],
-        TrainerSettings,
-    )
-    network = settings.network_settings
-    if (settings.trainer_type != "poca" or settings.init_path or settings.behavioral_cloning or
-            network.memory is not None or not network.normalize or
-            (network.hidden_units, network.num_layers) != (128, 3) or settings.time_horizon <= 0):
-        parser.error("expected a feed-forward structured v26 MA-POCA trainer configuration")
-    native_settings = NativePocaSettings.from_trainer_settings(settings)
+    trainer_document = yaml.safe_load(trainer_config_bytes.decode("utf-8"))
+    try:
+        native_settings = NativePocaSettings.from_document(trainer_document)
+    except (TypeError, ValueError) as error:
+        parser.error(f"invalid native v26 POCA configuration: {error}")
+    behavior_id = "BeesRL1v1?team=0"
     native_optimizer_config = native_settings.optimizer_config
     primary_path = args.manifest.resolve(strict=True)
     direct_inputs = [(args.capture, args.journal, primary_path)] if args.capture else []
@@ -2193,7 +2180,7 @@ def main(argv=None):
             episode_keys.add(key)
             trajectory = None
             for trajectory in trajectories(
-                (rollout,), native_settings.time_horizon, behavior.behavior_id,
+                (rollout,), native_settings.time_horizon, behavior_id,
                 capture_stats, action_mask_cache,
             ):
                 trajectory_experiences = trajectory.step_count

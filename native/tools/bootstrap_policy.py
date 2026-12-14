@@ -226,9 +226,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     trainer_config_digest = file_sha256(trainer_config)
     import torch
     import yaml
-    from mlagents.plugins.trainer_type import register_trainer_plugins
-    from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
-    from mlagents.trainers.settings import TorchSettings, TrainerSettings
+    from mlagents.trainers.settings import TorchSettings
     from mlagents.trainers.policy.torch_policy import TorchPolicy
     from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
@@ -238,23 +236,12 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     install_value_estimate_key_fix()
     set_torch_config(TorchSettings(device="cpu"))
     torch.set_default_device(None)
-    register_trainer_plugins()
-
-    behavior = BehaviorIdentifiers.from_name_behavior_id("BeesRL1v1?team=0")
     document = yaml.safe_load(trainer_config.read_text(encoding="utf-8"))
-    settings = TrainerSettings.structure(
-        document["behaviors"][behavior.brain_name], TrainerSettings,
-    )
-    network = settings.network_settings
-    if (settings.trainer_type != "poca" or settings.init_path or
-            settings.behavioral_cloning or network.memory is not None or
-            not network.normalize or (network.hidden_units, network.num_layers) != (128, 3) or
-            settings.time_horizon <= 0):
-        raise ValueError("expected feed-forward structured v26 MA-POCA trainer settings")
     from bees_mlagents_ppo_compat import native_poca_optimizer_type
     from native_poca_round import NativePocaSettings
 
-    native_settings = NativePocaSettings.from_trainer_settings(settings)
+    native_settings = NativePocaSettings.from_document(document)
+    network = native_settings.network_settings
 
     # Seed before either actor or critic initialization. Reproducibility is
     # pinned by the saved weight digest, not an assumption that different
