@@ -1572,11 +1572,15 @@ def _native_graph_layout(batch_size,capacities,singleton,segment_specs,fixed_sha
     return tuple(scope),tuple(arrays),tuple(segments),tuple(features)
 
 
+def _graph_packet_feature_offset(index_count):
+    # Preserve the device allocator's alignment for both regions. The
+    # previous separate allocations were independently aligned.
+    return (index_count*8+255)&~255
+
+
 def _graph_packet_views(packet, index_count):
-    # Index data starts at an eight-byte aligned base; the feature
-    # offset is also eight-byte aligned. Both views own the same storage.
-    offset=index_count*8
-    return packet[:offset].view(torch.int64),packet[offset:].view(torch.float32)
+    offset=_graph_packet_feature_offset(index_count)
+    return packet[:index_count*8].view(torch.int64),packet[offset:].view(torch.float32)
 
 
 class _NativeCompactGraphPlan:
@@ -1633,7 +1637,7 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
             return pinned("indices",ni,torch.int64),pinned("features",nf,torch.float32)
         # The native packer writes both numerical regions directly into
         # one reusable pinned allocation. No concatenation or extra copy.
-        size=ni*8+nf*4
+        size=_graph_packet_feature_offset(ni)+nf*4
         storage=host_buffers.get("graph_packet")
         if storage is None or storage.numel()<size:
             capacity=1<<max(0,(size-1).bit_length())

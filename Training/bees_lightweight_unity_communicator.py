@@ -282,11 +282,16 @@ class _RetainedObservationBatch:
             return self.rows[int(index)]
         return np.asarray(self)[index]
 
+    def copy_into(self,destination):
+        if destination.shape!=self.shape or destination.dtype!=self.dtype:
+            raise ValueError("Invalid retained observation destination.")
+        for i,row in enumerate(self.rows):
+            row.copy_into(destination[i])
+
     def __array__(self,dtype=None,copy=None):
         import numpy as np
         result=np.empty(self.shape,dtype=self.dtype)
-        for i,row in enumerate(self.rows):
-            row.copy_into(result[i])
+        self.copy_into(result)
         return result if dtype is None else result.astype(dtype,copy=False)
 
 
@@ -303,11 +308,32 @@ class _InferenceOnlyObservationBatch(_RetainedObservationBatch):
     def __len__(self):
         return self.shape[0]
 
+    def copy_into(self,destination):
+        if destination.shape!=self.shape or destination.dtype!=self.dtype:
+            raise ValueError("Invalid borrowed observation destination.")
+        if self.dense is not None:
+            destination[:]=self.dense
+            return
+        # This object is only constructed for a fully mapped non-indexed
+        # boundary. Borrow its original spans until the final copy finishes.
+        from bees_arena_shared_actions import MappedLocalDecisions
+        refs=self.matrix.mapped_references()
+        if not refs:
+            raise ValueError("Missing borrowed observation references.")
+        import numpy as np
+        parts=self.memory.observation_parts(self.boundary.arena,refs)
+        # The existing vendor materialization rejects nonfinite dense
+        # observations. Preserve that check without scanning the sparse
+        # rows again after the compact decoder validates their values.
+        if any(part.ndim==2 and not np.isfinite(part).all() for part in parts):
+            raise ValueError("Nonfinite mapped arena observation.")
+        MappedLocalDecisions._copy_observation_parts(parts,destination)
+
     def __array__(self,dtype=None,copy=None):
         import numpy as np
         if self.dense is None:
-            # This is only called by an inference fallback before the
-            # arena is authorized to overwrite the source observation.
+            # Preserve the legacy materialization contract outside the
+            # direct frozen-inference copy path.
             self.dense=np.asarray(self.matrix.unpack(self.memory,self.boundary)[0])
             self.matrix=self.memory=self.boundary=None
         result=self.dense if dtype is None else self.dense.astype(dtype,copy=False)

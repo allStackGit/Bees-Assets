@@ -80,6 +80,7 @@ class _FrozenInferenceInputs:
 def _prepare_frozen_inputs(decisions, behavior_spec, *, mappings=None, scratch=None):
     from bees_arena_shared_actions import MappedLocalDecisions
     from bees_continual_evaluate import build_allow_action_mask
+    from bees_lightweight_unity_communicator import _RetainedObservationBatch
 
     if len(decisions)==1 and isinstance(decisions[0],_FrozenInferenceInputs):
         return decisions[0]
@@ -119,7 +120,10 @@ def _prepare_frozen_inputs(decisions, behavior_spec, *, mappings=None, scratch=N
                 target=destination[start:end]
                 if source.shape!=target.shape:
                     raise ValueError("Invalid frozen observation shape.")
-                target[:]=source
+                if isinstance(source,_RetainedObservationBatch):
+                    source.copy_into(target)
+                else:
+                    target[:]=source
             if isinstance(steps,_FrozenInferenceInputs):
                 mask[:]=steps.allow_mask
             else:
@@ -1525,14 +1529,14 @@ class _InferenceGraphCache:
             self.h2d_cpu_seconds+=time.thread_time()-started
 
     def stage(self, policy, layout, indices, features, device, *, host_packet=None):
-        from bees_mlagents_structured_policy import _graph_packet_views
+        from bees_mlagents_structured_policy import _graph_packet_views, _graph_packet_feature_offset
 
         key=(id(policy),layout)
         entry=self.entries.get(key)
         if entry is None:
             if indices.ndim!=1 or features.ndim!=1 or indices.dtype!=self.torch.int64 or features.dtype!=self.torch.float32:
                 raise RuntimeError("Invalid inference graph input layout.")
-            packet=self.torch.empty(indices.numel()*8+features.numel()*4,
+            packet=self.torch.empty(_graph_packet_feature_offset(indices.numel())+features.numel()*4,
                                     dtype=self.torch.uint8,device=device)
             targets=_graph_packet_views(packet,indices.numel())
         else:
@@ -1954,39 +1958,46 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                 slot = graph_cache.output_slots.get_nowait()
             except queue.Empty:
                 pass
-        if slot is not None:
-            storage = slot.get("host")
-            if storage is None or storage.numel() < output.numel() or storage.dtype != output.dtype:
-                capacity = 1 << max(0, (output.numel()-1).bit_length())
-                storage = torch.empty(capacity,dtype=output.dtype,device="cpu",pin_memory=True)
-                slot["host"] = storage
-            host = storage[:output.numel()].view(output.shape)
-            event = slot.get("event")
-            if event is None:
-                event = slot["event"] = torch.cuda.Event(blocking=True)
-        else:
-            if host is None or independent_output:
-                host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
-            event = torch.cuda.Event(blocking=True)
-        # The event follows D2H on the submission stream. Once complete,
-        # copy only live action rows to ordinary memory and immediately
-        # recycle the pinned destination, independent of reply serialization.
-        started=time.thread_time() if sample_submission else 0.0
-        host.copy_(output,non_blocking=True)
-        if sample_submission:
-            graph_cache.d2h_cpu_seconds+=time.thread_time()-started
-            started=time.thread_time()
-        event.record(graph_cache.stream if independent_output and graph_cache is not None
-                     else torch.cuda.current_stream(output.device))
-        if sample_submission:
-            graph_cache.event_record_cpu_seconds+=time.thread_time()-started
+        completed=False
         def release():
             nonlocal slot
             if slot is not None:
-                graph_cache.output_slots.put(slot)
+                # Failed submissions/completions cannot safely reuse their
+                # pinned storage or event. Restore the credit with an empty
+                # slot; PyTorch retains any in-flight allocation itself.
+                graph_cache.output_slots.put(slot if completed else {})
                 slot = None
 
-        completed=False
+        try:
+            if slot is not None:
+                storage = slot.get("host")
+                if storage is None or storage.numel() < output.numel() or storage.dtype != output.dtype:
+                    capacity = 1 << max(0, (output.numel()-1).bit_length())
+                    storage = torch.empty(capacity,dtype=output.dtype,device="cpu",pin_memory=True)
+                    slot["host"] = storage
+                host = storage[:output.numel()].view(output.shape)
+                event = slot.get("event")
+                if event is None:
+                    event = slot["event"] = torch.cuda.Event(blocking=True)
+            else:
+                if host is None or independent_output:
+                    host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
+                event = torch.cuda.Event(blocking=True)
+            # Record completion after the asynchronous D2H on the exact
+            # submission stream. No pinned destination is reused early.
+            started=time.thread_time() if sample_submission else 0.0
+            host.copy_(output,non_blocking=True)
+            if sample_submission:
+                graph_cache.d2h_cpu_seconds+=time.thread_time()-started
+                started=time.thread_time()
+            event.record(graph_cache.stream if independent_output and graph_cache is not None
+                         else torch.cuda.current_stream(output.device))
+            if sample_submission:
+                graph_cache.event_record_cpu_seconds+=time.thread_time()-started
+        except BaseException:
+            release()
+            raise
+
         def output_ready():
             nonlocal completed
             if not completed:
@@ -1994,16 +2005,18 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
             return completed
 
         def complete():
-            if not completed:
-                _wait_inference_event(event)
-            array = host.numpy()
-            if not borrow_output:
-                if slot is not None:
+            nonlocal completed
+            try:
+                if not completed:
+                    _wait_inference_event(event)
+                    completed=True
+                array = host.numpy()
+                if not borrow_output and (slot is not None or not independent_output):
                     array = array[:count].copy()
+                return decode(array)
+            finally:
+                if not borrow_output:
                     release()
-                elif not independent_output:
-                    array = array[:count].copy()
-            return decode(array)
         if defer:
             complete.ready = output_ready
             if borrow_output:
@@ -8011,11 +8024,11 @@ class ActorSession:
                 # at a time. Give its exact cohort a short, bounded window
                 # to amortize serialization, TCP and broker admission. Do
                 # not delay an already substantial request or shutdown.
-                # Local publication pays fixed admission and mapping costs.
-                # Allow up to 250 ms to reach the existing target; substantial
-                # batches, shutdown and cohort fences still flush promptly.
+                # Amortize local publication without extending the previous
+                # service-time-based latency budget. The larger cohort cap
+                # applies to already available compatible batches.
                 local_frames = self.client._local_shared_trajectory_upload
-                coalesce_window = (0.25 if local_frames else
+                coalesce_window = (min(0.15,max(0.075,recent_upload_seconds)) if local_frames else
                                    min(0.05,max(0.005,recent_upload_seconds*0.5)))
                 target_steps = 1024 if local_frames else 512
                 network_batch = self.client._network_direct_receive and not local_frames
@@ -8036,7 +8049,9 @@ class ActorSession:
                 batch_limit = MAX_TRAJECTORIES_PER_UPLOAD if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < batch_limit:
-                    if network_batch and steps>=target_steps:
+                    if (len(trajectories)>=MAX_TRAJECTORIES_PER_UPLOAD
+                            or steps>=MAX_COALESCED_UPLOAD_STEPS
+                            or network_batch and steps>=target_steps):
                         break
                     try:
                         candidate = self._upload_queue.get_nowait()
