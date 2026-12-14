@@ -362,7 +362,7 @@ class OnnxPolicy:
         return continuous, discrete
 
 
-def install_bees_actor():
+def install_bees_actor(*, native_runtime=False):
     training_path = str(Path(__file__).resolve().parents[2] / "Training")
     if training_path not in sys.path:
         sys.path.insert(0, training_path)
@@ -372,7 +372,9 @@ def install_bees_actor():
     from bees_mlagents_structured_policy import install_structured_policy
 
     install_structured_policy()
-    install_inactive_continuous_action_masking()
+    install_inactive_continuous_action_masking(
+        trainer_hooks=not native_runtime,
+    )
     install_continuous_sigma_guard()
 
 
@@ -394,7 +396,7 @@ class MlagentsPolicy:
         from mlagents.trainers.settings import NetworkSettings
         from mlagents.trainers.torch_entities.networks import SimpleActor
 
-        install_bees_actor()
+        install_bees_actor(native_runtime=True)
         spec = mlagents_behavior_spec()
         self.torch = torch
         self.device = torch.device(config.get("device", "cpu"))

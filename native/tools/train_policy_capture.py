@@ -1965,7 +1965,7 @@ def main(argv=None):
         torch.distributed.init_process_group(backend, init_method="env://")
     elif int(os.environ.get("WORLD_SIZE", "1")) > 1:
         parser.error("distributed native learner must request the full torchrun world")
-    install_bees_actor()
+    install_bees_actor(native_runtime=True)
     from bees_mlagents_ppo_compat import install_value_estimate_key_fix
     install_value_estimate_key_fix()
     set_torch_config(TorchSettings(device=str(device)))

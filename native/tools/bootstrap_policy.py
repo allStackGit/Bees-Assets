@@ -233,7 +233,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
 
-    install_bees_actor()
+    install_bees_actor(native_runtime=True)
     from bees_mlagents_ppo_compat import install_value_estimate_key_fix
     install_value_estimate_key_fix()
     set_torch_config(TorchSettings(device="cpu"))

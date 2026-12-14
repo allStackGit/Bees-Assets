@@ -232,6 +232,7 @@ _POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions()
 _NATIVE_DISTRIBUTED_SHUFFLE_SEED = None
 _NATIVE_POCA_UPDATE_POLICY = None
 _NATIVE_POCA_OPTIMIZER_TYPE = None
+_TRAINER_HOOKS_INSTALLED = False
 
 
 def native_poca_update_policy(round_context) -> bool:
@@ -6532,17 +6533,20 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
     )
 
 
-def install_inactive_continuous_action_masking() -> Optional[Callable]:
-    """Mask nonexistent weapon actions and normalize MA-POCA fleet-size gradients."""
+def install_inactive_continuous_action_masking(
+    *, trainer_hooks: bool = True,
+) -> Optional[Callable]:
+    """Install Bees policy kernels and optional legacy trainer integration."""
 
     from mlagents.trainers.buffer import BufferKey
     from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
-    from mlagents.trainers.poca.trainer import POCATrainer
-    from mlagents.trainers.torch_entities.components.bc.module import BCModule
     from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
     from mlagents.trainers.torch_entities.utils import ModelUtils
+    if trainer_hooks:
+        from mlagents.trainers.poca.trainer import POCATrainer
+        from mlagents.trainers.torch_entities.components.bc.module import BCModule
 
     global _ORIGINAL_ACTION_MODEL_FORWARD
     global _ORIGINAL_ACTION_MODEL_EVALUATE
@@ -6561,8 +6565,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     global _ORIGINAL_BC_LOSS
     global _NATIVE_POCA_UPDATE_POLICY
     global _NATIVE_POCA_OPTIMIZER_TYPE
+    global _TRAINER_HOOKS_INSTALLED
 
     if _ORIGINAL_ACTION_MODEL_FORWARD is not None:
+        if trainer_hooks != _TRAINER_HOOKS_INSTALLED:
+            raise RuntimeError(
+                "cannot change Bees PPO compatibility mode after installation"
+            )
         return None
 
     original_forward = ActionModel.forward
@@ -6572,17 +6581,29 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     original_poca_trajectory_values = (
         TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates
     )
-    original_poca_update_policy = POCATrainer._update_policy
-    original_poca_advance = POCATrainer.advance
-    original_poca_save_model = POCATrainer.save_model
-    original_poca_append_update_buffer = POCATrainer._append_to_update_buffer
-    original_poca_update_end_episode_stats = POCATrainer._update_end_episode_stats
-    original_poca_process_trajectory = POCATrainer._process_trajectory
+    if trainer_hooks:
+        original_poca_update_policy = POCATrainer._update_policy
+        original_poca_advance = POCATrainer.advance
+        original_poca_save_model = POCATrainer.save_model
+        original_poca_append_update_buffer = POCATrainer._append_to_update_buffer
+        original_poca_update_end_episode_stats = POCATrainer._update_end_episode_stats
+        original_poca_process_trajectory = POCATrainer._process_trajectory
+    else:
+        original_poca_update_policy = None
+        original_poca_advance = None
+        original_poca_save_model = None
+        original_poca_append_update_buffer = None
+        original_poca_update_end_episode_stats = None
+        original_poca_process_trajectory = None
     original_multi_agent_forward = MultiAgentNetworkBody.forward
     original_policy_loss = ModelUtils.trust_region_policy_loss
     original_masked_mean = ModelUtils.masked_mean
-    original_bc_update_batch = BCModule._update_batch
-    original_bc_loss = BCModule._behavioral_cloning_loss
+    if trainer_hooks:
+        original_bc_update_batch = BCModule._update_batch
+        original_bc_loss = BCModule._behavioral_cloning_loss
+    else:
+        original_bc_update_batch = None
+        original_bc_loss = None
 
     def optimized_multi_agent_forward(
         self,
@@ -9316,22 +9337,25 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
         compact_poca_trajectory_values
     )
-    POCATrainer._update_policy = weighted_poca_update_policy
+    if trainer_hooks:
+        POCATrainer._update_policy = weighted_poca_update_policy
     _NATIVE_POCA_UPDATE_POLICY = weighted_poca_update_policy
     _NATIVE_POCA_OPTIMIZER_TYPE = type(
         "NativePocaOptimizer",
         (TorchPOCAOptimizer,),
         {"__module__": __name__, "update": masked_poca_update},
     )
-    POCATrainer.advance = batched_poca_advance
-    POCATrainer.save_model = pipelined_poca_save_model
-    POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
-    POCATrainer._update_end_episode_stats = release_completed_poca_rewards
+    if trainer_hooks:
+        POCATrainer.advance = batched_poca_advance
+        POCATrainer.save_model = pipelined_poca_save_model
+        POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
+        POCATrainer._update_end_episode_stats = release_completed_poca_rewards
     MultiAgentNetworkBody.forward = optimized_multi_agent_forward
     ModelUtils.trust_region_policy_loss = staticmethod(masked_policy_loss)
     ModelUtils.masked_mean = staticmethod(weighted_masked_mean)
-    BCModule._update_batch = masked_bc_update_batch
-    BCModule._behavioral_cloning_loss = masked_bc_loss
+    if trainer_hooks:
+        BCModule._update_batch = masked_bc_update_batch
+        BCModule._behavioral_cloning_loss = masked_bc_loss
 
     _ORIGINAL_ACTION_MODEL_FORWARD = original_forward
     _ORIGINAL_ACTION_MODEL_EVALUATE = original_evaluate
@@ -9348,6 +9372,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     _ORIGINAL_MASKED_MEAN = original_masked_mean
     _ORIGINAL_BC_UPDATE_BATCH = original_bc_update_batch
     _ORIGINAL_BC_LOSS = original_bc_loss
+    _TRAINER_HOOKS_INSTALLED = trainer_hooks
     return original_forward
 
 
@@ -9371,17 +9396,19 @@ def restore_inactive_continuous_action_masking() -> None:
     global _ORIGINAL_BC_LOSS
     global _NATIVE_POCA_UPDATE_POLICY
     global _NATIVE_POCA_OPTIMIZER_TYPE
+    global _TRAINER_HOOKS_INSTALLED
 
     if _ORIGINAL_ACTION_MODEL_FORWARD is None:
         return
 
     from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
-    from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
-    from mlagents.trainers.torch_entities.components.bc.module import BCModule
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
     from mlagents.trainers.torch_entities.utils import ModelUtils
+    if _TRAINER_HOOKS_INSTALLED:
+        from mlagents.trainers.poca.trainer import POCATrainer
+        from mlagents.trainers.torch_entities.components.bc.module import BCModule
 
     ActionModel.forward = _ORIGINAL_ACTION_MODEL_FORWARD
     ActionModel.evaluate = _ORIGINAL_ACTION_MODEL_EVALUATE
@@ -9390,20 +9417,22 @@ def restore_inactive_continuous_action_masking() -> None:
     TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
         _ORIGINAL_POCA_TRAJECTORY_VALUES
     )
-    POCATrainer._update_policy = _ORIGINAL_POCA_UPDATE_POLICY
     _NATIVE_POCA_UPDATE_POLICY = None
     _NATIVE_POCA_OPTIMIZER_TYPE = None
-    POCATrainer.advance = _ORIGINAL_POCA_ADVANCE
-    POCATrainer.save_model = _ORIGINAL_POCA_SAVE_MODEL
-    POCATrainer._append_to_update_buffer = _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
-    POCATrainer._update_end_episode_stats = _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS
+    if _TRAINER_HOOKS_INSTALLED:
+        POCATrainer._update_policy = _ORIGINAL_POCA_UPDATE_POLICY
+        POCATrainer.advance = _ORIGINAL_POCA_ADVANCE
+        POCATrainer.save_model = _ORIGINAL_POCA_SAVE_MODEL
+        POCATrainer._append_to_update_buffer = _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
+        POCATrainer._update_end_episode_stats = _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS
     MultiAgentNetworkBody.forward = _ORIGINAL_MULTI_AGENT_FORWARD
     ModelUtils.trust_region_policy_loss = staticmethod(
         _ORIGINAL_TRUST_REGION_POLICY_LOSS
     )
     ModelUtils.masked_mean = staticmethod(_ORIGINAL_MASKED_MEAN)
-    BCModule._update_batch = _ORIGINAL_BC_UPDATE_BATCH
-    BCModule._behavioral_cloning_loss = _ORIGINAL_BC_LOSS
+    if _TRAINER_HOOKS_INSTALLED:
+        BCModule._update_batch = _ORIGINAL_BC_UPDATE_BATCH
+        BCModule._behavioral_cloning_loss = _ORIGINAL_BC_LOSS
     _POLICY_DIMENSION_MASK_STATE.mask = None
     _BC_MASK_STATE.weapon_activity = None
     _BC_MASK_STATE.movement_activity = None
@@ -9431,6 +9460,7 @@ def restore_inactive_continuous_action_masking() -> None:
     _ORIGINAL_MASKED_MEAN = None
     _ORIGINAL_BC_UPDATE_BATCH = None
     _ORIGINAL_BC_LOSS = None
+    _TRAINER_HOOKS_INSTALLED = False
 
 
 def install_continuous_sigma_guard(
