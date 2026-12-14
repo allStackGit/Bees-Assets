@@ -282,6 +282,14 @@ impl NativeLevelInferenceBatch {
             .ok_or(NativeInferenceError::Batch(
                 PolicyBatchError::CapacityOverflow,
             ))?;
+        if self.behavior_statistics.capacity() >= statistics &&
+            self.keyed_decisions.capacity() >= count &&
+            self.routes.capacity() >= count &&
+            self.group_agent_ids.capacity() >= count &&
+            self.group_agents_seen.capacity() >= count &&
+            self.binding_revisions.capacity() >= count {
+            return Ok(());
+        }
         self.behavior_statistics.try_reserve(
             statistics.saturating_sub(self.behavior_statistics.len()),
         ).map_err(|_| NativeInferenceError::Batch(
@@ -321,6 +329,10 @@ impl NativeLevelInferenceBatch {
         world: WorldId,
         count: usize,
     ) -> Result<(), NativeInferenceError> {
+        if self.world_rows.get(&world)
+            .is_some_and(|rows| rows.capacity() >= count) {
+            return Ok(());
+        }
         if !self.world_rows.contains_key(&world) {
             self.world_rows.try_reserve(1).map_err(|_|
                 NativeInferenceError::Batch(PolicyBatchError::AllocationFailed)
@@ -550,6 +562,21 @@ impl NativeLevelInferenceBatch {
             .ok_or(NativeInferenceError::InvalidAgent)?;
         let bind_revision = combat.policy_binding_revision(ship_id)
             .ok_or(NativeInferenceError::InvalidAgent)?;
+        let next_rows = self.batch.len().checked_add(1)
+            .ok_or(NativeInferenceError::Batch(
+                PolicyBatchError::CapacityOverflow,
+            ))?;
+        let world_row_count = self.world_rows.get(&world.id)
+            .map_or(0, |rows| rows.len())
+            .checked_add(1)
+            .ok_or(NativeInferenceError::Batch(
+                PolicyBatchError::CapacityOverflow,
+            ))?;
+        // Reserve every row-aligned destination before the observation
+        // writer commits its row. This keeps allocation failures from
+        // publishing a batch with missing routes or ownership metadata.
+        self.reserve_agents(next_rows)?;
+        self.reserve_world_rows(world.id, world_row_count)?;
         let key = PolicyAgentKey::from_world(world, agent);
         self.writer.push_to_batch(&mut self.batch, key, mask, snapshot, frame)?;
         let row = self.batch.keys().len() - 1;
