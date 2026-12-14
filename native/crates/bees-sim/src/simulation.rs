@@ -945,6 +945,90 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         let pool = &self.physics_pool.as_ref()
             .expect("multi-worker physics pool initialized above").1;
         report.direct_dispatch = parallel_count == workers;
+        if aggregate_only && pool.current_num_threads() <= u128::BITS as usize {
+            // The rollout hot path needs only totals. Reduce worker-local
+            // results directly instead of allocating one outcome record per
+            // Rayon fold task and then merging that temporary Vec by worker.
+            // Two bitsets retain the exact distinct-worker and duplicate-
+            // assignment facts needed for the public summary counters.
+            let summary = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| {
+                    pool.install(|| {
+                        self.worlds.par_iter_mut().zip(actions.par_iter())
+                            .zip(active_worlds.par_iter()).enumerate()
+                            .filter_map(|(index, ((world, action), active))| {
+                                if !*active ||
+                                    serialized_indices.binary_search(&index).is_ok() {
+                                    None
+                                } else {
+                                    Some((index, world, action.as_slice()))
+                                }
+                            })
+                            .fold(
+                                || (0u128, 0u128, Measurements::default(),
+                                    Vec::new(), Instant::now()),
+                                |(mut worker_mask, mut duplicate_mask,
+                                    mut measurements, mut failures, started),
+                                    (index, world, action)| {
+                                    let worker = rayon::current_thread_index()
+                                        .expect("native physics task ran outside worker pool");
+                                    let bit = 1u128 << worker;
+                                    if worker_mask & bit != 0 {
+                                        duplicate_mask |= bit;
+                                    }
+                                    worker_mask |= bit;
+                                    if let Err(error) = step_one(
+                                        rules, dt, sample, world, action,
+                                        &mut measurements, false,
+                                    ) {
+                                        failures.push((index, error));
+                                    }
+                                    (worker_mask, duplicate_mask, measurements,
+                                        failures, started)
+                                },
+                            )
+                            .map(|(worker_mask, duplicate_mask, measurements,
+                                failures, started)| {
+                                (worker_mask, duplicate_mask, measurements,
+                                    failures, started.elapsed())
+                            })
+                            .reduce(
+                                || (0, 0, Measurements::default(), Vec::new(),
+                                    Duration::ZERO),
+                                |(left_mask, left_duplicates, mut left_measurements,
+                                    mut left_failures, left_elapsed),
+                                    (right_mask, right_duplicates, right_measurements,
+                                    right_failures, right_elapsed)| {
+                                    let overlap = left_mask & right_mask;
+                                    left_measurements.merge(&right_measurements);
+                                    left_failures.extend(right_failures);
+                                    (left_mask | right_mask,
+                                        left_duplicates | right_duplicates | overlap,
+                                        left_measurements, left_failures,
+                                        left_elapsed + right_elapsed)
+                                },
+                            )
+                    })
+                }),
+            );
+            let (worker_mask, duplicate_mask, measurements, failures,
+                worker_elapsed) =
+                match summary {
+                    Ok(summary) => summary,
+                    Err(_) => {
+                        for world in &mut self.worlds { world.failed = true; }
+                        panic!("native model-step physics worker panicked");
+                    }
+                };
+            report.parallel_workers = worker_mask.count_ones() as usize;
+            report.direct_dispatch &= duplicate_mask == 0;
+            report.worlds_stepped += measurements.ticks as usize;
+            report.worker_wall_elapsed += worker_elapsed;
+            report.failed_worlds.extend(failures);
+            self.measurements.merge(&measurements);
+            report.failed_worlds.sort_unstable_by_key(|(index, _)| *index);
+            return Ok(report);
+        }
         // Rayon already owns a persistent, bounded work-stealing queue.
         // Iterating disjoint world/action slices in parallel removes BOTH
         // the temporary Vec of direct-dispatch jobs and the old per-arena
