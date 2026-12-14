@@ -109,8 +109,11 @@ class NativePocaRound:
         )
 
     def add_policy(self, policy):
+        self._install_policy(policy, self._optimizer_factory(policy))
+
+    def _install_policy(self, policy, optimizer):
         self.policy = policy
-        self.optimizer = self._optimizer_factory(policy)
+        self.optimizer = optimizer
         for name in self.optimizer.reward_signals:
             self.collected_rewards[name] = defaultdict(float)
         self._step = policy.get_current_step()
@@ -118,13 +121,28 @@ class NativePocaRound:
     def load_checkpoint(self, behavior_spec, checkpoint):
         """Initialize this round's resident policy and optimizer from weights."""
         policy = self.create_policy(behavior_spec)
-        for name, module in policy.get_modules().items():
+        policy_modules = policy.get_modules()
+        missing_policy_modules = policy_modules.keys() - checkpoint.keys()
+        if missing_policy_modules:
+            missing = ", ".join(sorted(missing_policy_modules))
+            raise ValueError(
+                f"native POCA checkpoint is missing policy modules: {missing}"
+            )
+        for name, module in policy_modules.items():
             module.load_state_dict(checkpoint[name])
-        self.add_policy(policy)
-        optimizer_modules = self.optimizer.get_modules()
-        if any(name in checkpoint for name in optimizer_modules):
+        optimizer = self._optimizer_factory(policy)
+        optimizer_modules = optimizer.get_modules()
+        present_optimizer_modules = optimizer_modules.keys() & checkpoint.keys()
+        if (present_optimizer_modules and
+                present_optimizer_modules != optimizer_modules.keys()):
+            missing = ", ".join(sorted(optimizer_modules.keys() - checkpoint.keys()))
+            raise ValueError(
+                f"native POCA checkpoint has incomplete optimizer state: {missing}"
+            )
+        if present_optimizer_modules:
             for name, module in optimizer_modules.items():
                 module.load_state_dict(checkpoint[name])
+        self._install_policy(policy, optimizer)
         return optimizer_modules
 
     def checkpoint_modules(self):
