@@ -265,6 +265,18 @@ class NativePocaPreallocatedField:
         end = self._length + count
         if end > len(self._rows):
             raise OverflowError("native POCA preallocated field capacity exceeded")
+
+        def numeric_source_array():
+            view = getattr(values, "_numeric_array_view", None)
+            if callable(view):
+                borrowed = view()
+                if borrowed is not None:
+                    return borrowed
+            try:
+                return np.asarray(values)
+            except (TypeError, ValueError):
+                return None
+
         if count:
             if self._length == 0:
                 self.padding_value = getattr(
@@ -272,10 +284,7 @@ class NativePocaPreallocatedField:
                 )
             first_row = self._small_numeric_row(values[0])
             if first_row is not None:
-                try:
-                    numeric_source = np.asarray(values)
-                except (TypeError, ValueError):
-                    numeric_source = None
+                numeric_source = numeric_source_array()
                 shape, _ = first_row
                 if (numeric_source is not None and
                         numeric_source.shape == (count, *shape) and
@@ -302,10 +311,7 @@ class NativePocaPreallocatedField:
                     self._promote_to_object()
                 source = np.fromiter(iter(values), dtype=object, count=count)
             else:
-                try:
-                    numeric_source = np.asarray(values)
-                except (TypeError, ValueError):
-                    numeric_source = None
+                numeric_source = numeric_source_array()
                 if (numeric_source is not None and numeric_source.ndim == 1 and
                         numeric_source.dtype.kind in "biuf"):
                     if self._rows.ndim > 1:
