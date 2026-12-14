@@ -80,6 +80,71 @@ class NativePocaField(list):
         return result
 
 
+class NativePocaFieldView:
+    """Read-only row window used while an optimizer consumes a minibatch."""
+
+    __slots__ = ("_field", "_start", "_stop")
+
+    def __init__(self, field, start, stop):
+        self._field = field
+        self._start, self._stop, _ = slice(start, stop).indices(len(field))
+
+    def __len__(self):
+        return max(0, self._stop - self._start)
+
+    def __iter__(self):
+        for index in range(self._start, self._stop):
+            yield self._field[index]
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return NativePocaField(
+                self[position] for position in range(*index.indices(len(self)))
+            )
+        length = len(self)
+        if index < 0:
+            index += length
+        if not 0 <= index < length:
+            raise IndexError("native POCA field view index out of range")
+        return self._field[self._start + index]
+
+    @property
+    def padding_value(self):
+        return self._field.padding_value
+
+    @property
+    def contains_lists(self):
+        return bool(self) and isinstance(self[0], list)
+
+    def to_ndarray(self):
+        import numpy as np
+
+        return np.array(self)
+
+    def padded_to_batch(self, pad_value=0, dtype=None):
+        import itertools
+        import numpy as np
+
+        dtype = dtype or np.float32
+        if self and not isinstance(self[0], list):
+            return np.asanyarray(self, dtype=dtype)
+        shape = next((entry[0].shape for entry in self if entry), None)
+        if shape is None:
+            return []
+        rows = itertools.zip_longest(
+            *self,
+            fillvalue=np.full(shape, pad_value),
+        )
+        return [np.asanyarray(row, dtype=dtype) for row in rows]
+
+    def get_batch(self, batch_size=None, training_length=1, sequential=True):
+        return NativePocaField(self).get_batch(
+            batch_size=batch_size,
+            training_length=training_length,
+            sequential=sequential,
+        )
+
+
 class NativePocaBuffer(MutableMapping):
     """Typed-key mapping with only the buffer behavior used by native POCA."""
 
@@ -147,7 +212,7 @@ class NativePocaBuffer(MutableMapping):
     def make_mini_batch(self, start, end):
         batch = NativePocaBuffer()
         for key, field in self._fields.items():
-            batch[key] = NativePocaField(field[start:end])
+            batch[key] = NativePocaFieldView(field, start, end)
         return batch
 
     def resequence_and_append(
