@@ -467,26 +467,75 @@ class NativePocaFieldView:
         )
 
 
+def _compact_large_numeric_segment(field):
+    """Pack one homogeneous large-vector trajectory into contiguous rows."""
+    import numpy as np
+
+    if isinstance(field, (np.ndarray, NativePocaSegmentedField)) or not len(field):
+        return None
+    first = field[0]
+    if _large_numeric_row(first) is None:
+        return None
+    try:
+        rows = np.asarray(field)
+    except (TypeError, ValueError):
+        return None
+    if (rows.shape != (len(field), *first.shape) or
+            rows.dtype.kind not in "biuf"):
+        return None
+    return np.ascontiguousarray(rows)
+
+
+def _large_numeric_row(value):
+    import numpy as np
+
+    if (not isinstance(value, np.ndarray) or value.ndim == 0 or
+            value.size <= NativePocaPreallocatedField.SMALL_NUMERIC_ROW_ELEMENTS or
+            value.dtype.kind not in "biuf"):
+        return None
+    return value.shape, value.dtype
+
+
 class NativePocaSegmentedField:
-    """Append-only sequence of completed trajectory fields without row copies."""
+    """Append-only field segments with optional dense large-row compaction."""
 
-    __slots__ = ("_fields", "_ends", "_length", "padding_value")
+    __slots__ = (
+        "_fields", "_ends", "_length", "padding_value", "_capacity",
+        "_compact_large_numeric_rows",
+    )
 
-    def __init__(self, fields=(), padding_value=0.0):
+    def __init__(
+        self, fields=(), padding_value=0.0, *, capacity=None,
+        compact_large_numeric_rows=False,
+    ):
+        if capacity is not None and (type(capacity) is not int or capacity <= 0):
+            raise ValueError("native POCA segmented field capacity must be positive")
         self._fields = []
         self._ends = []
         self._length = 0
         self.padding_value = padding_value
+        self._capacity = capacity
+        self._compact_large_numeric_rows = compact_large_numeric_rows
         for field in fields:
             self.add_segment(field)
 
     def add_segment(self, field):
         if isinstance(field, NativePocaSegmentedField):
+            if (self._capacity is not None and
+                    len(field) > self._capacity - self._length):
+                raise OverflowError("native POCA segmented field capacity exceeded")
             for segment in field._fields:
                 self.add_segment(segment)
             return
         length = len(field)
         if length:
+            if (self._capacity is not None and
+                    length > self._capacity - self._length):
+                raise OverflowError("native POCA segmented field capacity exceeded")
+            if self._compact_large_numeric_rows:
+                compacted = _compact_large_numeric_segment(field)
+                if compacted is not None:
+                    field = compacted
             self._fields.append(field)
             self._length += length
             self._ends.append(self._length)
@@ -549,6 +598,8 @@ class NativePocaSegmentedField:
         return bool(self) and isinstance(self[0], list)
 
     def append(self, value, padding_value=0.0):
+        if self._capacity is not None and self._length >= self._capacity:
+            raise OverflowError("native POCA segmented field capacity exceeded")
         if self._fields and isinstance(self._fields[-1], NativePocaField):
             self._fields[-1].append(value, padding_value=padding_value)
             self._length += 1
@@ -566,6 +617,8 @@ class NativePocaSegmentedField:
 
     def set(self, values):
         field = NativePocaField(values)
+        if self._capacity is not None and len(field) > self._capacity:
+            raise OverflowError("native POCA segmented field capacity exceeded")
         self._fields = [field] if field else []
         self._length = len(field)
         self._ends = [self._length] if field else []
@@ -810,6 +863,17 @@ class NativePocaBuffer(MutableMapping):
         target = self[key]
         padding_value = getattr(target, "padding_value", 0.0)
         if isinstance(target, NativePocaPreallocatedField):
+            first_row = source[0]
+            if (self._capacity is not None and not len(target) and
+                    _large_numeric_row(first_row) is not None):
+                target = NativePocaSegmentedField(
+                    padding_value=getattr(source, "padding_value", padding_value),
+                    capacity=self._capacity,
+                    compact_large_numeric_rows=True,
+                )
+                self._fields[key] = target
+                target.add_segment(source)
+                return
             if not len(target):
                 target.padding_value = getattr(source, "padding_value", padding_value)
             target.extend(source)
