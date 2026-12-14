@@ -244,7 +244,7 @@ class NativePocaPreallocatedField:
                         * self.padding_value
                     )
                 return result + [padding] * (training_length - leftover)
-            return self._copy_field(self[self._length - selected:])
+            return self[self._length - selected:]
 
         if batch_size is None:
             batch_size = self._length - training_length + 1
