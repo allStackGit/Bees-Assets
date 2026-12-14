@@ -3650,6 +3650,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             mapping_owners.update((name,owner) for name in names)
                         grouped.setdefault(key, []).append((steps, ids, result))
                         grouped_keys.add(key)
+                        continue
                     elif command == "snapshot-ready":
                         _, identity, status, payload, error, seconds = message
                         waiters = snapshot_waiters.pop(identity, ())
