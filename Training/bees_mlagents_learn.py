@@ -1080,6 +1080,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             if not frozen and global_agent_ids:
                 policy.save_memories(global_agent_ids,None if mapped else run_out.get("memory_out"))
             with hierarchical_timer("BeesBatch.split"):
+                retention = []
                 for worker,decisions,start,end in ranges:
                     if only is not None and slot_key(worker) not in only:
                         continue
@@ -1105,13 +1106,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         if not frozen and getattr(manager,"_direct_action_retention",False):
                             if not worker.early_pending:
                                 memory.check_packed_actions(arena,first,end-start)
-                            refs = manager.retain_mapped_actions(worker.worker_id,decisions.agent_id,
-                                        memory.packed_action_view(arena,first,end-start))
-                            worker_actions[slot_key(worker)][name] = ActionInfo(
-                                action=ActionTuple(),env_action=ActionTuple(),
-                                outputs={"_bees_action_refs":refs},agent_ids=list(decisions.agent_id))
-                            worker.direct_behaviors.add(name)
-                            complete_worker(worker)
+                            retention.append((worker,decisions,
+                                memory.packed_action_view(arena,first,end-start)))
                             continue
                         local_outputs = _decode_structured_action_rows(
                             memory.retain_packed(arena, first, end-start), c, d)
@@ -1126,6 +1122,16 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     if (start,end) in direct_ranges:
                         worker.direct_behaviors.add(name)
                     complete_worker(worker)
+                if retention:
+                    refs_by_arena = manager.retain_mapped_actions([
+                        (worker.worker_id,decisions.agent_id,packed)
+                        for worker,decisions,packed in retention])
+                    for (worker,decisions,_),refs in zip(retention,refs_by_arena):
+                        worker_actions[slot_key(worker)][name] = ActionInfo(
+                            action=ActionTuple(),env_action=ActionTuple(),
+                            outputs={"_bees_action_refs":refs},agent_ids=list(decisions.agent_id))
+                        worker.direct_behaviors.add(name)
+                        complete_worker(worker)
             send_ready(only=only)
 
         # Shared GPU Torch policies have immutable per-behavior keys.

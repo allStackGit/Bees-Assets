@@ -764,6 +764,21 @@ int retain_packed_action_rows(const float *packed,int64_t count,
     return 1;
 }
 
+/* Each source is a borrowed contiguous arena span. Destination rows
+ * stay in their existing final per-agent column layout. */
+int retain_packed_action_cohort(const uintptr_t *jobs,int64_t job_count,
+        const uintptr_t *addresses,const int32_t *rows,int64_t count,int64_t capacity) {
+    int64_t cursor=0;
+    for (int64_t job=0;job<job_count;++job) {
+        const uintptr_t source=jobs[2*job], size=jobs[2*job+1];
+        if (!source || size>(uint64_t)(count-cursor)) return 0;
+        if (!retain_packed_action_rows((const float *)source,(int64_t)size,
+                addresses+cursor*4,rows+cursor,capacity)) return 0;
+        cursor+=(int64_t)size;
+    }
+    return cursor==count;
+}
+
 /* Build a focal-first group lookup directly, preserving the last focal
  * identity and first occurrence of each extra. No repeated owner/slot arrays. */
 int64_t group_observation_plan(const int32_t *focal,int64_t count,
@@ -946,6 +961,9 @@ def _library():
         native.copy_column_spans.restype=None
         native.retain_packed_action_rows.argtypes=[_PTR,_I64,_PTR,_PTR,_I64]
         native.retain_packed_action_rows.restype=_INT
+        if hasattr(native,"retain_packed_action_cohort"):
+            native.retain_packed_action_cohort.argtypes=[_PTR,_I64,_PTR,_PTR,_I64,_I64]
+            native.retain_packed_action_cohort.restype=_INT
         native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
                                                 _I64,_PTR,_I64,_PTR,_PTR]
         native.group_observation_plan.restype=_I64
@@ -1341,6 +1359,21 @@ def retain_packed_action_rows(packed,addresses,rows,capacity):
     native = _library()
     return bool(native is not None and native.retain_packed_action_rows(
         packed.ctypes.data,count,addresses.ctypes.data,rows.ctypes.data,capacity))
+
+
+def retain_packed_action_cohort(jobs,addresses,rows,capacity):
+    """Copy all arena spans into caller-owned, prevalidated final columns."""
+    count = len(rows)
+    if (jobs.ndim!=2 or jobs.shape[1]!=2 or jobs.dtype!=np.uintp
+            or addresses.shape!=(count,4) or addresses.dtype!=np.uintp
+            or rows.shape!=(count,) or rows.dtype!=np.int32
+            or not all(a.flags.c_contiguous and a.flags.aligned
+                       for a in (jobs,addresses,rows))):
+        return False
+    native = _library()
+    return bool(native is not None and hasattr(native,"retain_packed_action_cohort")
+                and native.retain_packed_action_cohort(jobs.ctypes.data,len(jobs),
+                    addresses.ctypes.data,rows.ctypes.data,count,capacity))
 
 
 def group_observation_plan(focal_ids,group_ids,lengths,domain,maximum,empty):

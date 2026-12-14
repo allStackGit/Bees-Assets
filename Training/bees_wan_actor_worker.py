@@ -5874,7 +5874,6 @@ def _full_team_agent_manager_type():
             self.banks = []
             self.current = ()
             self.layout = None
-            self.native_addresses = None
             self.count = 0
 
         def reserve(self,values):
@@ -5894,7 +5893,6 @@ def _full_team_agent_manager_type():
                 self.current = tuple(backing[start:end].view(dtype).reshape(shape)
                                      for start,end,shape,dtype in layout)
                 self.banks.append(self.current)
-                self.native_addresses = None
             self.count += 1
             return self.current,index
 
@@ -5904,19 +5902,6 @@ def _full_team_agent_manager_type():
                 column[index] = value
             return arrays,index
 
-        def action_addresses(self):
-            # Validate the exact destination ABI once per allocation.
-            # The native writer is never given pointers to other layouts.
-            if self.native_addresses is None:
-                dtypes = (np.float32,np.int64,np.float32,np.float32)
-                valid = (len(self.current)==4 and all(
-                    a.shape==(self.CHUNK_ROWS,11) and a.dtype==np.dtype(dtype)
-                    and a.flags.c_contiguous and a.flags.aligned and a.flags.writeable
-                    for a,dtype in zip(self.current,dtypes)))
-                self.native_addresses = (tuple(a.ctypes.data for a in self.current)
-                                         if valid else False)
-            return self.native_addresses
-
         def seal(self,column,padding_value):
             result = TypedActionField(padding_value=padding_value)
             result.parts = [(bank[column][:min(self.CHUNK_ROWS,
@@ -5924,6 +5909,35 @@ def _full_team_agent_manager_type():
                             for index,bank in enumerate(self.banks)]
             result.count = self.count
             return result
+
+    class ActionColumnBank:
+        """One live action chunk; sealed trajectories own their original views."""
+        __slots__ = ("arrays","addresses","count")
+        CHUNK_ROWS = FixedColumnBank.CHUNK_ROWS
+        SHAPE = (CHUNK_ROWS,11)
+        DTYPES = tuple(np.dtype(t) for t in (np.float32,np.int64,np.float32,np.float32))
+        # Each column extent is a multiple of 64 bytes for the exact Bees ABI.
+        OFFSETS = (0,CHUNK_ROWS*44,CHUNK_ROWS*132,CHUNK_ROWS*176,CHUNK_ROWS*220)
+
+        def __init__(self,storage):
+            backing = storage.empty(self.OFFSETS[-1],dtype=np.uint8)
+            self.arrays = tuple(backing[start:end].view(dtype).reshape(self.SHAPE)
+                                for start,end,dtype in zip(self.OFFSETS,self.OFFSETS[1:],self.DTYPES))
+            self.addresses = (tuple(a.ctypes.data for a in self.arrays)
+                              if all(a.flags.aligned and a.flags.writeable
+                                     for a in self.arrays) else None)
+            self.count = 0
+
+        def reserve(self):
+            row = self.count
+            self.count += 1
+            return self.arrays,row
+
+        def append(self,values):
+            arrays,row = self.reserve()
+            for column,value in zip(arrays,values):
+                column[row] = value
+            return arrays,row
 
     focal_keys = (BufferKey.CONTINUOUS_ACTION,BufferKey.DISCRETE_ACTION,
                   BufferKey.CONTINUOUS_LOG_PROBS,BufferKey.DISCRETE_LOG_PROBS,
@@ -6037,6 +6051,7 @@ def _full_team_agent_manager_type():
             self._direct_action_retention = (direct_prepared and retain_training
                 and shared_storage is not None and shared_storage.reusable)
             self._action_streams = {}
+            self._action_retention_scratch = None
             self._direct_groups = {}
             self._direct_unmasked = None
             self._direct_loss_mask = (np.ones(self._max_trajectory_length,dtype=np.bool_)
@@ -6076,56 +6091,66 @@ def _full_team_agent_manager_type():
         def _action_bank(self,agent):
             bank = self._action_streams.get(agent)
             if bank is None or bank.count==bank.CHUNK_ROWS:
-                bank = self._action_streams[agent] = FixedColumnBank(
-                    (np.float32,np.int64,np.float32,np.float32),self._shared_storage)
+                bank = self._action_streams[agent] = ActionColumnBank(self._shared_storage)
             return bank
 
         def _retain_action(self,agent,values):
             return self._action_bank(agent).append(values)
 
-        def retain_mapped_actions(self,worker_id,agent_ids,packed):
-            # The mapped GPU output is borrowed only during this call.
-            # Write the sampled training fields directly into final
-            # per-agent columns. Do not retain the environment action or
-            # entropy, which this feed-forward collector never consumes.
-            if (not self._direct_action_retention or
-                    packed.shape!=(len(agent_ids),56)):
+        def retain_mapped_actions(self,sources):
+            # A completion can contain many small independent arenas.
+            # Reserve their final per-agent columns and copy the borrowed
+            # mapped records with one native call, before releasing ownership.
+            from bees_native_observation_pack import available,retain_packed_action_cohort
+            if not self._direct_action_retention or any(
+                    packed.shape!=(len(ids),56) for _,ids,packed in sources):
                 raise RuntimeError("Invalid mapped training action retention.")
-            from bees_native_observation_pack import available,retain_packed_action_rows
-            count = len(agent_ids)
-            if (count<8 or packed.dtype!=np.float32
-                    or not packed.flags.c_contiguous or not available()):
-                return tuple(self._retain_action((worker_id,int(agent)),
-                                (row[:11],row[22:33],row[33:44],row[44:55]))
-                             for agent,row in zip(agent_ids,packed))
-            # Keep the per-agent streams (and their contiguous trajectory
-            # spans) unchanged. Reserve all destination rows, then copy
-            # the four final columns in one native call with no temporary
-            # action matrix or per-field Python slice/write.
-            sample = (packed[0,:11],packed[0,22:33],
-                      packed[0,33:44],packed[0,44:55])
-            addresses = np.empty((count,4),dtype=np.uintp)
-            indices = np.empty(count,dtype=np.int32)
+            if not sources:
+                return ()
+            count = sum(len(ids) for _,ids,_ in sources)
+            if not count:
+                return tuple(() for _ in sources)
+            if not available() or any(
+                    packed.dtype!=np.float32 or not packed.flags.c_contiguous
+                    or not packed.flags.aligned for _,_,packed in sources):
+                return tuple(tuple(self._retain_action((worker_id,int(agent)),
+                                    (row[:11],row[22:33],row[33:44],row[44:55]))
+                                   for agent,row in zip(ids,packed))
+                             for worker_id,ids,packed in sources)
+            scratch = self._action_retention_scratch
+            if scratch is None or len(scratch[0])<len(sources) or len(scratch[1])<count:
+                capacity = 1<<(max(count,len(sources))-1).bit_length()
+                scratch = self._action_retention_scratch = (
+                    np.empty((capacity,2),dtype=np.uintp),
+                    np.empty((capacity,4),dtype=np.uintp),
+                    np.empty(capacity,dtype=np.int32))
+            jobs,addresses,indices = scratch
             refs = []
+            cursor = 0
             eligible = True
-            for i,agent in enumerate(agent_ids):
-                bank = self._action_bank((worker_id,int(agent)))
-                arrays,row = bank.reserve(sample)
-                refs.append((arrays,row))
-                address = bank.action_addresses()
-                if address is False:
-                    eligible = False
-                else:
-                    addresses[i] = address
-                indices[i] = row
-            if not eligible or not retain_packed_action_rows(
-                    packed,addresses,indices,FixedColumnBank.CHUNK_ROWS):
+            for source,(worker_id,ids,packed) in enumerate(sources):
+                jobs[source] = packed.ctypes.data,len(ids)
+                local_refs = []
+                for agent in ids:
+                    bank = self._action_bank((worker_id,int(agent)))
+                    arrays,row = bank.reserve()
+                    local_refs.append((arrays,row))
+                    if bank.addresses is None:
+                        eligible = False
+                    else:
+                        addresses[cursor] = bank.addresses
+                    indices[cursor] = row
+                    cursor += 1
+                refs.append(tuple(local_refs))
+            if not eligible or not retain_packed_action_cohort(
+                    jobs[:len(sources)],addresses[:count],indices[:count],ActionColumnBank.CHUNK_ROWS):
                 # A native rejection may have written a prefix. Overwrite
-                # every reserved row using the exact original semantics.
-                for (arrays,index),row in zip(refs,packed):
-                    for column,value in zip(arrays,
-                            (row[:11],row[22:33],row[33:44],row[44:55])):
-                        column[index] = value
+                # every reserved row with the original NumPy semantics.
+                for (_,_,packed),local_refs in zip(sources,refs):
+                    for (arrays,index),row in zip(local_refs,packed):
+                        for column,value in zip(arrays,
+                                (row[:11],row[22:33],row[33:44],row[44:55])):
+                            column[index] = value
             return tuple(refs)
 
         @staticmethod
