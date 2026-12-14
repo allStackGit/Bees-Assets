@@ -592,7 +592,7 @@ class NativePocaSegmentedField:
 
     __slots__ = (
         "_fields", "_ends", "_length", "padding_value", "_capacity",
-        "_compact_large_numeric_rows",
+        "_compact_large_numeric_rows", "_numeric_schema_cache",
     )
 
     def __init__(
@@ -607,6 +607,7 @@ class NativePocaSegmentedField:
         self.padding_value = padding_value
         self._capacity = capacity
         self._compact_large_numeric_rows = compact_large_numeric_rows
+        self._numeric_schema_cache = None
         for field in fields:
             self.add_segment(field)
 
@@ -630,6 +631,7 @@ class NativePocaSegmentedField:
             self._fields.append(field)
             self._length += length
             self._ends.append(self._length)
+            self._numeric_schema_cache = None
 
     def __len__(self):
         return self._length
@@ -695,20 +697,28 @@ class NativePocaSegmentedField:
     def _numeric_segment_schema(self):
         import numpy as np
 
+        if self._numeric_schema_cache is False:
+            return None
+        if self._numeric_schema_cache is not None:
+            return self._numeric_schema_cache
         row_shape = None
         dtypes = []
         for field in self._fields:
             if not isinstance(field, np.ndarray) or field.ndim == 0 or \
                     field.dtype.kind not in "biuf":
+                self._numeric_schema_cache = False
                 return None
             if row_shape is None:
                 row_shape = field.shape[1:]
             elif field.shape[1:] != row_shape:
+                self._numeric_schema_cache = False
                 return None
             dtypes.append(field.dtype)
         if row_shape is None:
+            self._numeric_schema_cache = False
             return None
-        return row_shape, np.result_type(*dtypes)
+        self._numeric_schema_cache = (row_shape, np.result_type(*dtypes))
+        return self._numeric_schema_cache
 
     def _numeric_range_array(self, start, stop, dtype=None):
         import numpy as np
@@ -815,6 +825,7 @@ class NativePocaSegmentedField:
             self._fields[-1].append(value, padding_value=padding_value)
             self._length += 1
             self._ends[-1] = self._length
+            self._numeric_schema_cache = None
         else:
             self.add_segment(NativePocaField((value,)))
         self.padding_value = padding_value
@@ -837,6 +848,7 @@ class NativePocaSegmentedField:
         self._fields = [field] if field else []
         self._length = len(field)
         self._ends = [self._length] if field else []
+        self._numeric_schema_cache = None
 
     def shuffle_numeric_sequences(self, order, sequence_length):
         """Pack shuffled large numeric rows without materializing row references."""
@@ -874,6 +886,7 @@ class NativePocaSegmentedField:
         self._fields = [rows]
         self._length = selected
         self._ends = [selected]
+        self._numeric_schema_cache = (row_shape, rows.dtype)
         return True
 
     def _copy_numeric_range_to(self, destination, destination_start, source_start, count):
@@ -897,6 +910,7 @@ class NativePocaSegmentedField:
         self._fields.clear()
         self._ends.clear()
         self._length = 0
+        self._numeric_schema_cache = False
 
     def reset_field(self):
         self.clear()
