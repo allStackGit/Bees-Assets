@@ -282,20 +282,7 @@ class NativePocaFieldView:
         return np.array(self)
 
     def padded_to_batch(self, pad_value=0, dtype=None):
-        import itertools
-        import numpy as np
-
-        dtype = dtype or np.float32
-        if self and not isinstance(self[0], list):
-            return np.asanyarray(self, dtype=dtype)
-        shape = next((entry[0].shape for entry in self if entry), None)
-        if shape is None:
-            return []
-        rows = itertools.zip_longest(
-            *self,
-            fillvalue=np.full(shape, pad_value),
-        )
-        return [np.asanyarray(row, dtype=dtype) for row in rows]
+        return _padded_native_poca_rows(self, pad_value, dtype)
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
         return NativePocaField(self).get_batch(
@@ -422,20 +409,7 @@ class NativePocaSegmentedField:
         return np.array(self)
 
     def padded_to_batch(self, pad_value=0, dtype=None):
-        import itertools
-        import numpy as np
-
-        dtype = dtype or np.float32
-        if self and not isinstance(self[0], list):
-            return np.asanyarray(self, dtype=dtype)
-        shape = next((entry[0].shape for entry in self if entry), None)
-        if shape is None:
-            return []
-        rows = itertools.zip_longest(
-            *self,
-            fillvalue=np.full(shape, pad_value),
-        )
-        return [np.asanyarray(row, dtype=dtype) for row in rows]
+        return _padded_native_poca_rows(self, pad_value, dtype)
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
         import numpy as np
