@@ -268,11 +268,38 @@ class NativePocaSegmentedField:
         return [np.asanyarray(row, dtype=dtype) for row in rows]
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
-        return NativePocaField(self).get_batch(
-            batch_size=batch_size,
-            training_length=training_length,
-            sequential=sequential,
-        )
+        import numpy as np
+
+        if training_length is None:
+            training_length = 1
+        result = NativePocaField()
+        result.padding_value = self.padding_value
+        if sequential:
+            leftover = len(self) % training_length
+            available = len(self) // training_length + int(leftover != 0)
+            if batch_size is None:
+                batch_size = available
+            if batch_size > available:
+                raise ValueError("native PPO field batch exceeds its available rows")
+            selected = batch_size * training_length
+            if selected > len(self):
+                result.extend(self)
+                if self.contains_lists:
+                    padding = []
+                else:
+                    padding = np.asarray(self[-1], dtype=np.float32) * self.padding_value
+                result.extend([padding] * (training_length - leftover))
+                return result
+            result.extend(self[len(self) - selected:])
+            return result
+
+        if batch_size is None:
+            batch_size = len(self) - training_length + 1
+        if len(self) - training_length + 1 < batch_size:
+            raise ValueError("native PPO overlapping field batch exceeds its rows")
+        for end in range(len(self) - batch_size + 1, len(self) + 1):
+            result.extend(self[end - training_length:end])
+        return result
 
 
 class NativePocaBuffer(MutableMapping):
