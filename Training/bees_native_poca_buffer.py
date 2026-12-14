@@ -68,7 +68,7 @@ class NativePocaField(list):
                 else:
                     padding = np.asarray(self[-1], dtype=np.float32) * self.padding_value
                 return self[:] + [padding] * (training_length - leftover)
-            return self[-batch_size * training_length:]
+            return self[len(self) - batch_size * training_length:]
 
         if batch_size is None:
             batch_size = len(self) - training_length + 1
