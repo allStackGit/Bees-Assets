@@ -115,6 +115,24 @@ class NativePocaRound:
             self.collected_rewards[name] = defaultdict(float)
         self._step = policy.get_current_step()
 
+    def load_checkpoint(self, behavior_spec, checkpoint):
+        """Initialize this round's resident policy and optimizer from weights."""
+        policy = self.create_policy(behavior_spec)
+        for name, module in policy.get_modules().items():
+            module.load_state_dict(checkpoint[name])
+        self.add_policy(policy)
+        optimizer_modules = self.optimizer.get_modules()
+        if any(name in checkpoint for name in optimizer_modules):
+            for name, module in optimizer_modules.items():
+                module.load_state_dict(checkpoint[name])
+        return optimizer_modules
+
+    def checkpoint_modules(self):
+        """Return the policy and optimizer modules at one update boundary."""
+        if self.policy is None or self.optimizer is None:
+            raise RuntimeError("native POCA round has no initialized learner")
+        return {**self.policy.get_modules(), **self.optimizer.get_modules()}
+
     @property
     def reward_signals(self):
         """Reward-signal implementations used by trajectory bookkeeping."""

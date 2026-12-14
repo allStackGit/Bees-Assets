@@ -2062,14 +2062,10 @@ def main():
         optimizer_factory=optimizer_factory,
         policy_factory=policy_factory,
     )
-    policy = trainer.create_policy(mlagents_behavior_spec())
-    for name, module in policy.get_modules().items():
-        module.load_state_dict(checkpoint[name])
-    trainer.add_policy(policy)
-    optimizer_modules = trainer.optimizer.get_modules()
-    if any(name in checkpoint for name in optimizer_modules):
-        for name, module in optimizer_modules.items():
-            module.load_state_dict(checkpoint[name])
+    optimizer_modules = trainer.load_checkpoint(
+        mlagents_behavior_spec(), checkpoint,
+    )
+    policy = trainer.policy
     # load_state_dict copies checkpoint tensors into these already-created
     # modules. The deserialized CPU checkpoint is no longer an input after
     # this boundary; keeping it live duplicates model and Adam state through
@@ -2383,7 +2379,7 @@ def main():
             receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
         ):
             pass
-    modules = {**policy.get_modules(), **optimizer_modules}
+    modules = trainer.checkpoint_modules()
     next_model_consensus_sha = None
     if learner_workers > 1:
         # Every rank must produce identical model and Adam checkpoint state.
