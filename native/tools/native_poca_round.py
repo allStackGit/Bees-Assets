@@ -106,5 +106,8 @@ class NativePocaRound:
                 self.reward_buffer.appendleft(value)
             rewards[agent_id] = 0.0
 
-    def _update_policy(self):
+    def update(self):
+        """Apply one learner update through the installed native POCA kernel."""
+        if self.policy is None or self.optimizer is None:
+            raise RuntimeError("native POCA round has no initialized learner")
         return self._update_policy_impl(self)

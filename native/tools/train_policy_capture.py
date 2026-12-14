@@ -2268,8 +2268,8 @@ def main():
     with OptimizerResourceSampler(torch, device) as resources:
         update_started = time.perf_counter()
         update_cpu_started = time.process_time()
-        if not trainer._update_policy():
-            raise RuntimeError("MA-POCA did not update its policy")
+        if not trainer.update():
+            raise RuntimeError("native MA-POCA did not update its policy")
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         update_wall_seconds = time.perf_counter() - update_started
