@@ -2117,9 +2117,15 @@ def run_local_inference_owner(directory: Path) -> int:
     pending_cohorts = collections.deque()
     dispatch_wake = threading.Event()
 
+    def wake_dispatch():
+        # Producers publish their work before setting this level-triggered
+        # event. The dispatcher clears it before rechecking all producers.
+        if not dispatch_wake.is_set():
+            dispatch_wake.set()
+
     def enqueue_pending(item):
         pending.put(item)
-        dispatch_wake.set()
+        wake_dispatch()
     from bees_arena_shared_actions import ActionMappings
     action_mappings = ActionMappings(directory.parent)
 
@@ -2173,18 +2179,46 @@ def run_local_inference_owner(directory: Path) -> int:
     # Thread CPU clocks exclude socket blocking and GPU synchronization.
     stage_lock=threading.Lock()
     stage_totals=collections.Counter(direct_action_dma_rows=0, direct_action_dma_bytes=0,
-                                    staged_shared_action_rows=0,work_coalesced_requests=0,
+                                    staged_shared_action_rows=0,native_action_publication_rows=0,
+                                    native_action_publication_batches=0,work_coalesced_requests=0,
                                     work_coalesced_agents=0,preparation_start_wait_count=0,
                                     preparation_start_wait_wall_seconds=0.,
                                     direct_mapped_plan_batches=0,direct_mapped_plan_agents=0,
                                     direct_sparse_observation_rows=0,direct_mapped_source_bytes=0)
     stage_maxima={}
+    stage_local=threading.local()
+    stage_shards=[]
+
+    def merge_maxima(destination,source):
+        for name,elapsed in source.items():
+            destination[name]=max(destination.get(name,0.0),elapsed)
+
     def add_stage(*, maximum=None, **values):
-        with stage_lock:
-            stage_totals.update(values)
+        shard=getattr(stage_local,"shard",None)
+        if shard is None:
+            shard=(threading.Lock(),collections.Counter(),{})
+            with stage_lock:
+                stage_shards.append(shard)
+            stage_local.shard=shard
+        lock,totals,maxima=shard
+        # Hot counters no longer contend on a service-wide lock. The
+        # sampler takes consistent snapshots of these independent shards.
+        with lock:
+            totals.update(values)
             if maximum is not None:
                 name,elapsed=maximum
-                stage_maxima[name]=max(stage_maxima.get(name,0.0),elapsed)
+                maxima[name]=max(maxima.get(name,0.0),elapsed)
+
+    def retire_stage_shard():
+        shard=getattr(stage_local,"shard",None)
+        if shard is None:
+            return
+        lock,totals,maxima=shard
+        with stage_lock,lock:
+            stage_totals.update(totals)
+            merge_maxima(stage_maxima,maxima)
+            stage_shards.remove(shard)
+        del stage_local.shard
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
     last_metric_at = 0.0
@@ -2308,6 +2342,8 @@ def run_local_inference_owner(directory: Path) -> int:
                               reply_wire_frames=1)
             except (EOFError,OSError):
                 connection.close()
+            finally:
+                retire_stage_shard()
         writer = threading.Thread(target=send_replies,daemon=True,
                                   name="bees-local-inference-replies")
         writer.start()
@@ -2368,6 +2404,7 @@ def run_local_inference_owner(directory: Path) -> int:
         except (EOFError, OSError):
             pass
         finally:
+            retire_stage_shard()
             replies.put(None)
             connection.close()
             # Queued requests retain exported views even if their client
@@ -2555,8 +2592,14 @@ def run_local_inference_owner(directory: Path) -> int:
                 raise RuntimeError("Invalid remote inference GPU memory sample.")
             gpu_capacity["gpu_memory_used_fraction"] = (total-free)/total
         with stage_lock:
-            stages=dict(stage_totals)
-            stages.update(stage_maxima)
+            totals=stage_totals.copy()
+            maxima=stage_maxima.copy()
+            for lock,shard_totals,shard_maxima in stage_shards:
+                with lock:
+                    totals.update(shard_totals)
+                    merge_maxima(maxima,shard_maxima)
+            stages=dict(totals)
+            stages.update(maxima)
         return {
             **gpu_capacity,**stages,
             "schema_version": 1, "job_id": metrics_job, "sampled_monotonic": now,
@@ -2647,6 +2690,31 @@ def run_local_inference_owner(directory: Path) -> int:
     # Each input slot belongs to exactly one preparation, ready plan or DMA.
     from concurrent.futures import ThreadPoolExecutor
     active = {}
+    active_depths=collections.Counter()
+    active_graph_lanes={}
+    active_graph_counts=collections.Counter()
+
+    def register_active(slot,item):
+        active[slot]=item
+        graph_key,lane=item[7:9]
+        active_depths[lane]+=1
+        if graph_key is not None:
+            active_graph_lanes[graph_key]=lane
+            active_graph_counts[graph_key]+=1
+
+    def remove_active(slot):
+        item=active.pop(slot)
+        graph_key,lane=item[7:9]
+        active_depths[lane]-=1
+        if not active_depths[lane]:
+            del active_depths[lane]
+        if graph_key is not None:
+            active_graph_counts[graph_key]-=1
+            if not active_graph_counts[graph_key]:
+                del active_graph_counts[graph_key]
+                del active_graph_lanes[graph_key]
+        return item
+
     # Device submissions and CPU output delivery have separate credits.
     # Only the dispatcher owns GPU events, graph/model state and HIP
     # registration leases. CPU lanes handle completed contiguous D2H
@@ -2670,6 +2738,7 @@ def run_local_inference_owner(directory: Path) -> int:
     # Borrowers keep a single submission under their learner-priority lease.
     execution_width = len(graph_cache.streams)*(1 if overflow else 2)
     input_slots = [{} for _ in range(execution_width+preparation_width+ready_credit+delivery_credit)]
+    free_slots=set(range(len(input_slots)))
     # Windows cannot unlink mapped files. Keep a single shared cache per
     # live player, with slot-owned borrows and an explicit retirement fence.
     # Linux keeps its preparation LRU and persistent HIP registrations.
@@ -2747,61 +2816,69 @@ def run_local_inference_owner(directory: Path) -> int:
             stage_cpu=time.thread_time()
             offset=0
             replies=[]
-            dma_rows=staged_rows=0
-            # Validate the contiguous output once, before publishing any
-            # early marker. Per-arena publication still checks boundary
-            # ownership; it need not re-scan the same numerical rows.
-            validated = (on_cpu_lane and isinstance(output,tuple)
-                         and output[:3]==("action-rows",11,11)
-                         and output[3].dtype==np.float32)
-            if validated and not np.isfinite(output[3][:count,:33]).all():
-                raise RuntimeError("Nonfinite packed arena actions.")
-            for steps,_,result in group:
-                end=offset+len(steps)
-                if isinstance(output,tuple) and output[0]=="direct-shared-action-rows":
-                    _,c,d=output
-                    value=("shared-action-rows",c,d)
-                    dma_rows+=len(steps)
-                elif isinstance(output,tuple) and output[0]=="action-rows":
-                    _,c,d,array=output
-                    rows=array[offset:end]
-                    shared = False
-                    if getattr(steps, "_bees_shared_action_targets", ()):
-                        if c != 11 or d != 11:
-                            raise ValueError("Shared arena action ABI differs.")
-                        shared = mappings.write_packed(steps, rows)
-                    if shared:
-                        staged_rows+=len(steps)
-                        # The numerical policy result is already in the
-                        # arena's final mapping. Return completion only.
-                        value = ("shared-action-rows", c, d)
+            dma_rows=staged_rows=native_published_rows=0
+            native_packed=(on_cpu_lane and isinstance(output,tuple)
+                           and output[:3]==("action-rows",11,11)
+                           and output[3].dtype==np.float32)
+            if native_packed and mappings.publish_packed_cohort(
+                    group,output[3][:count],input_slots[input_slot],
+                    input_slots[input_slot]["action_target_count"],changed_mappings):
+                shared_value=("shared-action-rows",11,11)
+                replies=[(result,shared_value) for _,_,result in group]
+                staged_rows=native_published_rows=count
+            else:
+                # Validate the contiguous output once, before publishing any
+                # early marker. Per-arena publication still checks boundary
+                # ownership; it need not re-scan the same numerical rows.
+                validated = native_packed
+                if validated and not np.isfinite(output[3][:count,:33]).all():
+                    raise RuntimeError("Nonfinite packed arena actions.")
+                for steps,_,result in group:
+                    end=offset+len(steps)
+                    if isinstance(output,tuple) and output[0]=="direct-shared-action-rows":
+                        _,c,d=output
+                        value=("shared-action-rows",c,d)
+                        dma_rows+=len(steps)
+                    elif isinstance(output,tuple) and output[0]=="action-rows":
+                        _,c,d,array=output
+                        rows=array[offset:end]
+                        shared = False
+                        if getattr(steps, "_bees_shared_action_targets", ()):
+                            if c != 11 or d != 11:
+                                raise ValueError("Shared arena action ABI differs.")
+                            shared = mappings.write_packed(steps, rows)
+                        if shared:
+                            staged_rows+=len(steps)
+                            # The numerical policy result is already in the
+                            # arena's final mapping. Return completion only.
+                            value = ("shared-action-rows", c, d)
+                        else:
+                            # Only a legacy/mixed reply must outlive the pinned
+                            # destination. Mapped cohorts never copy to an
+                            # intermediate ordinary host matrix.
+                            if release_output is not None:
+                                rows = rows.copy()
+                            value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
+                                   else _decode_structured_action_rows(rows,c,d))
                     else:
-                        # Only a legacy/mixed reply must outlive the pinned
-                        # destination. Mapped cohorts never copy to an
-                        # intermediate ordinary host matrix.
-                        if release_output is not None:
-                            rows = rows.copy()
-                        value=(("action-rows",c,d,rows) if isinstance(result,AsyncReply)
-                               else _decode_structured_action_rows(rows,c,d))
-                else:
-                    value={name:_slice_local_inference(field,offset,end)
-                           for name,field in output.items()}
-                    if getattr(steps, "_bees_shared_action_targets", ()):
-                        action = value["env_action"]
-                        mappings.write(steps, action.continuous, action.discrete)
-                # All numeric rows are visible before publishing the
-                # per-behavior release marker. The collector's completion
-                # socket is now only needed for training ownership.
-                packed = isinstance(output,tuple) and output[0] in (
-                    "action-rows","direct-shared-action-rows")
-                if not packed and getattr(steps,"_bees_early_action_targets",()):
-                    action = value["action"]
-                    if not (np.isfinite(action.continuous).all() and np.isfinite(action.discrete).all()):
-                        raise RuntimeError("Nonfinite early arena policy output.")
-                mappings.publish_early(steps,packed=packed,changed=changed_mappings,
-                                       validated=validated)
-                replies.append((result,value))
-                offset=end
+                        value={name:_slice_local_inference(field,offset,end)
+                               for name,field in output.items()}
+                        if getattr(steps, "_bees_shared_action_targets", ()):
+                            action = value["env_action"]
+                            mappings.write(steps, action.continuous, action.discrete)
+                    # All numeric rows are visible before publishing the
+                    # per-behavior release marker. The collector's completion
+                    # socket is now only needed for training ownership.
+                    packed = isinstance(output,tuple) and output[0] in (
+                        "action-rows","direct-shared-action-rows")
+                    if not packed and getattr(steps,"_bees_early_action_targets",()):
+                        action = value["action"]
+                        if not (np.isfinite(action.continuous).all() and np.isfinite(action.discrete).all()):
+                            raise RuntimeError("Nonfinite early arena policy output.")
+                    mappings.publish_early(steps,packed=packed,changed=changed_mappings,
+                                           validated=validated)
+                    replies.append((result,value))
+                    offset=end
             # A completed GPU cohort can contain many arenas from the same
             # player. Publish all release markers before waking that player
             # once, rather than issuing a futex wake for every logical reply.
@@ -2815,7 +2892,9 @@ def run_local_inference_owner(directory: Path) -> int:
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu,
                       direct_action_dma_rows=dma_rows,
                       direct_action_dma_bytes=dma_rows*56*4,
-                      staged_shared_action_rows=staged_rows)
+                      staged_shared_action_rows=staged_rows,
+                      native_action_publication_rows=native_published_rows,
+                      native_action_publication_batches=int(native_published_rows>0))
             if not on_cpu_lane:
                 account(1,len(group),count,0,started,time.perf_counter())
             return True
@@ -2862,15 +2941,24 @@ def run_local_inference_owner(directory: Path) -> int:
                 if not future.done():
                     continue
                 del delivering[slot]
-                if future.result():
-                    account(1,len(group),count,0,started,time.perf_counter())
+                try:
+                    if future.result():
+                        account(1,len(group),count,0,started,time.perf_counter())
+                finally:
+                    free_slots.add(slot)
                 completed = True
+            unready_lanes=set()
             for ticket,(group,count,output,started,submitted,retained,input_slot,graph_key,lane) in tuple(active.items()):
+                if lane in unready_lanes:
+                    continue
                 if getattr(output,"cpu_delivery",False) and len(delivering)>=delivery_credit:
                     continue
                 if not output.ready():
+                    # Events on one stream are ordered. A later event
+                    # cannot be ready before this earlier submission.
+                    unready_lanes.add(lane)
                     continue
-                del active[ticket]
+                remove_active(ticket)
                 now=time.perf_counter()
                 elapsed=now-submitted
                 add_stage(device_completion_wall_seconds=elapsed,
@@ -2880,11 +2968,14 @@ def run_local_inference_owner(directory: Path) -> int:
                     future=delivery_executor.submit(deliver_cpu,group,count,output,
                         started,submitted,input_slot,now)
                     delivering[input_slot]=(future,group,count,started,submitted)
-                    future.add_done_callback(lambda _: dispatch_wake.set())
+                    future.add_done_callback(lambda _: wake_dispatch())
                 else:
                     add_stage(completion_queue_wait_wall_seconds=0.0,
                               completion_queue_wait_count=1)
-                    deliver(group,count,output,started,submitted,input_slot)
+                    try:
+                        deliver(group,count,output,started,submitted,input_slot)
+                    finally:
+                        free_slots.add(input_slot)
                 completed = True
             if completed:
                 return True
@@ -2960,8 +3051,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     graph_key=graph_cache.prepared_key(policy,host_plan)
                     if graph_key not in graph_cache.entries:
                         graph_key=None
-                    active[input_slot]=(group,len(combined),output,
-                                        assembly_started,submitted,host_plan,input_slot,graph_key,lane)
+                    register_active(input_slot,(group,len(combined),output,
+                                        assembly_started,submitted,host_plan,input_slot,graph_key,lane))
                 else:
                     deliver(group,len(combined),output,assembly_started,submitted,input_slot)
                 # Active completion (or deliver) owns the registration now.
@@ -2979,7 +3070,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # cohort must not be delivered twice or retain its slot forever.
             for ticket,item in tuple(active.items()):
                 if item[0] is group:
-                    del active[ticket]
+                    remove_active(ticket)
                     try:
                         item[2]()  # wait for completion before releasing storage
                     except Exception:
@@ -3058,6 +3149,7 @@ def run_local_inference_owner(directory: Path) -> int:
         stage_cpu=time.thread_time()
         from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
         from bees_arena_shared_actions import MappedLocalDecisions
+        from bees_native_observation_pack import MappedGraphSources,available
         if any(isinstance(steps,MappedLocalDecisions) for steps,_,_ in group):
             if windows_slot_mappings is not None:
                 mappings = slot_mappings(input_slot)
@@ -3068,24 +3160,31 @@ def run_local_inference_owner(directory: Path) -> int:
                     with observation_cache_lock:
                         observation_caches.append(mappings)
             structured = _structured_graph_eligible(policy)
-            if (structured and graph_cache.enabled and all(
+            if (structured and graph_cache.enabled and available() and all(
                     isinstance(steps,MappedLocalDecisions) for steps,_,_ in group)):
                 combined=_MappedInferenceCohort(group)
                 mapping_started=time.perf_counter()
+                buffers=input_slots[input_slot]
+                sources=buffers.get("mapped_sources")
+                if sources is None or sources.capacity<len(combined):
+                    sources=buffers["mapped_sources"]=MappedGraphSources(
+                        1<<(len(combined)-1).bit_length())
+                sources.reset()
                 protected=set()
-                spans=tuple(span for steps in combined.parts
-                            for span in steps.observation_parts(mappings,protected))
-                ids=[agent for _,local_ids,_ in group for agent in local_ids]
-                add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu,
-                          mapped_read_wall_seconds=time.perf_counter()-mapping_started)
-                plan_cpu=time.thread_time()
-                plan_wall=time.perf_counter()
-                host_plan=_prepare_structured_inference(policy,combined,graph_cache,
-                    host_buffers=input_slots[input_slot],mapped_parts=spans)
-                # No exported mmap view is kept in the prepared result.
-                sparse_rows=sum(part.ndim==1 for part in spans)
-                source_bytes=sum(part.nbytes for part in spans)
-                del spans
+                try:
+                    for steps in combined.parts:
+                        steps.append_native_observations(mappings,protected,sources)
+                    add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu,
+                              mapped_read_wall_seconds=time.perf_counter()-mapping_started)
+                    plan_cpu=time.thread_time()
+                    plan_wall=time.perf_counter()
+                    host_plan=_prepare_structured_inference(policy,combined,graph_cache,
+                        host_buffers=buffers,mapped_parts=sources)
+                    sparse_rows=sources.sparse_rows
+                    source_bytes=sources.source_bytes
+                finally:
+                    # Only the compact pinned plan survives preparation.
+                    sources.release()
                 add_stage(host_plan_cpu_seconds=time.thread_time()-plan_cpu,
                           mapped_plan_wall_seconds=time.perf_counter()-plan_wall,
                           mapped_plan_samples=1)
@@ -3098,7 +3197,10 @@ def run_local_inference_owner(directory: Path) -> int:
                               direct_mapped_source_bytes=source_bytes,
                               batch_assembly_wall_seconds=time.perf_counter()-assembly_started,
                               batch_assembly_count=1)
-                    return combined,ids,host_plan,assembly_started,time.perf_counter()
+                    # This exact feed-forward actor consumes observations
+                    # and masks, never vendor agent IDs. The fallback below
+                    # retains the original IDs and complete decision metadata.
+                    return combined,(),host_plan,assembly_started,time.perf_counter()
                 # Unavailable native compiler/unsupported layout: retain
                 # the existing lossless compact preparation path.
                 stage_cpu=time.thread_time()
@@ -3188,6 +3290,7 @@ def run_local_inference_owner(directory: Path) -> int:
     target_agents = 32 if overflow else 128
     wave_target = target_agents if overflow else target_agents*len(graph_cache.streams)
     work=collections.deque()
+    work_tail={}
     work_requests=work_agents=0
     preparing={}
     ready=collections.deque()
@@ -3210,10 +3313,9 @@ def run_local_inference_owner(directory: Path) -> int:
             current=[]
             rows=0
             if not overflow:
-                previous=next((members for other,members in reversed(work)
-                               if other==key),None)
-                if previous is not None:
-                    used=sum(len(steps) for steps,_,_ in previous)
+                tail=work_tail.get(key)
+                if tail is not None:
+                    previous,used=tail
                     prefix=0
                     for item in group:
                         count=len(item[0])
@@ -3224,6 +3326,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         prefix+=1
                         appended_requests+=1
                         appended_agents+=count
+                    work_tail[key]=(previous,used)
                     group=group[prefix:]
             for item in group:
                 count=len(item[0])
@@ -3239,7 +3342,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 chunks.append(collections.deque(parts))
         while chunks:
             for parts in chunks:
-                work.append(parts.popleft())
+                key,members=parts.popleft()
+                work.append((key,members))
+                if not overflow:
+                    work_tail[key]=(members,sum(len(steps) for steps,_,_ in members))
             chunks=[parts for parts in chunks if parts]
         if appended_requests:
             add_stage(work_coalesced_requests=appended_requests,
@@ -3251,8 +3357,7 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def dispatch_once(*, prepare=True):
         nonlocal next_forced_capture,work_requests,work_agents
-        while retire_wave():
-            pass
+        retire_wave()
         graph_cache.finish_timings()
         for future,(key,group,slot) in tuple(preparing.items()):
             if not future.done():
@@ -3262,6 +3367,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 plan=future.result()
                 ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
             except Exception as exc:
+                free_slots.add(slot)
                 for _,_,result in group:
                     respond(result,error=exc)
         # Launch any ready plan instead of waiting for the oldest
@@ -3272,9 +3378,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # host completion only on the SAME stream: the preceding
             # D2H is ordered before the next H2D/replay. Never allow
             # simultaneous use of these addresses on different streams.
-            depths=collections.Counter(item[8] for item in active.values())
-            busy_graphs={item[7]:item[8] for item in active.values()
-                         if item[7] is not None}
+            depths=active_depths
+            busy_graphs=active_graph_lanes
             free=set(range(len(graph_cache.streams)))-depths.keys()
             index=lane=None
             # Prefer independent work on idle streams.
@@ -3327,6 +3432,8 @@ def run_local_inference_owner(directory: Path) -> int:
             del ready[index]
             graph_cache.capture_permitted=not active and not preparing
             launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
+            if slot not in active:
+                free_slots.add(slot)
             if forced_capture:
                 next_forced_capture=time.monotonic()+1.0
             # A single pass checks all active lanes. The next scheduler
@@ -3335,15 +3442,13 @@ def run_local_inference_owner(directory: Path) -> int:
             retire_wave()
         if not prepare or not work or capture_waiting or not preparation_available():
             return capture_waiting
-        used_slots={item[6] for item in active.values()}
-        used_slots.update(delivering)
-        used_slots.update(item[2] for item in preparing.values())
-        used_slots.update(item[2] for item in ready)
-        while work and preparation_available():
-            slot=next((i for i in range(len(input_slots)) if i not in used_slots),None)
-            if slot is None:
-                break
+        while work and preparation_available() and free_slots:
+            slot=min(free_slots)
+            free_slots.remove(slot)
             key,group=work.popleft()
+            tail=work_tail.get(key)
+            if tail is not None and tail[0] is group:
+                del work_tail[key]
             work_requests-=len(group)
             work_agents-=sum(len(steps) for steps,_,_ in group)
             if overflow and not active and not preparing and not ready and not work:
@@ -3354,13 +3459,13 @@ def run_local_inference_owner(directory: Path) -> int:
                     plan=prepare_cohort(key,group,slot)
                     ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
                 except Exception as exc:
+                    free_slots.add(slot)
                     for _,_,result in group:
                         respond(result,error=exc)
             else:
                 future=prepare_executor.submit(prepare_cohort,key,group,slot)
                 preparing[future]=(key,group,slot)
-                future.add_done_callback(lambda _: dispatch_wake.set())
-            used_slots.add(slot)
+                future.add_done_callback(lambda _: wake_dispatch())
         return capture_waiting
 
     def wait_dispatch(capture_waiting):
@@ -3371,7 +3476,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 # if the oldest host plan is still assembling. Clear before
                 # checking both producers to avoid losing either wakeup.
                 dispatch_wake.clear()
-                if pending_empty() and not any(f.done() for f in preparing):
+                if (pending_empty() and not any(f.done() for f in preparing)
+                        and not any(item[0].done() for item in delivering.values())):
                     dispatch_wake.wait()
             else:
                 from concurrent.futures import wait, FIRST_COMPLETED
@@ -3424,8 +3530,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # staged work. Avoid a second complete HIP event scan on
             # every busy dispatcher iteration.
             if not (work or preparing or ready):
-                while retire_wave():
-                    pass
+                retire_wave()
             if curriculum_status and time.monotonic()>=next_curriculum_poll:
                 now=time.monotonic()
                 next_curriculum_poll=now+5
@@ -3521,8 +3626,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         capture_waiting=dispatch_once()
                     wait_dispatch(capture_waiting)
                     continue
-                while retire_wave():
-                    pass
+                retire_wave()
                 if active and os.name == "nt":
                     poll_timer.pause()
                 if not active and primary_lease.guard is not None:
@@ -3595,10 +3699,8 @@ def run_local_inference_owner(directory: Path) -> int:
                         identity = batch_identities.get(item[1][1],item[1][1])
                         cohort_agents[identity] = cohort_agents.get(identity,0)+rows
                         largest_cohort = max(largest_cohort,cohort_agents[identity])
-                    # No waiting for additional requests: the next
-                    # iteration either consumes a queued cohort or ends.
-                    if pending_empty():
-                        break
+                    # take_pending is nonblocking. Avoid a separate
+                    # queue-lock acquisition for every admitted cohort.
                 except queue.Empty:
                     break
 

@@ -1120,6 +1120,7 @@ class EventProgress:
                     ("output_wait_cpu_seconds","seconds"),("reply_split_cpu_seconds","seconds"),
                     ("direct_action_dma_rows","count"),("direct_action_dma_bytes","bytes"),
                     ("staged_shared_action_rows","count"),
+                    ("native_action_publication_rows","count"),("native_action_publication_batches","count"),
                     ("dma_plan_rejections","count"),("dma_unmapped_rejections","count"),
                     ("dma_registration_rejections","count"),
                     ("mapped_observation_rows","count"),("mapped_observation_bytes","bytes"),

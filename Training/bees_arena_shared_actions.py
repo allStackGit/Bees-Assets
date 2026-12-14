@@ -144,6 +144,7 @@ class ActionMemory:
         self.path, self.mapping, self.owned = Path(path), mapping, owned
         self._acknowledged = False
         self._observation_chunks = {}
+        self._base_address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
 
     @classmethod
     def create(cls, directory, arena_count):
@@ -366,10 +367,16 @@ class ActionMemory:
                          *(descriptor if descriptor is not None else (0,0,0,0)))
 
     def indexed_observation(self,arena,reference):
-        import fcntl
         if len(reference)!=24 or reference[:4]!=INDEXED_OBSERVATION_REFERENCE:
             raise ValueError("Invalid indexed observation reference.")
         _,pid,fd,offset,token,row = struct.unpack("<4sIIIII",reference)
+        view,delta,lo,hi=self._indexed_extent(arena,pid,fd,offset,token,row)
+        positions = np.ndarray(hi-lo,dtype="<u2",buffer=view,offset=delta+OBS_CHUNK_POSITIONS+lo*2)
+        values = np.ndarray((hi-lo,32),dtype="<f4",buffer=view,offset=delta+OBS_CHUNK_VALUES+lo*128)
+        return IndexedObservationRow(positions,values)
+
+    def _indexed_extent(self,arena,pid,fd,offset,token,row):
+        import fcntl
         if not pid or not token or row>=OBS_CHUNK_ROWS or offset%64:
             raise ValueError("Invalid indexed observation extent.")
         key = (pid,fd,offset,token)
@@ -399,9 +406,39 @@ class ActionMemory:
         lo,hi = struct.unpack_from("<qq",view,delta+OBS_CHUNK_OFFSETS+row*8)
         if not 0<=lo<=hi<=used or hi-lo>(OBSERVATION_WIDTH+31)//32:
             raise ValueError("Invalid indexed observation row.")
-        positions = np.ndarray(hi-lo,dtype="<u2",buffer=view,offset=delta+OBS_CHUNK_POSITIONS+lo*2)
-        values = np.ndarray((hi-lo,32),dtype="<f4",buffer=view,offset=delta+OBS_CHUNK_VALUES+lo*128)
-        return IndexedObservationRow(positions,values)
+        return view,delta,lo,hi
+
+    def append_native_observations(self,arena,references,sources):
+        """Resolve the validated wire descriptors directly into native pointers."""
+        _offset(arena)
+        if arena>=struct.unpack_from("<I",self.mapping,4)[0]:
+            raise ValueError("Invalid observation arena population.")
+        start=OBSERVATION_BASE+arena*OBSERVATION_SLOT_BYTES
+        descriptors=(references.descriptors() if isinstance(references,PackedObservationReferences)
+                     else _observation_descriptors(references))
+        previous_dense=False
+        for descriptor in descriptors:
+            if descriptor[0]==INDEXED_OBSERVATION_REFERENCE:
+                previous_dense=False
+                view,delta,lo,hi=self._indexed_extent(arena,*descriptor[1:])
+                base=sources.chunk_address(view)+delta
+                sources.append(base+OBS_CHUNK_VALUES+lo*128,
+                               base+OBS_CHUNK_POSITIONS+lo*2,1,hi-lo,(hi-lo)*130)
+                continue
+            _,offset,size=descriptor
+            if (offset%4 or not 0<size<=OBSERVATION_ROW_BYTES
+                    or offset+size>OBSERVATION_SLOT_BYTES):
+                raise ValueError("Invalid mapped observation extent.")
+            if size==OBSERVATION_ROW_BYTES:
+                encoding=-1
+            else:
+                if (not 36<=size<OBSERVATION_ROW_BYTES or (size-36)%128
+                        or self.mapping[start+offset:start+offset+4]!=b"BBO2"):
+                    raise ValueError("Invalid mapped sparse observation.")
+                encoding=(size-36)//128
+            sources.append(self._base_address+start+offset,0,1,encoding,size,
+                           merge_dense=previous_dense)
+            previous_dense=encoding==-1
 
     def observation_parts(self,arena,references):
         _offset(arena)
@@ -618,6 +655,61 @@ class MappedArenaServer:
         self.memory.close()
 
 
+def _observation_descriptors(references):
+    for ref in references:
+        if isinstance(ref,bytes):
+            if len(ref)==12 and ref[:4]==OBSERVATION_REFERENCE:
+                yield struct.unpack("<4sII",ref)
+                continue
+            if len(ref)==24 and ref[:4]==INDEXED_OBSERVATION_REFERENCE:
+                yield struct.unpack("<4sIIIII",ref)
+                continue
+        raise ValueError("Invalid mapped observation reference.")
+
+
+class PackedObservationReferences:
+    """One lossless wire buffer instead of a pickle object per observed row."""
+    __slots__=("data","count")
+
+    def __init__(self,data,count):
+        if (not isinstance(data,bytes) or type(count) is not int or count<0
+                or not count*12<=len(data)<=count*24):
+            raise ValueError("Invalid packed observation descriptors.")
+        self.data,self.count=data,count
+
+    def __len__(self):
+        return self.count
+
+    def __reduce__(self):
+        return type(self),(self.data,self.count)
+
+    def _ranges(self):
+        cursor=0
+        for _ in range(self.count):
+            tag=self.data[cursor:cursor+4]
+            if tag==OBSERVATION_REFERENCE:
+                size=12
+            elif tag==INDEXED_OBSERVATION_REFERENCE:
+                size=24
+            else:
+                raise ValueError("Invalid packed observation reference.")
+            if cursor+size>len(self.data):
+                raise ValueError("Truncated packed observation reference.")
+            yield cursor,size
+            cursor+=size
+        if cursor!=len(self.data):
+            raise ValueError("Trailing packed observation descriptors.")
+
+    def descriptors(self):
+        for cursor,size in self._ranges():
+            yield struct.unpack_from("<4sII" if size==12 else "<4sIIIII",
+                                     self.data,cursor)
+
+    def __iter__(self):
+        for cursor,size in self._ranges():
+            yield self.data[cursor:cursor+size]
+
+
 class MappedLocalDecisions:
     """Inference request containing only player observation references and metadata.
 
@@ -632,6 +724,20 @@ class MappedLocalDecisions:
 
     def __len__(self):
         return len(self.agent_id)
+
+    def __reduce_ex__(self,protocol):
+        if protocol<5 or type(self) is not MappedLocalDecisions:
+            return super().__reduce_ex__(protocol)
+        # Retain all vendor metadata and dynamically attached action
+        # ownership. Only the already mapped row descriptors change form.
+        state=self.__dict__.copy()
+        sources=state.pop("sources")
+        packed=tuple((name,arena,refs if isinstance(refs,PackedObservationReferences)
+                      else PackedObservationReferences(b"".join(refs),len(refs)))
+                     for name,arena,refs in sources)
+        fields=tuple(state.pop(name) for name in
+                     ("reward","agent_id","action_mask","group_id","group_reward"))
+        return type(self),(packed,*fields),state or None
 
     @classmethod
     def from_entries(cls, entries, action_spec):
@@ -676,6 +782,15 @@ class MappedLocalDecisions:
                 for i, width in enumerate(action_spec.discrete_branches)]
         return cls(sources, field("reward"), field("agent_id"), masks,
                    field("group_id"), field("group_reward"))
+
+    def append_native_observations(self,mappings,protected,sources):
+        before=sources.row_count
+        for name,arena,references in self.sources:
+            memory=mappings.get(name,protected)
+            protected.add(memory)
+            memory.append_native_observations(arena,references,sources)
+        if sources.row_count-before!=len(self):
+            raise ValueError("Incomplete mapped inference observation rows.")
 
     def observation_parts(self,mappings,protected):
         parts=[]
@@ -947,6 +1062,59 @@ class ActionMappings:
             self.get(name).write_packed(arena, first, rows[start:end])
             cursor = end
         return complete and cursor == len(rows)
+
+    def publish_packed_cohort(self,group,rows,scratch,target_count,changed):
+        """Native copy and release for fully mapped, early-authorized cohorts."""
+        from bees_native_observation_pack import available,publish_packed_actions
+        if (not target_count or not available() or rows.dtype!=np.float32
+                or rows.ndim!=2 or rows.shape[1]!=PACKED_WIDTH
+                or not rows.flags.c_contiguous or not rows.flags.aligned):
+            return False
+        # The native path is only for exact, complete early authorization.
+        # Mixed/legacy ranges retain the existing per-request path.
+        jobs=scratch.get("delivery_jobs")
+        if jobs is None or len(jobs)<target_count:
+            jobs=scratch["delivery_jobs"]=np.empty(
+                (1<<(target_count-1).bit_length(),6),dtype=np.uint64)
+        memories={}
+        cursor=index=0
+        for steps,_,_ in group:
+            targets=getattr(steps,"_bees_shared_action_targets",())
+            early=getattr(steps,"_bees_early_action_targets",())
+            if not targets or len(targets)!=len(early):
+                return False
+            local=0
+            for target,marker in zip(targets,early):
+                if target!=marker[:5]:
+                    return False
+                name,arena,first,start,end=target
+                if (start!=local or not start<end<=len(steps)
+                        or type(first) is not int or not 0<=first<first+end-start<=CAPACITY
+                        or index>=target_count):
+                    return False
+                memory=memories.get(name)
+                if memory is None:
+                    memory=self.get(name,protected=memories.values())
+                    memories[name]=memory
+                offset=_offset(arena)
+                if arena>=struct.unpack_from("<I",memory.mapping,4)[0]:
+                    raise ValueError("Invalid shared action arena.")
+                jobs[index]=(memory._base_address+offset,first,cursor+start,
+                             end-start,marker[5],marker[6])
+                local=end
+                index+=1
+            if local!=len(steps):
+                return False
+            cursor+=local
+        if index!=target_count or cursor!=len(rows):
+            return False
+        # Native release stores use the same Linux atomic/futex ABI.
+        # Initialize the existing wake primitive before any marker is visible.
+        _release_store()
+        if not publish_packed_actions(rows,jobs[:index],CAPACITY,SLOT_HEADER,3*WIDTH):
+            return False
+        changed.update(memories.values())
+        return True
 
     def publish_early(self, steps, *, packed, changed=None, validated=False):
         targets = getattr(steps, "_bees_early_action_targets", ())

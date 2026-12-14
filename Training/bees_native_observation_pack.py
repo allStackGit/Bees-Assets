@@ -30,6 +30,53 @@ static uint32_t bits(const float *p) {
     return u;
 }
 
+/* The Linux early-release action ABI: validate every boundary before
+ * writing any row, then release each disjoint behavior only after all
+ * copies are complete.  No Python/GIL work between individual rows. */
+int publish_packed_actions(const float *rows, int64_t count,
+                           const uint64_t *jobs, int64_t njobs,
+                           int64_t capacity, int64_t columns,
+                           int64_t header_bytes, int64_t checked_columns) {
+    if (count<=0 || capacity<=0 || columns<=0 || header_bytes<24 ||
+        checked_columns<=0 || checked_columns>columns) return 0;
+    const int64_t row_bytes=columns*sizeof(float);
+    int64_t cursor=0;
+    for (int64_t j=0;j<njobs;++j) {
+        const uint64_t *job=jobs+6*j;
+        const uint8_t *header=(const uint8_t *)(uintptr_t)job[0];
+        uint64_t first=job[1], start=job[2], n=job[3], epoch, sequence;
+        uint32_t population, armed;
+        if (!header || !n || first>=(uint64_t)capacity || n>(uint64_t)capacity-first ||
+            start!=(uint64_t)cursor || n>(uint64_t)(count-cursor)) return 0;
+        memcpy(&epoch,header,8);
+        memcpy(&sequence,header+8,8);
+        memcpy(&population,header+16,4);
+        memcpy(&armed,header+20,4);
+        if (!armed || epoch!=job[4] || sequence!=job[5] ||
+            population>capacity || first+n>population) return 0;
+        cursor+=(int64_t)n;
+    }
+    if (cursor!=count || count<=0) return 0;
+    for (int64_t r=0;r<count;++r)
+        for (int64_t c=0;c<checked_columns;++c)
+            if ((bits(rows+r*columns+c)&UINT32_C(0x7f800000))==
+                 UINT32_C(0x7f800000)) return -1;
+    for (int64_t j=0;j<njobs;++j) {
+        const uint64_t *job=jobs+6*j;
+        uint8_t *header=(uint8_t *)(uintptr_t)job[0];
+        memcpy(header+header_bytes+job[1]*row_bytes,
+               rows+job[2]*columns,(size_t)job[3]*row_bytes);
+    }
+    for (int64_t j=0;j<njobs;++j) {
+        const uint64_t *job=jobs+6*j;
+        uint8_t *header=(uint8_t *)(uintptr_t)job[0];
+        uint64_t *marker=(uint64_t *)(header+header_bytes+
+                            capacity*row_bytes+job[1]*8);
+        __atomic_store_n(marker,job[5],__ATOMIC_RELEASE);
+    }
+    return 1;
+}
+
 void scan(const float *src, int64_t n, int64_t width,
           const int64_t *families, int nf, uint64_t *masks,
           int64_t *counts) {
@@ -764,6 +811,10 @@ def _library():
                 native = ct.CDLL(str(library))
         else:
             return None
+        if hasattr(native,"publish_packed_actions"):
+            native.publish_packed_actions.argtypes=[_PTR,_I64,_PTR,_I64,
+                                                    _I64,_I64,_I64,_I64]
+            native.publish_packed_actions.restype=_INT
         native.scan.argtypes=[_PTR,_I64,_I64,_PTR,_INT,_PTR,_PTR]
         native.scan.restype=None
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
@@ -821,6 +872,77 @@ def _library():
 
 def available():
     return _library() is not None
+
+
+def publish_packed_actions(rows,jobs,capacity,header_bytes,checked_columns):
+    """Copy and release a complete, already resolved mapped action cohort."""
+    native=_library()
+    publish=getattr(native,"publish_packed_actions",None)
+    if publish is None:
+        return False
+    if (rows.dtype!=np.float32 or rows.ndim!=2
+            or not rows.flags.c_contiguous or not rows.flags.aligned
+            or jobs.dtype!=np.uint64 or jobs.ndim!=2 or jobs.shape[1]!=6
+            or not jobs.flags.c_contiguous or not jobs.flags.aligned):
+        raise ValueError("Invalid native packed action cohort.")
+    status=publish(rows.ctypes.data,len(rows),jobs.ctypes.data,len(jobs),
+                   capacity,rows.shape[1],header_bytes,checked_columns)
+    if status<0:
+        raise RuntimeError("Nonfinite packed arena actions.")
+    if status!=1:
+        raise RuntimeError("Early action publication lost boundary ownership.")
+    return True
+
+
+class MappedGraphSources:
+    """Slot-owned descriptor arrays borrowing the original mapped storage."""
+    def __init__(self,capacity):
+        self.capacity=capacity
+        self.sources=np.empty(capacity,dtype=np.uintp)
+        self.positions=np.empty(capacity,dtype=np.uintp)
+        self.counts=np.empty(capacity,dtype=np.int64)
+        self.encodings=np.empty(capacity,dtype=np.int64)
+        self.borrowed={}
+        self.reset()
+
+    def reset(self):
+        self.part_count=self.row_count=self.sparse_rows=self.source_bytes=0
+        self.borrowed.clear()
+
+    def __len__(self):
+        return self.part_count
+
+    def chunk_address(self,view):
+        key=id(view)
+        item=self.borrowed.get(key)
+        if item is None:
+            # The tiny exported view keeps the read-only mapping alive even
+            # if a later descriptor replaces the cache's chunk generation.
+            array=np.frombuffer(view,dtype=np.uint8,count=1)
+            item=(array,int(array.ctypes.data))
+            self.borrowed[key]=item
+        return item[1]
+
+    def append(self,address,positions,count,encoding,source_bytes,*,merge_dense=False):
+        i=self.part_count
+        if (merge_dense and encoding==-1 and i and self.encodings[i-1]==-1
+                and int(self.sources[i-1])+int(self.counts[i-1])*
+                    (source_bytes//count)==address):
+            self.counts[i-1]+=count
+        else:
+            if i>=self.capacity:
+                raise ValueError("Mapped inference descriptor capacity exceeded.")
+            self.sources[i]=address
+            self.positions[i]=positions
+            self.counts[i]=count
+            self.encodings[i]=encoding
+            self.part_count+=1
+        self.row_count+=count
+        self.sparse_rows+=count if encoding>=0 else 0
+        self.source_bytes+=source_bytes
+
+    def release(self):
+        self.borrowed.clear()
 
 
 _BITMAP_TABLE_WORKSPACE = threading.local()
@@ -1416,38 +1538,46 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
     native=_library()
     if native is None or not parts or weapon_stride<=0:
         return None
-    from bees_arena_shared_actions import IndexedObservationRow
-    counts_list=[]
-    encodings_list=[]
-    sources=(_PTR*len(parts))()
-    positions=(_PTR*len(parts))()
-    for i,a in enumerate(parts):
-        if isinstance(a,IndexedObservationRow):
-            pos,val = a.positions,a.values
-            if (pos.ndim!=1 or pos.dtype!=np.uint16 or val.dtype!=np.float32
-                    or val.shape!=(len(pos),32) or len(pos)>(width+31)//32
-                    or not all(x.flags.c_contiguous and x.flags.aligned for x in (pos,val))):
+    direct=isinstance(parts,MappedGraphSources)
+    if direct:
+        n=parts.row_count
+        sources=parts.sources.ctypes.data
+        positions=parts.positions.ctypes.data
+        counts=parts.counts
+        encodings=parts.encodings
+    else:
+        from bees_arena_shared_actions import IndexedObservationRow
+        counts_list=[]
+        encodings_list=[]
+        sources=(_PTR*len(parts))()
+        positions=(_PTR*len(parts))()
+        for i,a in enumerate(parts):
+            if isinstance(a,IndexedObservationRow):
+                pos,val = a.positions,a.values
+                if (pos.ndim!=1 or pos.dtype!=np.uint16 or val.dtype!=np.float32
+                        or val.shape!=(len(pos),32) or len(pos)>(width+31)//32
+                        or not all(x.flags.c_contiguous and x.flags.aligned for x in (pos,val))):
+                    return None
+                counts_list.append(1)
+                encodings_list.append(len(pos))
+                sources[i]=val.ctypes.data
+                positions[i]=pos.ctypes.data
+                continue
+            if (not isinstance(a,np.ndarray) or not a.flags.c_contiguous
+                    or not a.flags.aligned or not len(a)):
                 return None
-            counts_list.append(1)
-            encodings_list.append(len(pos))
-            sources[i]=val.ctypes.data
-            positions[i]=pos.ctypes.data
-            continue
-        if (not isinstance(a,np.ndarray) or not a.flags.c_contiguous
-                or not a.flags.aligned or not len(a)):
-            return None
-        address=a.ctypes.data
-        if a.dtype==np.float32 and a.ndim==2 and a.shape[1]==width:
-            counts_list.append(len(a))
-            encodings_list.append(-1)
-        elif (a.dtype==np.uint8 and a.ndim==1 and address%4==0
-              and 36<=len(a)<width*4 and (len(a)-36)%128==0):
-            counts_list.append(1)
-            encodings_list.append((len(a)-36)//128)
-        else:
-            return None
-        sources[i]=address
-    n=sum(counts_list)
+            address=a.ctypes.data
+            if a.dtype==np.float32 and a.ndim==2 and a.shape[1]==width:
+                counts_list.append(len(a))
+                encodings_list.append(-1)
+            elif (a.dtype==np.uint8 and a.ndim==1 and address%4==0
+                  and 36<=len(a)<width*4 and (len(a)-36)%128==0):
+                counts_list.append(1)
+                encodings_list.append((len(a)-36)//128)
+            else:
+                return None
+            sources[i]=address
+        n=sum(counts_list)
     nf=len(families)
     if (not 0<n<=batch or (exact and (n!=batch or attention or layout_selector is not None))
             or any(not 1<=slots<=64 or size<1 or start<0
@@ -1459,10 +1589,11 @@ def prepare_mapped_graph_parts(parts, *, width, families, ranges, batch, quantum
             or not 0<=self_weapon_start<=width-self_weapon_slots*self_weapon_width):
         return None
     descriptors,fixed_ranges=_layout(tuple(families),tuple(ranges))
-    counts=_graph_scratch(scratch,"dense_counts",(len(parts),),np.int64)
-    counts[:]=counts_list
-    encodings=_graph_scratch(scratch,"mapped_encodings",(len(parts),),np.int64)
-    encodings[:]=encodings_list
+    if not direct:
+        counts=_graph_scratch(scratch,"dense_counts",(len(parts),),np.int64)
+        counts[:]=counts_list
+        encodings=_graph_scratch(scratch,"mapped_encodings",(len(parts),),np.int64)
+        encodings[:]=encodings_list
     lookups=_graph_scratch(scratch,"mapped_lookups",(n,(width+31)//32),np.int16)
     meta=_graph_scratch(scratch,"meta",(nf,2),np.int64)
     masks=_graph_scratch(scratch,"dense_masks",(n,nf),np.uint64)

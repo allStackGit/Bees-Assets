@@ -1668,9 +1668,13 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)))):
         return None
     device = parameter.device
-    real_count = (sum(len(part) if part.ndim==2 else 1 for part in mapped_parts) if mapped_parts is not None
-                  else sum(part.count for part in compact_parts) if compact_parts is not None
-                  else compact_observations.count if compact_observations is not None else len(values))
+    if mapped_parts is not None:
+        real_count=getattr(mapped_parts,"row_count",None)
+        if real_count is None:
+            real_count=sum(len(part) if part.ndim==2 else 1 for part in mapped_parts)
+    else:
+        real_count=(sum(part.count for part in compact_parts) if compact_parts is not None
+                    else compact_observations.count if compact_observations is not None else len(values))
     batch_size = real_count if padded_batch_size is None else padded_batch_size
     if not 0<real_count<=batch_size:
         raise ValueError("Invalid compact inference batch size.")
