@@ -1827,15 +1827,83 @@ def _record_poca_trajectory_batch_timing(
     )
 
 
+class _ConcatenatedAgentBufferField:
+    """Read-only sequence over trajectory fields without duplicating row refs."""
+
+    __slots__ = ("_fields", "_ends", "_length", "padding_value")
+
+    def __init__(self, fields):
+        from itertools import accumulate
+
+        self._fields = tuple(fields)
+        self._ends = tuple(accumulate(len(field) for field in self._fields))
+        self._length = self._ends[-1] if self._ends else 0
+        # AgentBufferField.extend() in the previous merge path preserved the
+        # destination field's default padding value, which is always zero.
+        self.padding_value = 0.0
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        for field in self._fields:
+            yield from field
+
+    def __getitem__(self, index):
+        from bisect import bisect_right
+
+        if isinstance(index, slice):
+            return [self[position] for position in range(*index.indices(self._length))]
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("concatenated AgentBuffer field index out of range")
+        field_index = bisect_right(self._ends, index)
+        field_start = self._ends[field_index - 1] if field_index else 0
+        return self._fields[field_index][index - field_start]
+
+    @property
+    def contains_lists(self):
+        return self._length > 0 and isinstance(self[0], list)
+
+    def padded_to_batch(self, pad_value=0, dtype=None):
+        import itertools
+        import numpy as np
+
+        if self._length and not self.contains_lists:
+            return np.asanyarray(list(self), dtype=dtype or np.float32)
+        shape = next(
+            (entry[0].shape for entry in self if entry), None,
+        )
+        if shape is None:
+            return []
+        rows = itertools.zip_longest(
+            *self, fillvalue=np.full(shape, pad_value),
+        )
+        return [np.asanyarray(row, dtype=dtype or np.float32) for row in rows]
+
+    def get_batch(self, batch_size=None, training_length=1, sequential=True):
+        from mlagents.trainers.buffer import AgentBufferField
+
+        # This compatibility path is not used by the fused evaluator, but
+        # retain the pinned ML-Agents field semantics for utility callers.
+        return AgentBufferField(self).get_batch(
+            batch_size=batch_size,
+            training_length=training_length,
+            sequential=sequential,
+        )
+
+
 def _merge_agent_buffers(buffers):
-    """Concatenate trajectory buffers without copying their NumPy payloads."""
+    """Expose one read-only batch view over per-trajectory buffer fields."""
 
     from mlagents.trainers.buffer import AgentBuffer
 
     merged = AgentBuffer()
-    for buffer in buffers:
-        for key, field in buffer.items():
-            merged[key].extend(field)
+    keys = dict.fromkeys(key for buffer in buffers for key in buffer)
+    for key in keys:
+        fields = [buffer[key] for buffer in buffers if key in buffer]
+        merged[key] = _ConcatenatedAgentBufferField(fields)
     return merged
 
 
