@@ -2102,6 +2102,7 @@ def main():
         batch, pending_trajectories = pending_trajectories, []
         batch_experiences = pending_experiences
         pending_experiences = 0
+        trainer.ensure_trajectory_batch_capacity(batch)
         batch_wall_started = time.perf_counter()
         batch_cpu_started = time.process_time()
         _process_poca_trajectory_batch(trainer, batch)

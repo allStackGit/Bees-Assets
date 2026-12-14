@@ -146,6 +146,24 @@ class NativePocaRound:
             self.update_buffer, training_length=self.sequence_length,
         )
 
+    def ensure_trajectory_batch_capacity(self, trajectories):
+        """Preflight rows that will be retained before critic batch work starts."""
+        step = self._step
+        incoming = 0
+        for trajectory in trajectories:
+            step += trajectory.step_count
+            if not self.is_training or step > self.max_steps:
+                continue
+            rows = trajectory.step_count
+            if self.sequence_length is not None and rows:
+                rows = (
+                    (rows + self.sequence_length - 1)
+                    // self.sequence_length
+                    * self.sequence_length
+                )
+            incoming += rows
+        self._check_update_buffer_capacity(incoming)
+
     def _check_update_buffer_capacity(self, incoming_experiences):
         retained = self.update_buffer.num_experiences
         if incoming_experiences > self.update_buffer_capacity - retained:
