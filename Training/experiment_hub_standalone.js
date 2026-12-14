@@ -525,21 +525,16 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
             (req.headers['sec-fetch-site']&&
                 !['same-origin','none'].includes(req.headers['sec-fetch-site'])))
             return json(res,403,{error:'Local administrator dashboard only.'});
-        // Count every in-flight administration response, including asynchronous
-        // status reads, before automatic release activation can tear it down.
-        if(localOperations.activating) {
+        // Only administration mutations need to finish before activation.
+        // A disconnected client does not cancel an asynchronous mutation.
+        // Read-only polling and downloads never hold the activation guard.
+        const mutation=req.method==='POST';
+        if(localOperations.activating||
+            (mutation&&localOperations.activationWaiting)) {
             res.setHeader('Retry-After','2');
             return json(res,503,{error:'Coordinator software activation in progress; retry after reconnect.'});
         }
-        localOperations.active++;
-        let released=false;
-        const finish=()=>{
-            if(released)return;
-            released=true;
-            localOperations.active--;
-        };
-        res.once('finish',finish);
-        res.once('close',finish);
+        if(mutation)localOperations.active++;
         try {
             const url=new URL(req.url,'http://localhost');
             const route=url.pathname;
@@ -706,6 +701,8 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
         }catch(error) {
             return json(res,[400,401,403,404,409,413,502,503,504].includes(error.status)
                 ?error.status:400,{error:String(error.message||error)});
+        }finally {
+            if(mutation)localOperations.active--;
         }
     });
 }
@@ -770,8 +767,7 @@ async function main(argv=process.argv.slice(2)) {
     // Private GitHub credentials stay on Halifax. Workers receive the
     // deployable running release while incompatible future revisions wait.
     // Control-plane-only changes do not require a native-job idle boundary.
-    let closing=false,releaseBusy=false,followupTimer=null;
-    let observedReleaseSignature=null;
+    let closing=false,releaseBusy=false,followupTimer=null,coordinatorRestartRequested=false;
     async function releaseCycle() {
         if(closing||releaseBusy)return;
         releaseBusy=true;
@@ -781,10 +777,10 @@ async function main(argv=process.argv.slice(2)) {
             if(tailnet)await releases.refreshBees(hub);
             const candidate=releases.workerSourceCommit||
                 releases.latest.worker?.source_commit;
-            const publishedImpact=workerActivationImpact(candidate&&
-                candidate!==runtime.source_commit
+            const changedPaths=candidate&&candidate!==runtime.source_commit
                 ?await workerChangedPaths(releases.sources.worker.path,
-                    runtime.source_commit,candidate):[]);
+                    runtime.source_commit,candidate):[];
+            const publishedImpact=workerActivationImpact(changedPaths);
             frontend.backendPending=publishedImpact.coordinator;
             const agentBase=releases.bootVersions.worker||runtime.source_commit;
             frontend.agentPending=workerActivationImpact(candidate&&
@@ -815,38 +811,14 @@ async function main(argv=process.argv.slice(2)) {
                         String(error.message||error));
                 }
             }
-            // An active development branch can receive many commits within
-            // minutes. Publish immutable archives and hot-swap frontend-only
-            // assets immediately, but only activate process-code changes
-            // after the requested release set has remained identical across
-            // two publisher polls. This coalesces back-to-back commits into
-            // one coordinated activation instead of repeated disconnects.
             const simulationSourcePending=Object.entries(releases.latest)
                 .some(([name,entry])=>name!=='worker'&&
                     entry.source_commit!==releases.bootVersions[name]);
-            const signature=JSON.stringify({
-                worker:candidate||null,
-                components:Object.entries(releases.latest)
-                    .sort(([a],[b])=>a.localeCompare(b))
-                    .map(([name,entry])=>[name,entry.version]),
-            });
-            if(signature!==observedReleaseSignature) {
-                observedReleaseSignature=signature;
-                const checkoutPending=candidate&&
-                    candidate!==releases.localVersions.worker;
-                if(frontend.backendPending||frontend.agentPending||
-                    checkoutPending||simulationSourcePending) {
-                    frontend.activationReason='Waiting for a stable software release revision before activating.';
-                    // Coalesce consecutive commits, without an unnecessary
-                    // two-minute wait once the release has settled.
-                    if(followupTimer)clearTimeout(followupTimer);
-                    followupTimer=setTimeout(()=>{
-                        followupTimer=null;
-                        void releaseCycle();
-                    },20000);
-                }
-                return;
-            }
+            const workerSourcePending=Boolean(candidate)&&
+                (candidate!==releases.localVersions.worker||
+                    candidate!==releases.bootVersions.worker);
+            if(!workerSourcePending&&!frontend.backendPending&&!frontend.agentPending&&
+                !simulationSourcePending)return;
             const outstanding=hub.state.jobs.filter(job=>job.dispatch_id&&
                 !job.capacity_released_at&&
                 !['finished','failed','stopped','cancelled'].includes(job.status));
@@ -873,7 +845,20 @@ async function main(argv=process.argv.slice(2)) {
             // evaluators retain their existing OS-owned runtimes.
             const controlPlaneOnly=Boolean(candidate)&&!publishedImpact.worker&&
                 !frontend.agentPending&&!simulationSourcePending;
-            const controlPlaneSafe=controlPlaneOnly&&
+            // These Bees executables run from verified immutable runtime
+            // installs, not the Hub checkout. Updating their source does not
+            // replace the running job. Never extend this to shared agent
+            // modules or other projects' unpinned simulation sources.
+            const pinnedBeesSourceOnly=active&&!frontend.agentPending&&
+                !simulationSourcePending&&outstanding.every(job=>
+                    ['bees_native','bees_rollout'].includes(job.project_id)&&
+                    /^[a-f0-9]{64}$/.test(job.frozen_parameters?.runtime_version||'')&&
+                    /^[a-f0-9]{64}$/.test(job.frozen_parameters?.worker_payload_sha256||''))&&
+                changedPaths.every(file=>!workerActivationImpact([file]).worker||
+                    ['Training/bees_mlagents_learn.py',
+                     'Training/experiment_hub_bees_native_train.py',
+                     'Training/experiment_hub_bees_desktop.py'].includes(file));
+            const controlPlaneSafe=(controlPlaneOnly||pinnedBeesSourceOnly)&&
                 (!hub.automation.enabled||hub.state.automation_restart);
             const override=operatorOverride||localSafe||controlPlaneSafe;
             if(active&&!override) {
@@ -897,7 +882,7 @@ async function main(argv=process.argv.slice(2)) {
                 frontend.activationReason='Activation blocked by armed native queue automation; disarm or reconcile automation.';
                 return;
             }
-            if(!controlPlaneOnly&&(hub.snapshot().reservations.some(lease=>lease.evaluator_owner==='bees-local'&&
+            if(!controlPlaneOnly&&!pinnedBeesSourceOnly&&(hub.snapshot().reservations.some(lease=>lease.evaluator_owner==='bees-local'&&
                 ['offered','acknowledged'].includes(lease.status))||independentEvaluatorActive())) {
                 frontend.activationReason='Activation deferred while an independent evaluator service is executing (no training job is required).';
                 return;
@@ -906,14 +891,14 @@ async function main(argv=process.argv.slice(2)) {
             // checkout or restarting services is not. Serialise activation
             // with every local evaluator administration request.
             if(localOperations.active>0) {
-                frontend.activationReason='Activation deferred while local administration is in progress.';
+                frontend.activationReason='Finishing an active state-changing operation before software activation.';
                 if(frontend.backendPending||frontend.agentPending||simulationSourcePending||
                     (candidate&&candidate!==releases.bootVersions.worker)) {
                     // Let existing requests and evaluator reconciliation finish,
                     // but do not let another automatic reconciliation seize
                     // the idle boundary before the pending release can activate.
                     deferredForLocalOperations=true;
-                    if(!localOperations.activationWaiting&&!followupTimer)
+                    if(!followupTimer)
                         followupTimer=setTimeout(()=>{
                             followupTimer=null;
                             void releaseCycle();
@@ -1010,9 +995,21 @@ async function main(argv=process.argv.slice(2)) {
             }
             // Backend code alone requires a coordinator generation change.
             // Unchanged agents and all separately owned training jobs remain.
+            coordinatorRestartRequested=true;
             const proc=spawn('systemctl',
                 ['--user','restart','bees-experiment-hub-standalone.service'],
                 {detached:true,stdio:'ignore',windowsHide:true});
+            proc.once('error',error=>{
+                coordinatorRestartRequested=false;
+                localOperations.activating=false;
+                console.error('[hub-updates] Coordinator restart: '+error.message);
+            });
+            proc.once('exit',code=>{
+                if(code!==0&&!closing) {
+                    coordinatorRestartRequested=false;
+                    localOperations.activating=false;
+                }
+            });
             proc.unref();
         }catch(error) {
             frontend.activationReason='Local activation failed: '+
@@ -1020,7 +1017,7 @@ async function main(argv=process.argv.slice(2)) {
             console.error('[hub-updates] Local activation: '+String(error.message||error));
         }finally {
             hub.softwareMaintenance=false;
-            localOperations.activating=false;
+            if(!coordinatorRestartRequested)localOperations.activating=false;
             if(!deferredForLocalOperations)localOperations.activationWaiting=false;
             releaseBusy=false;
         }
@@ -1059,6 +1056,10 @@ async function main(argv=process.argv.slice(2)) {
         clearInterval(releaseTimer);
         if(followupTimer)clearTimeout(followupTimer);
         admin.close();
+        // On a planned activation all mutations have completed. Cancel
+        // outstanding dashboard reads/downloads instead of waiting on a
+        // stalled browser connection to terminate the old generation.
+        if(coordinatorRestartRequested)admin.closeAllConnections?.();
         worker.close();
         if(remoteWorker)remoteWorker.close();
         // Jobs and leases are intentionally retained; the coordinator
