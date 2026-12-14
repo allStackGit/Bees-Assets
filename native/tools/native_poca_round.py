@@ -137,11 +137,13 @@ class NativePocaSettings:
 
         max_steps = behavior.get("max_steps", 500000)
         time_horizon = behavior.get("time_horizon", 64)
-        if (type(max_steps) not in (int, float) or not isfinite(max_steps) or
+        if (type(max_steps) not in (int, float) or
+            (type(max_steps) is float and
+             (not isfinite(max_steps) or not max_steps.is_integer())) or
             type(time_horizon) is not int or time_horizon <= 0):
             raise ValueError("native POCA max_steps and time_horizon must be positive integers")
-        max_steps = int(float(max_steps))
-        if max_steps <= 0:
+        max_steps = int(max_steps)
+        if not 0 < max_steps <= (1 << 63) - 1:
             raise ValueError("native POCA max_steps and time_horizon must be positive integers")
         return cls(
             max_steps=max_steps,
@@ -249,6 +251,10 @@ class NativePocaPolicy:
         return self.global_step.current_step
 
     def increment_step(self, steps):
+        if type(steps) is not int or steps < 0:
+            raise ValueError("native POCA step increments must be nonnegative integers")
+        if self.get_current_step() + steps > (1 << 63) - 1:
+            raise OverflowError("native POCA global step exceeds signed 64-bit range")
         self.global_step.increment(steps)
         return self.get_current_step()
 
