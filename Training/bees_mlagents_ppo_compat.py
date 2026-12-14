@@ -58,6 +58,77 @@ POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS = 32
 _POCA_VARIABILITY_HISTORY = []
 
 
+def _poca_cgroup_memory_remaining_bytes():
+    """Return the current Linux memory-cgroup headroom when it is readable."""
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        memberships = []
+        with open("/proc/self/cgroup", encoding="ascii") as stream:
+            for line in stream:
+                hierarchy, controllers, path = line.rstrip("\n").split(":", 2)
+                if hierarchy == "0" and not controllers:
+                    memberships.append(("v2", path))
+                elif "memory" in controllers.split(","):
+                    memberships.append(("v1", path))
+        if not memberships:
+            return None
+
+        headrooms = []
+        for controller, membership in memberships:
+            root = (
+                "/sys/fs/cgroup" if controller == "v2"
+                else "/sys/fs/cgroup/memory"
+            )
+            target = os.path.normpath(
+                os.path.join(root, membership.lstrip("/")),
+            )
+            if os.path.commonpath((root, target)) != root:
+                continue
+            maximum_name = (
+                "memory.max" if controller == "v2"
+                else "memory.limit_in_bytes"
+            )
+            current_name = (
+                "memory.current" if controller == "v2"
+                else "memory.usage_in_bytes"
+            )
+            directories = [target]
+            if controller == "v2":
+                parent = target
+                while parent != root:
+                    parent = os.path.dirname(parent)
+                    directories.append(parent)
+            remaining = None
+            for directory in directories:
+                try:
+                    with open(
+                        os.path.join(directory, maximum_name),
+                        encoding="ascii",
+                    ) as stream:
+                        maximum = stream.read().strip()
+                    if maximum == "max":
+                        continue
+                    with open(
+                        os.path.join(directory, current_name),
+                        encoding="ascii",
+                    ) as stream:
+                        current = int(stream.read().strip())
+                except OSError:
+                    continue
+                headroom = max(0, int(maximum) - current)
+                remaining = (
+                    headroom if remaining is None
+                    else min(remaining, headroom)
+                )
+            if remaining is not None:
+                headrooms.append(remaining)
+        return min(headrooms) if headrooms else None
+    except (OSError, ValueError):
+        return None
+
+
 @dataclass(frozen=True)
 class PocaLearnerOptimizationOptions:
     """Opt-in learner execution experiments; all preserve the logical PPO minibatch."""
@@ -2601,17 +2672,25 @@ def _build_poca_group_obs_cache(
         )
 
     packed_limit = POCA_PACKED_GROUP_CACHE_MAX_BYTES
+    available_ram = None
     try:
         import psutil
 
-        memory = psutil.virtual_memory()
-        ram_headroom = max(
-            0,
-            int(memory.available) - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES,
-        )
-        packed_limit = min(packed_limit, ram_headroom)
+        available_ram = int(psutil.virtual_memory().available)
     except (ImportError, AttributeError, OSError):
         pass
+    cgroup_headroom = _poca_cgroup_memory_remaining_bytes()
+    if cgroup_headroom is not None:
+        available_ram = (
+            cgroup_headroom if available_ram is None
+            else min(available_ram, cgroup_headroom)
+        )
+    if available_ram is not None:
+        ram_headroom = max(
+            0,
+            available_ram - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES,
+        )
+        packed_limit = min(packed_limit, ram_headroom)
 
     # The active Bees contract has one fixed vector observation.  In the stock
     # critic path, exploit exact repetition across focal/group rows before
