@@ -140,7 +140,11 @@ class NativePocaPreallocatedField:
 
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return self._copy_field(self._rows[:self._length][index].tolist())
+            rows = (
+                self._rows[position]
+                for position in range(*index.indices(self._length))
+            )
+            return self._copy_field(rows)
         if index < 0:
             index += self._length
         if not 0 <= index < self._length:
