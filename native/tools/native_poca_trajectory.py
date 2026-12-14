@@ -49,11 +49,12 @@ class NativeGroupObservationView:
 
     __slots__ = ("_members", "_observations", "_excluded_agent_id", "_length")
 
-    def __init__(self, members, observations, excluded_agent_id):
+    def __init__(self, members, observations, excluded_agent_id,
+                 excluded_agent_present=True):
         self._members = members
         self._observations = observations
         self._excluded_agent_id = excluded_agent_id
-        self._length = len(members) - int(excluded_agent_id in members)
+        self._length = len(members) - int(excluded_agent_present)
 
     def __len__(self):
         return self._length

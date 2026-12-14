@@ -1548,6 +1548,9 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                         next_members, observations = cached_next
                         next_group = NativeGroupObservationView(
                             next_members, observations, agent,
+                            excluded_agent_present=(
+                                not done or end == terminal_tick
+                            ),
                         )
                     yield Trajectory(
                         steps, observation_frame[agent]["observations"],
