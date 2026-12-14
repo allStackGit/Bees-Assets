@@ -2773,6 +2773,7 @@ def _build_poca_group_obs_cache(
     *,
     factorized: bool = False,
     current_obs=None,
+    max_bytes=None,
 ):
     """Pack real groupmate rows once, sharing bit-identical full observations.
 
@@ -2816,6 +2817,8 @@ def _build_poca_group_obs_cache(
         )
 
     packed_limit = POCA_PACKED_GROUP_CACHE_MAX_BYTES
+    if max_bytes is not None:
+        packed_limit = min(packed_limit, max(0, int(max_bytes)))
     available_ram = _poca_available_ram_bytes()
     if available_ram is not None:
         ram_headroom = max(
@@ -3321,6 +3324,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     if size <= 0:
         return None
     available_ram = _poca_available_ram_bytes()
+    group_cache_budget = None
     if available_ram is not None:
         observation_bytes = size * sum(
             int(np.prod(spec.shape, dtype=np.int64))
@@ -3331,6 +3335,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
         )
         cache_fits = observation_bytes < ram_headroom
+        group_cache_budget = max(0, ram_headroom - observation_bytes)
     else:
         cache_fits = True
     if (torch.distributed.is_available() and
@@ -3398,6 +3403,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             groupmate_counts,
             factorized=factorized_group_obs,
             current_obs=current_obs,
+            max_bytes=group_cache_budget,
         )
 
     movement_activity = _bees_movement_activity(
