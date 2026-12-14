@@ -84,6 +84,19 @@ OPPONENT_IDENTITY = np.dtype([
     ("ship", "<u8"), ("binding_revision", "<u8"), ("team", "u1"),
 ])
 
+
+class _CaptureRowView:
+    """Keep one row of an immutable mmap-backed frame without copying it."""
+
+    __slots__ = ("_rows", "_index")
+
+    def __init__(self, rows, index):
+        self._rows = rows
+        self._index = index
+
+    def __getitem__(self, field):
+        return self._rows[field][self._index]
+
 # Keep a bounded pointer window for each dynamic learner. The observation
 # arrays themselves are released as soon as they fall outside that window;
 # occasional batch compaction also releases the otherwise-growing list slots.
@@ -730,10 +743,9 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             all_terminals.pop(key, None)
 
     for generation, rows in capture_frames(capture, journal_id):
-        # Retain full observations only for the selected learner. Opposing
-        # controllers still need their identity and team verified at every
-        # decision, but their 7,743-float observations never reach MA-POCA.
-        # A selected-only NumPy copy keeps the bulk allocation advantage.
+        # Retain full observations only for the selected learner. Row views
+        # borrow the read-only completed capture mapping, so retained learner
+        # rows do not copy their 7,743-float observations.
         learner_rows = None
         opponent_rows = None
         if (generation is not None and all_episodes_match and
@@ -743,22 +755,19 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 if len(learner_slots) == 1 else
                 np.isin(rows["model_slot"], list(learner_slots))
             )
-            learner_rows = iter(rows[selected])
-            # Project only the three opponent fields BEFORE copying. Never
-            # materialize rows[~selected]: that would copy wide observations.
+            learner_rows = (
+                _CaptureRowView(rows, index)
+                for index, keep in enumerate(selected) if keep
+            )
+            # Project only the three opponent fields. Never materialize
+            # rows[~selected]: that would copy wide observations.
             opponent_identities = np.empty(
                 len(rows) - np.count_nonzero(selected), dtype=OPPONENT_IDENTITY,
             )
             for name in OPPONENT_IDENTITY.names:
                 opponent_identities[name] = rows[name][~selected]
             opponent_rows = iter(opponent_identities)
-            owned_frame = None
-        else:
-            # Avoid mask/repacking overhead for 1v1 and other tiny mixed
-            # frames. Copy only the learner row when it is retained.
-            copy_full_frame = all_episodes_match and not has_opponent_slots
-            owned_frame = rows.copy() if copy_full_frame else None
-        source_rows = owned_frame if owned_frame is not None else rows
+        source_rows = rows
         if generation is None:
             # With one matching manifest, every boundary belongs to the
             # optimizer's validated episode set. Check the same full rows in
@@ -766,7 +775,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # observation. Mixed-manifest inputs retain the selective path.
             if all_episodes_match:
                 _validate_finite_observations(source_rows)
-            for row in source_rows:
+            for index in range(len(source_rows)):
+                row = _CaptureRowView(source_rows, index)
                 key = int(row["world"]), int(row["episode"])
                 if key not in all_terminals:
                     raise ValueError("policy boundary belongs to an unknown completed episode")
@@ -794,7 +804,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         for member in members
                     }
                 if agent in learner_agents_by_episode[key]:
-                    frame[agent] = row if owned_frame is not None else row.copy()
+                    frame[agent] = row
                 else:
                     frame[agent] = {
                         "ship": int(row["ship"]),
@@ -812,7 +822,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # those genuine opponent decisions; only ML-Agents slots must
             # carry sampled policy data for PPO.
             has_behavior = "continuous_log_probs" in rows.dtype.names
-            for row in source_rows:
+            for index in range(len(source_rows)):
+                row = _CaptureRowView(source_rows, index)
                 key = int(row["world"]), int(row["episode"])
                 terminal = all_terminals.get(key)
                 if terminal is None:
@@ -867,8 +878,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     raise ValueError("duplicate agent at a decision tick")
                 if int(row["model_slot"]) in learner_slots:
                     frame[agent] = (
-                        next(learner_rows) if learner_rows is not None else
-                        row if owned_frame is not None else row.copy()
+                        next(learner_rows) if learner_rows is not None else row
                     )
                 else:
                     # The validator uses these exact fields for opponents;
