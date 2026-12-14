@@ -660,6 +660,21 @@ class NativePocaSegmentedField:
                 destination[row_index:end] = field
                 row_index = end
                 continue
+            if (isinstance(field, NativePocaPreallocatedField) and
+                    field._rows.dtype == object):
+                try:
+                    np.stack(
+                        field._rows[:len(field)],
+                        axis=0,
+                        out=destination[row_index:end],
+                    )
+                except (TypeError, ValueError):
+                    # Older NumPy builds lack stack(out=...). Keep the
+                    # validated row-copy path as the portable fallback.
+                    pass
+                else:
+                    row_index = end
+                    continue
             for row in field:
                 values = row if isinstance(row, np.ndarray) else np.asarray(
                     row, dtype=destination.dtype,
