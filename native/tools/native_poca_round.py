@@ -41,6 +41,38 @@ class NativePocaSettings:
     reward_signals: object
     network_settings: object
 
+    @classmethod
+    def from_trainer_settings(cls, settings):
+        """Copy the supported POCA values across the legacy config boundary."""
+        hyperparameters = settings.hyperparameters
+        return cls(
+            max_steps=settings.max_steps,
+            time_horizon=settings.time_horizon,
+            hyperparameters=NativePocaHyperparameters(
+                batch_size=hyperparameters.batch_size,
+                buffer_size=hyperparameters.buffer_size,
+                learning_rate=hyperparameters.learning_rate,
+                learning_rate_schedule=hyperparameters.learning_rate_schedule,
+                beta=hyperparameters.beta,
+                beta_schedule=hyperparameters.beta_schedule,
+                epsilon=hyperparameters.epsilon,
+                epsilon_schedule=hyperparameters.epsilon_schedule,
+                lambd=hyperparameters.lambd,
+                num_epoch=hyperparameters.num_epoch,
+            ),
+            reward_signals=settings.reward_signals,
+            network_settings=settings.network_settings,
+        )
+
+    @property
+    def optimizer_config(self):
+        return NativePocaOptimizerConfig(
+            max_steps=self.max_steps,
+            hyperparameters=self.hyperparameters,
+            reward_signals=self.reward_signals,
+            network_settings=self.network_settings,
+        )
+
 
 class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""

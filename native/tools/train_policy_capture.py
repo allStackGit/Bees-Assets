@@ -1889,8 +1889,6 @@ def main():
         native_poca_optimizer_type, native_poca_update_policy,
     )
     from native_poca_round import (
-        NativePocaHyperparameters,
-        NativePocaOptimizerConfig,
         NativePocaRound,
         NativePocaSettings,
     )
@@ -1982,30 +1980,8 @@ def main():
             network.memory is not None or not network.normalize or
             (network.hidden_units, network.num_layers) != (128, 3) or settings.time_horizon <= 0):
         parser.error("expected a feed-forward structured v26 MA-POCA trainer configuration")
-    native_settings = NativePocaSettings(
-        max_steps=settings.max_steps,
-        time_horizon=settings.time_horizon,
-        hyperparameters=NativePocaHyperparameters(
-            batch_size=settings.hyperparameters.batch_size,
-            buffer_size=settings.hyperparameters.buffer_size,
-            learning_rate=settings.hyperparameters.learning_rate,
-            learning_rate_schedule=settings.hyperparameters.learning_rate_schedule,
-            beta=settings.hyperparameters.beta,
-            beta_schedule=settings.hyperparameters.beta_schedule,
-            epsilon=settings.hyperparameters.epsilon,
-            epsilon_schedule=settings.hyperparameters.epsilon_schedule,
-            lambd=settings.hyperparameters.lambd,
-            num_epoch=settings.hyperparameters.num_epoch,
-        ),
-        reward_signals=settings.reward_signals,
-        network_settings=settings.network_settings,
-    )
-    native_optimizer_config = NativePocaOptimizerConfig(
-        max_steps=native_settings.max_steps,
-        hyperparameters=native_settings.hyperparameters,
-        reward_signals=native_settings.reward_signals,
-        network_settings=native_settings.network_settings,
-    )
+    native_settings = NativePocaSettings.from_trainer_settings(settings)
+    native_optimizer_config = native_settings.optimizer_config
     primary_path = args.manifest.resolve(strict=True)
     direct_inputs = [(args.capture, args.journal, primary_path)] if args.capture else []
     inputs = [
