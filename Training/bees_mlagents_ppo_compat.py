@@ -1076,7 +1076,7 @@ def _poca_inverse_group_size_weight_array(
         return None
 
     weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
-    loss_masks = np.asarray(batch[BufferKey.MASKS].get_batch(), dtype=np.float32)
+    loss_masks = np.asarray(batch[BufferKey.MASKS], dtype=np.float32)
     if loss_masks.shape[0] == batch_size:
         weights *= (loss_masks > 0.0).astype(np.float32)
     return weights
@@ -1106,7 +1106,7 @@ def _normalize_poca_advantages(policy, batch):
     from mlagents.trainers.buffer import BufferKey
 
     advantages = np.asarray(
-        batch[BufferKey.ADVANTAGES].get_batch(),
+        batch[BufferKey.ADVANTAGES],
         dtype=np.float32,
     )
     if advantages.size == 0:
@@ -2205,17 +2205,21 @@ def _complete_poca_trajectory(
     advantage_count = 0
     for name in trainer.optimizer.reward_signals:
         local_rewards = np.asarray(
-            agent_buffer_trajectory[
-                RewardSignalUtil.rewards_key(name)
-            ].get_batch(),
+            agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)],
             dtype=np.float32,
         )
-        baseline_estimate = agent_buffer_trajectory[
-            RewardSignalUtil.baseline_estimates_key(name)
-        ].get_batch()
-        v_estimates = agent_buffer_trajectory[
-            RewardSignalUtil.value_estimates_key(name)
-        ].get_batch()
+        baseline_estimate = np.asarray(
+            agent_buffer_trajectory[
+                RewardSignalUtil.baseline_estimates_key(name)
+            ],
+            dtype=np.float32,
+        )
+        v_estimates = np.asarray(
+            agent_buffer_trajectory[
+                RewardSignalUtil.value_estimates_key(name)
+            ],
+            dtype=np.float32,
+        )
 
         lambd_returns = lambda_return(
             r=local_rewards,
@@ -3153,7 +3157,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             release_source_field(GroupObsUtil.get_name_at_next(index))
 
     def field_tensor(key, dtype):
-        tensor = _poca_cpu_tensor(buffer[key].get_batch(), dtype)
+        # Read the field directly: get_batch() makes a full shallow list copy
+        # immediately before NumPy materializes the dense tensor array.
+        tensor = _poca_cpu_tensor(buffer[key], dtype)
         release_source_field(key)
         return tensor
 
