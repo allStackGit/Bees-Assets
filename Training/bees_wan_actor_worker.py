@@ -67,6 +67,119 @@ LOCAL_INFERENCE_ENV = "BEES_LOCAL_INFERENCE_DIRECTORY"
 
 
 
+class _FrozenInferenceLane:
+    """Bounded collector-local CPU owner for immutable feed-forward ONNX roles.
+
+    The rollout thread retains boundary and action ownership. Only this lane
+    calls the historical engines; the existing inference wave credits bound
+    outstanding work and the same readiness wait observes CPU/GPU replies.
+    """
+    def __init__(self, directory, profiler=None):
+        from multiprocessing import Pipe
+        self.reply_ready, self._signal = Pipe(duplex=False)
+        self.policies = {}
+        self._jobs = queue.Queue()
+        self._replies = queue.SimpleQueue()
+        self._profiler = profiler
+        self._directory = directory
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="bees-frozen-inference")
+        self._thread.start()
+
+    def submit(self, command, *args):
+        if command == "infer-async":
+            wave, cohorts = args
+        elif command == "infer-stream":
+            wave, cohorts = None, tuple(enumerate(args[0]))
+        else:
+            raise RuntimeError("Unsupported frozen inference command.")
+        # Resolve the authorized exact key before the worker takes ownership.
+        # Bind/unbind is restricted to the drained control boundary.
+        jobs = []
+        for index, (key, steps, ids) in cohorts:
+            policy = self.policies.get(key)
+            if policy is None or not len(steps) or len(steps) != len(ids):
+                raise RuntimeError("Invalid frozen inference request.")
+            jobs.append((wave, index, policy, steps))
+        self._jobs.put(tuple(jobs))
+
+    def has_ready_reply(self):
+        return self.reply_ready.poll(0)
+
+    def receive(self):
+        self.reply_ready.recv_bytes()
+        return self._replies.get()
+
+    def _reply(self, wave, index, ok, value):
+        self._replies.put((index, ok, value) if wave is None else (wave, index, ok, value))
+        self._signal.send_bytes(b"r")
+
+    def _run(self):
+        from bees_arena_shared_actions import ActionMappings, MappedLocalDecisions
+        mappings = ActionMappings(self._directory)
+        next_reap = 0.0
+        try:
+            while True:
+                frame = self._jobs.get()
+                if frame is None:
+                    break
+                # Coalesce already queued same-model requests without waiting
+                # for an arbitrary batching timeout or crossing policy versions.
+                jobs = list(frame)
+                closing = False
+                while len(jobs) < 16 and sum(len(job[3]) for job in jobs) < 128:
+                    try:
+                        frame = self._jobs.get_nowait()
+                    except queue.Empty:
+                        break
+                    if frame is None:
+                        closing = True
+                        break
+                    jobs.extend(frame)
+                groups = {}
+                for job in jobs:
+                    groups.setdefault(id(job[2]), []).append(job)
+                for group in groups.values():
+                    policy = group[0][2]
+                    try:
+                        inputs = [(steps.resolve(mappings, structured=False)
+                                   if isinstance(steps, MappedLocalDecisions) else steps,
+                                   (), None) for _, _, _, steps in group]
+                        combined = _merge_local_decisions(inputs, policy.behavior_spec.action_spec)
+                        started = time.perf_counter()
+                        info = policy.get_action(combined, 0)
+                        if self._profiler is not None:
+                            elapsed = time.perf_counter() - started
+                            self._profiler.observe("historical_policy_inference", elapsed)
+                            self._profiler.observe_inference_batch(len(combined))
+                        offset = 0
+                        for wave, index, _, steps in group:
+                            end = offset + len(steps)
+                            output = {"action": _slice_local_inference(info.action, offset, end),
+                                      "env_action": _slice_local_inference(info.env_action, offset, end)}
+                            self._reply(wave, index, True, output)
+                            offset = end
+                    except Exception as exc:
+                        # Compute and validate before reporting any result;
+                        # a failed cohort retires the enclosing actor session.
+                        for wave, index, _, _ in group:
+                            self._reply(wave, index, False, str(exc)[:1000])
+                if time.monotonic() >= next_reap:
+                    mappings.reap_retired()
+                    next_reap = time.monotonic() + 1.0
+                if closing:
+                    break
+        finally:
+            mappings.close()
+
+    def close(self):
+        self._jobs.put(None)
+        self._thread.join()
+        self.reply_ready.close()
+        self._signal.close()
+        self.policies.clear()
+
+
 class LocalInferencePool:
     """Keep the dedicated GPU ready; borrow learner GPU only when admitted.
 
@@ -74,8 +187,11 @@ class LocalInferencePool:
     refusal cannot cause two actions to be applied to the same Unity decision.
     """
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, profiler=None):
         self.primary = LocalInferenceClient(directory, async_receive=True)
+        self.frozen = None
+        self._frozen_directory = directory.parent
+        self._profiler = profiler
         secondary = os.environ.get("BEES_LOCAL_INFERENCE_OVERFLOW")
         self.secondary = LocalInferenceClient(Path(secondary), async_receive=True) if secondary else None
         self._mapping_directories = (directory,Path(secondary)) if secondary else (directory,)
@@ -116,6 +232,36 @@ class LocalInferencePool:
     @property
     def pending_waves(self):
         return len(self._async_waves)
+
+    def _owners(self):
+        return tuple(client for client in (self.primary, self.secondary, self.frozen)
+                     if client is not None)
+
+    def _is_frozen(self, key):
+        return self.frozen is not None and key in self.frozen.policies
+
+    def _remove_frozen(self, behavior):
+        if self.frozen is not None:
+            for key in tuple(self.frozen.policies):
+                if key[1] == behavior:
+                    del self.frozen.policies[key]
+
+    def install_frozen(self, key, policy):
+        if self._async_waves:
+            raise RuntimeError("Frozen policy installation requires drained waves.")
+        if self.frozen is None:
+            self.frozen = _FrozenInferenceLane(self._frozen_directory, self._profiler)
+        # The model digest, provider and compatible behavior ABI establish
+        # deterministic equivalence, even when two roles have different keys.
+        signature = wan._behavior_spec_signature(policy.behavior_spec)
+        for existing in self.frozen.policies.values():
+            if (existing._bees_frozen_identity == policy._bees_frozen_identity
+                    and existing.network_settings == policy.network_settings
+                    and wan._behavior_spec_signature(existing.behavior_spec) == signature):
+                policy = existing
+                break
+        self._remove_frozen(key[1])
+        self.frozen.policies[key] = policy
 
     def _owner_pending(self, client):
         return any(owner is client for wave in self._async_waves.values()
@@ -230,7 +376,8 @@ class LocalInferencePool:
         # across the two owners. Accumulate fractional credit across waves;
         # each admitted cohort still has one exact policy/version owner.
         eligible = [i for i in range(start,stop)
-                    if requests[i][0][1] not in self.primary_only]
+                    if not self._is_frozen(requests[i][0])
+                    and requests[i][0][1] not in self.primary_only]
         count = sum(len(requests[i][1]) for i in eligible)
         if not count:
             return []
@@ -262,7 +409,7 @@ class LocalInferencePool:
                 rows = len(wave["requests"][i][1])
                 if owner is self.primary:
                     primary_rows += rows
-                else:
+                elif owner is self.secondary:
                     secondary_rows += rows
         primary_rate = max(1., self.owner_rates.get("primary", 1.)
                            *self.owner_admission.get("primary",1.0))
@@ -271,7 +418,8 @@ class LocalInferencePool:
         selected = []
         # Account for the other requests in this wave as primary work
         # until their individual routing decision proves otherwise.
-        primary_rows += sum(len(requests[i][1]) for i in range(start,stop))
+        primary_rows += sum(len(requests[i][1]) for i in range(start,stop)
+                            if not self._is_frozen(requests[i][0]))
         for i in eligible:
             key,steps,_ = requests[i]
             rows = len(steps)
@@ -302,6 +450,7 @@ class LocalInferencePool:
             result = self.primary.request(*message)
             if result["status"] == "ready":
                 key = result["key"]
+                self._remove_frozen(key[1])
                 # The owner fetched the snapshot once. Overflow owners can
                 # fetch that same generation on demand, without CPU copies
                 # in every collector. Include its exact digest in the request.
@@ -316,6 +465,7 @@ class LocalInferencePool:
         if command == "register":
             result = self.primary.request(*message)
             key = message[1]
+            self._remove_frozen(key[1])
             # The portable snapshot is immutable and only the newest version
             # for each behavior is retained by this CPU-only collector.
             self.routes[key[1]] = message
@@ -328,6 +478,7 @@ class LocalInferencePool:
             return result
         if command == "unregister":
             behavior = message[1]
+            self._remove_frozen(behavior)
             self.routes.pop(behavior, None)
             self.primary_only.discard(behavior)
             self._unregister_secondary(behavior)
@@ -402,9 +553,24 @@ class LocalInferencePool:
 
     def prepare_decisions(self, entries, policy):
         from bees_arena_shared_actions import MappedLocalDecisions
-        mapped = MappedLocalDecisions.from_entries(entries,policy.behavior_spec.action_spec)
+        local_frozen = getattr(policy, "_bees_local_frozen", False)
+        # Windows player mapping retirement has its existing explicit owner.
+        # Keep local CPU requests self-contained there.
+        mapped = (MappedLocalDecisions.from_entries(entries,policy.behavior_spec.action_spec)
+                  if not local_frozen or os.name != "nt" else None)
         if mapped is not None:
             return mapped
+        if local_frozen:
+            from mlagents_envs.base_env import DecisionSteps
+            steps = _merge_local_decisions([(steps, (), None) for _, steps in entries],
+                                          policy.behavior_spec.action_spec)
+            # The CPU lane may overlap processing of the previous transition.
+            # Non-mapped inputs must own their observation storage.
+            return DecisionSteps(obs=[np.array(obs, copy=True) for obs in steps.obs],
+                reward=steps.reward.copy(), agent_id=steps.agent_id.copy(),
+                action_mask=None if steps.action_mask is None else
+                    [mask.copy() for mask in steps.action_mask],
+                group_id=steps.group_id.copy(), group_reward=steps.group_reward.copy())
         # The collector already owns the original dense rows for PPO.
         # Build the wire directly from worker chunks, rather than first
         # concatenating a wide intermediate DecisionSteps matrix.
@@ -422,14 +588,13 @@ class LocalInferencePool:
         selected = set(self._overflow_indices(requests,0,len(requests)))
         wave_id = self._async_next
         self._async_next += 1
-        owners = {i:self.secondary if i in selected else self.primary
+        owners = {i:(self.frozen if self._is_frozen(requests[i][0]) else
+                     self.secondary if i in selected else self.primary)
                   for i in range(len(requests))}
         now = time.monotonic()
         self._async_waves[wave_id] = {"requests":requests,"owners":owners,
                                      "started":now,"submitted":{i:now for i in owners}}
-        for client in (self.primary,self.secondary):
-            if client is None:
-                continue
+        for client in self._owners():
             cohorts = tuple((i,requests[i]) for i,owner in owners.items() if owner is client)
             if cohorts:
                 client.submit("infer-async",wave_id,cohorts)
@@ -449,8 +614,7 @@ class LocalInferencePool:
             if reader is None:
                 return None
             readers = (reader,)
-        clients = [client for client in (self.primary,self.secondary)
-                   if client is not None and self._owner_pending(client)]
+        clients = [client for client in self._owners() if self._owner_pending(client)]
         active = [client.reply_ready for client in clients]
         buffered = (step_queue.has_buffered_for(eligible) if eligible is not None
                     else bool(getattr(step_queue,"has_buffered",False)))
@@ -474,8 +638,7 @@ class LocalInferencePool:
 
     def has_ready_reply(self):
         return any(client.has_ready_reply()
-                   for client in (self.primary,self.secondary)
-                   if client is not None and self._owner_pending(client))
+                   for client in self._owners() if self._owner_pending(client))
 
     def poll_async(self, timeout=0.0):
         """Return any ready cohort, including replies from different waves.
@@ -492,8 +655,8 @@ class LocalInferencePool:
             now = time.monotonic()
             if any(now-wave["started"]>120 for wave in self._async_waves.values()):
                 raise TimeoutError("Local GPU inference wave stalled.")
-            active = {client.reply_ready:client for client in (self.primary,self.secondary)
-                      if client is not None and self._owner_pending(client)}
+            active = {client.reply_ready:client for client in self._owners()
+                      if self._owner_pending(client)}
             if not active:
                 raise RuntimeError("Outstanding inference wave has no owner.")
             remaining = max(0.0,deadline-now) if not delivered else 0.0
@@ -527,10 +690,11 @@ class LocalInferencePool:
                     wave["submitted"][index] = time.monotonic()
                     self.primary.submit("infer-async",wave_id,((index,request),))
                     continue
-                name = "secondary" if client is self.secondary else "primary"
                 elapsed = max(0.,time.monotonic()-wave["submitted"].pop(index))
-                previous = self.owner_latencies.get(name,elapsed)
-                self.owner_latencies[name] = 0.85*previous+0.15*elapsed
+                if client is not self.frozen:
+                    name = "secondary" if client is self.secondary else "primary"
+                    previous = self.owner_latencies.get(name,elapsed)
+                    self.owner_latencies[name] = 0.85*previous+0.15*elapsed
                 if client is self.secondary:
                     self.overflow_retry_delay = 0.025
                 del wave["owners"][index]
@@ -588,9 +752,12 @@ class LocalInferencePool:
             stop = min(start+16,len(requests))
             secondary = self._overflow_indices(requests,start,stop)
             secondary_set = set(secondary)
-            primary = [i for i in range(start,stop) if i not in secondary_set]
+            frozen = [i for i in range(start,stop) if self._is_frozen(requests[i][0])]
+            frozen_set = set(frozen)
+            primary = [i for i in range(start,stop) if i not in secondary_set and i not in frozen_set]
             refused = []
-            for index,output in exchange(((self.primary,primary),(self.secondary,secondary))):
+            for index,output in exchange(((self.primary,primary),(self.secondary,secondary),
+                                          (self.frozen,frozen))):
                 if output is None:
                     if index not in secondary_set:
                         raise RuntimeError("Incomplete primary inference cohort.")
@@ -624,6 +791,9 @@ class LocalInferencePool:
         finally:
             if self.secondary is not None:
                 self.secondary.close()
+            if self.frozen is not None:
+                self.frozen.close()
+                self.frozen = None
             self.routes.clear()
             self.primary_only.clear()
 
@@ -2934,7 +3104,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 continue
             del preparing[future]
             try:
-                ready.append((key,group,slot,future.result()))
+                plan=future.result()
+                ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
             except Exception as exc:
                 for _,_,result in group:
                     respond(result,error=exc)
@@ -2952,8 +3123,7 @@ def run_local_inference_owner(directory: Path) -> int:
             free=set(range(len(graph_cache.streams)))-depths.keys()
             index=lane=None
             # Prefer independent work on idle streams.
-            for i,(candidate,_,_,plan) in enumerate(ready):
-                graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
+            for i,(_,_,_,_,graph_key) in enumerate(ready):
                 if graph_key not in busy_graphs and free:
                     index=i
                     lane=next(j for j in ((graph_cache.next_lane+k)%len(graph_cache.streams)
@@ -2966,8 +3136,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # Never queue eager work or extend learner GPU borrowing.
             if index is None and not overflow:
                 spare={j for j,depth in depths.items() if depth==1}
-                for i,(candidate,_,_,plan) in enumerate(ready):
-                    graph_key=graph_cache.prepared_key(policies[candidate],plan[2])
+                for i,(_,_,_,_,graph_key) in enumerate(ready):
                     if graph_key not in graph_cache.entries:
                         continue
                     owner=busy_graphs.get(graph_key)
@@ -2983,7 +3152,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         break
             if index is None:
                 break
-            key,group,slot,prepared=ready[index]
+            key,group,slot,prepared,_=ready[index]
             combined,ids,host_plan,assembly_started,prepared_at=prepared
             capture_due=graph_cache.capture_due(policies[key],host_plan)
             forced_capture=False
@@ -3024,7 +3193,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 # must remain available for arrivals and completion dispatch
                 # while a host preparation lane builds the first plan.
                 try:
-                    ready.append((key,group,slot,prepare_cohort(key,group,slot)))
+                    plan=prepare_cohort(key,group,slot)
+                    ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
                 except Exception as exc:
                     for _,_,result in group:
                         respond(result,error=exc)
@@ -3127,7 +3297,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # gather: an empty queue immediately starts preparation below.
             queued_requests,queued_agents=work_population()
             can_admit=(not overflow and carried_item is None and not pending_empty()
-                       and bool(work) and preparation_available()
+                       and preparation_available()
                        and queued_requests<64 and queued_agents<wave_target)
             capture_waiting=dispatch_once(prepare=not can_admit) if (work or preparing or ready) else False
             staged=bool(work or preparing or ready)
@@ -6913,7 +7083,7 @@ class ActorSession:
         if inference_directory:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
-            self._local_inference = LocalInferencePool(Path(inference_directory))
+            self._local_inference = LocalInferencePool(Path(inference_directory), self._rollout_profiler)
             # The shared GPU owner already batches across collectors.
             # Do not hold a ready Unity player for another player locally.
             self._requested_gather_index = 0
@@ -7384,6 +7554,11 @@ class ActorSession:
                     policy = _build_frozen_onnx_policy(template, path, provider)
                     # _write_onnx already verified the immutable model digest.
                     policy._bees_frozen_identity = identity
+                if self._local_inference is not None:
+                    key = (self.session_id, behavior, version, payload["_bees_wire_sha256"])
+                    self._local_inference.install_frozen(key, policy)
+                    policy._bees_shared_inference = (self._local_inference, key)
+                    policy._bees_local_frozen = True
         else:
             raise RuntimeError(f"Unsupported WAN policy kind {kind!r}")
         self.manager.set_policy(behavior, policy)

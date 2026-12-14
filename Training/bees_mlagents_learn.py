@@ -920,12 +920,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             for worker,_ in entries:
                 remaining[slot_key(worker)] += 1
         if submit_before_processing:
-            # The completed transition must still be processed on the
-            # rollout thread before any new action is applied. Only submit
-            # immutable, feed-forward GPU requests in this early phase.
-            # Terminal-only or locally evaluated arenas must not suppress
-            # early GPU submission for unrelated ready arenas. Leave each
-            # ineligible slot parked until its transition has been processed.
+            # The previous transition must be processed before accepting
+            # new actions. Both immutable GPU requests and the frozen CPU
+            # lane can begin computation here; only fully mapped GPU arenas
+            # may receive early authorization. Park other unsupported slots.
             excluded = {key for key,count in remaining.items() if not count}
             for name,entries in behavior_entries.items():
                 policy=self.policies[name]
@@ -1153,7 +1151,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 for worker,decisions,start,end in ranges:
                     destination = getattr(worker, "action_destination", None)
                     target = destination(behavior_name, decisions) if destination else None
-                    if target is not None:
+                    if target is not None and not getattr(policy, "_bees_local_frozen", False):
                         targets.append((*target, start, end))
                 if targets:
                     steps._bees_shared_action_targets = tuple(targets)
@@ -1195,15 +1193,15 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             # GPU-only arenas sharing that collector.
             from bees_arena_shared_actions import early_release_available
             early_slots = []
-            if (slots is not None and early_release_available()
-                    and all(sum(target[4]-target[3] for target in getattr(
-                                steps,"_bees_shared_action_targets",()))==len(steps)
-                            for _,_,steps,_ in cohorts)):
+            if slots is not None and early_release_available():
                 shared_counts = {}
-                for _,_,ranges in shared_batches.values():
-                    for slot,_,_,_ in ranges:
-                        key = slot_key(slot)
-                        shared_counts[key] = shared_counts.get(key,0)+1
+                for steps,_,ranges in shared_batches.values():
+                    mapped_ranges = {(target[3],target[4]) for target in getattr(
+                        steps,"_bees_shared_action_targets",())}
+                    for slot,_,start,end in ranges:
+                        if (start,end) in mapped_ranges:
+                            key = slot_key(slot)
+                            shared_counts[key] = shared_counts.get(key,0)+1
                 for slot in idle_workers:
                     key = slot_key(slot)
                     count = remaining[key]
@@ -1248,8 +1246,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             EnvironmentCommand.ENV_EXITED,player.worker_id,exc))
             if profiler is not None:
                 profiler.observe("policy_inference_prepare",time.perf_counter()-started)
-                for _,_,steps,_ in cohorts:
-                    profiler.observe_inference_batch(len(steps))
+                for name,_,steps,_ in cohorts:
+                    if not getattr(self.policies[name], "_bees_local_frozen", False):
+                        profiler.observe_inference_batch(len(steps))
             if submit_before_processing:
                 # No local cohort, no zero-action worker, and no reply
                 # processing here. The next normal poll applies actions

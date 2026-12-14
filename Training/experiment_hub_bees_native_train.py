@@ -2266,7 +2266,9 @@ def main():
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0,
                     "bootstrap_done":False,"supply_qualified":False,"bootstrap_sample":None,
                     "bootstrap_rates":{},"bootstrap_finished":False,
-                    "bootstrap_rate_windows":{}}
+                    "bootstrap_rate_windows":{},
+                    "supply_incumbent_count":None,"supply_incumbent_rate":None,
+                    "supply_unchanged_rounds":0}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -2931,8 +2933,18 @@ def main():
                     if best<count:
                         set_count(best,"retain measured supply baseline before optimizer search")
                     if local_qualified:
+                        previous_rate=state["supply_incumbent_rate"]
+                        unchanged=(state["supply_incumbent_count"]==best and
+                                   previous_rate is not None and
+                                   abs(rates[best]-previous_rate)<=0.10*previous_rate)
+                        rounds=(state["supply_unchanged_rounds"]+1 if unchanged else 0)
+                        delay=1800*2**min(rounds,3)
                         state.update(settled=True,best_count=best,best_rate=None,
-                                     retry_at=now+1800,reason="measured local supply optimum")
+                                     retry_at=now+delay,reason="measured local supply optimum",
+                                     supply_incumbent_count=best,supply_incumbent_rate=rates[best],
+                                     supply_unchanged_rounds=rounds)
+                        log(f"[Bees adaptive collectors] retain qualified {best} players; "
+                            f"next stable-context supply probe in {delay/60:.0f} minutes.",flush=True)
                 log("[Bees adaptive collectors] supply screen complete; "+
                     ("retain independent supply optimum." if local_qualified else
                      "switch to optimizer throughput objective."),flush=True)
@@ -3490,7 +3502,9 @@ def main():
                     restore_count=restore,probe_started=None,settled=False,supply_qualified=False,
                     best_rate=None,best_count=None,rates={},baseline=None,direction=1,
                     trial_started=None,deadline=now+30,reason=None,bootstrap_sample=None,
-                    bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False)
+                    bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
+                    supply_incumbent_count=None,supply_incumbent_rate=None,
+                    supply_unchanged_rounds=0)
                 state.pop("bootstrap_backlog_at",None)
         # Safety contraction does not need a trial lease.
         if state["settled"] and state["planned_targets"] is None:
