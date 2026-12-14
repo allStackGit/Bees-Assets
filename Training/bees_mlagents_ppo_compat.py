@@ -7566,6 +7566,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 self.optimizer,
                 update_buffer,
             )
+        cache_built_at = time.perf_counter()
         normalization_started = time.perf_counter()
         with learner_stage("ppo.advantage_normalization"):
             if tensor_cache is None:
@@ -7583,9 +7584,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     groupmate_counts=tensor_cache["groupmate_counts"],
                     loss_masks=tensor_cache["loss_masks"].numpy(),
                 )
+        normalization_finished = time.perf_counter()
         _poca_record_timing(
             "advantage_normalization",
-            time.perf_counter() - normalization_started,
+            normalization_finished - normalization_started,
         )
         if factorized_poca and tensor_cache is None:
             raise RuntimeError(
@@ -7599,7 +7601,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             update_buffer,
             tensor_cache,
         )
-        materialize_seconds = time.perf_counter() - materialize_started
+        materialize_seconds = (
+            cache_built_at - materialize_started
+            + time.perf_counter() - normalization_finished
+        )
         _poca_record_timing("materialize", materialize_seconds)
 
         workload_profile = {}
