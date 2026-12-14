@@ -2871,7 +2871,14 @@ def _build_poca_group_obs_cache(
             size * max_groupmates * np.dtype(np.int32).itemsize
         )
         source_bytes = actual_members * np.dtype(np.int64).itemsize
-        if lookup_bytes + source_bytes >= packed_limit:
+        # The candidate maps retain Python dict entries, six-word byte keys,
+        # and row ids while the final packed values are allocated. Reserve a
+        # conservative pointer-size-scaled allowance for those transient
+        # indexes instead of counting only their NumPy arrays.
+        dedup_index_bytes = (
+            size + actual_members
+        ) * 64 * np.dtype(np.intp).itemsize
+        if lookup_bytes + source_bytes + dedup_index_bytes >= packed_limit:
             return _PocaRaggedGroupObs(fields)
         unique_sources = np.empty(actual_members, dtype=np.int64)
         unique_count = 0
@@ -3005,7 +3012,10 @@ def _build_poca_group_obs_cache(
             for lookup in position_lookups
             if lookup is not None
         )
-        if values_bytes + lookup_bytes <= packed_limit:
+        if (
+            values_bytes + lookup_bytes + source_bytes + dedup_index_bytes
+            <= packed_limit
+        ):
             unique_values = np.empty(
                 (unique_rows, BEES_OBSERVATION_SIZE),
                 dtype=np.float32,
