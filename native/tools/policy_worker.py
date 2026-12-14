@@ -408,7 +408,8 @@ class MlagentsPolicy:
         self.actor.eval()
         self.input_staging = DeviceInferenceInputs(torch, self.device)
 
-    def predict(self, observations, allowed, capture_behavior=True):
+    def predict(self, observations, allowed, capture_behavior=True,
+                behavior_output=None, behavior_indices=slice(None)):
         torch = self.torch
         observations, allowed = self.input_staging.prepare(observations, allowed)
         with torch.inference_mode():
@@ -429,6 +430,19 @@ class MlagentsPolicy:
                 return continuous, discrete
             sampled = action.to_action_tuple()
             log_probs = stats["log_probs"].flatten().detach().cpu().numpy()
+        if behavior_output is not None:
+            sampled_continuous = sampled.continuous
+            if isinstance(sampled_continuous, torch.Tensor):
+                sampled_continuous = sampled_continuous.detach().cpu().numpy()
+            sampled_continuous = np.asarray(sampled_continuous, dtype="<f4")
+            if (sampled_continuous.shape != (len(observations), CONTINUOUS) or
+                    log_probs.shape != (len(observations), CONTINUOUS + DISCRETE) or
+                    not np.isfinite(sampled_continuous).all() or
+                    not np.isfinite(log_probs).all()):
+                raise ValueError("invalid sampled action or behavior log probabilities")
+            behavior_output[behavior_indices, :CONTINUOUS] = sampled_continuous
+            behavior_output[behavior_indices, CONTINUOUS:] = log_probs
+            return continuous, discrete
         return continuous, discrete, np.concatenate(
             (sampled.continuous, log_probs), axis=1
         )
@@ -748,6 +762,18 @@ def collect_predictions(
     fully_sampled = capture_behavior and all(
         isinstance(model, MlagentsPolicy) for model, _ in groups.values()
     )
+    if capture_behavior and any(
+            isinstance(model, MlagentsPolicy) for model, _ in groups.values()):
+        if output_buffers is None:
+            behavior = np.empty(
+                (rows, CONTINUOUS * 2 + DISCRETE), dtype="<f4",
+            )
+            if not fully_sampled:
+                behavior.fill(0)
+        else:
+            behavior = output_buffers.behavior_rows(
+                rows, zero_nonlearner=not fully_sampled,
+            )
     if measurements is not None:
         measurements["batches"] += 1
         measurements["agent_rows"] += rows
@@ -784,9 +810,16 @@ def collect_predictions(
         # Only fixed evaluation requests full latency coverage. Ordinary
         # gameplay and training do not time every individual model call.
         started = perf_counter_ns() if forward_timings is not None else None
-        prediction = (model.predict(sub_obs, sub_mask, capture_behavior)
-                      if isinstance(model, MlagentsPolicy)
-                      else model.predict(sub_obs, sub_mask))
+        if isinstance(model, MlagentsPolicy):
+            prediction = model.predict(
+                sub_obs,
+                sub_mask,
+                capture_behavior,
+                behavior_output=behavior if capture_behavior else None,
+                behavior_indices=indices,
+            )
+        else:
+            prediction = model.predict(sub_obs, sub_mask)
         if started is not None:
             elapsed = perf_counter_ns() - started
             # The backend returns CPU action arrays. Timing includes model
@@ -809,10 +842,13 @@ def collect_predictions(
         if not isinstance(prediction, (tuple, list)) or len(prediction) not in (2, 3):
             raise ValueError("policy backend must return two actions and optional behavior statistics")
         sampled = capture_behavior and isinstance(model, MlagentsPolicy)
-        if (len(prediction) == 3) != sampled:
+        direct_behavior = sampled and len(prediction) == 2
+        if (len(prediction) == 3) != (sampled and not direct_behavior):
             raise ValueError("captured ML-Agents slots require genuine behavior statistics; action-only slots must not return them")
+        if direct_behavior and behavior is None:
+            raise ValueError("captured ML-Agents actions have no behavior output buffer")
         out_cont, out_disc = prediction[:2]
-        if sampled:
+        if sampled and not direct_behavior:
             stats = prediction[2]
             if stats.shape != (count, CONTINUOUS * 2 + DISCRETE) or not np.isfinite(stats).all():
                 raise ValueError("invalid sampled action or behavior log probabilities")
