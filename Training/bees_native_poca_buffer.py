@@ -492,9 +492,26 @@ class NativePocaFieldView:
             if copy is False and dtype is not None and np.dtype(dtype) != source.dtype:
                 raise ValueError("native POCA view dtype conversion requires a copy")
             result = np.asarray(rows, dtype=dtype)
-            if copy is True:
+            if copy is True and result is rows:
                 return result.copy()
             return result
+
+        if self._indices is None:
+            copy_range = getattr(self._field, "_numeric_range_array", None)
+            if callable(copy_range):
+                rows = copy_range(self._start, self._stop, dtype)
+                if rows is not None:
+                    if copy is False:
+                        raise ValueError("native POCA segmented views require a copy")
+                    return rows
+        else:
+            take_rows = getattr(self._field, "_take_numeric_rows", None)
+            if callable(take_rows):
+                rows = take_rows(self._indices, dtype)
+                if rows is not None:
+                    if copy is False:
+                        raise ValueError("native POCA indexed views require a copy")
+                    return rows
 
         if copy is False:
             raise ValueError("native POCA field views cannot expose a zero-copy array")
@@ -674,6 +691,78 @@ class NativePocaSegmentedField:
         if rows.ndim == 0 or rows.dtype.kind not in "biuf":
             return None
         return rows[:self._length]
+
+    def _numeric_segment_schema(self):
+        import numpy as np
+
+        row_shape = None
+        dtypes = []
+        for field in self._fields:
+            if not isinstance(field, np.ndarray) or field.ndim == 0 or \
+                    field.dtype.kind not in "biuf":
+                return None
+            if row_shape is None:
+                row_shape = field.shape[1:]
+            elif field.shape[1:] != row_shape:
+                return None
+            dtypes.append(field.dtype)
+        if row_shape is None:
+            return None
+        return row_shape, np.result_type(*dtypes)
+
+    def _numeric_range_array(self, start, stop, dtype=None):
+        import numpy as np
+
+        schema = self._numeric_segment_schema()
+        if schema is None:
+            return None
+        row_shape, source_dtype = schema
+        result_dtype = source_dtype if dtype is None else np.dtype(dtype)
+        if result_dtype.kind not in "biuf":
+            return None
+        rows = np.empty((stop - start, *row_shape), dtype=result_dtype)
+        self._copy_numeric_range_to(rows, 0, start, stop - start)
+        return rows
+
+    def _take_numeric_rows(self, indices, dtype=None):
+        import numpy as np
+
+        schema = self._numeric_segment_schema()
+        if schema is None:
+            return None
+        row_shape, source_dtype = schema
+        result_dtype = source_dtype if dtype is None else np.dtype(dtype)
+        if result_dtype.kind not in "biuf":
+            return None
+        source_indices = np.asarray(indices, dtype=np.intp)
+        if source_indices.ndim != 1:
+            raise ValueError("native POCA row indices must be one-dimensional")
+        source_indices = np.where(source_indices < 0,
+            source_indices + self._length, source_indices)
+        if np.any(source_indices < 0) or np.any(source_indices >= self._length):
+            raise IndexError("native POCA segmented field index out of range")
+        rows = np.empty((len(source_indices), *row_shape), dtype=result_dtype)
+        if not len(source_indices):
+            return rows
+
+        segment_ends = np.asarray(self._ends, dtype=np.intp)
+        segment_indices = np.searchsorted(
+            segment_ends, source_indices, side="right",
+        )
+        order = np.argsort(segment_indices, kind="stable")
+        ordered_segments = segment_indices[order]
+        start = 0
+        while start < len(order):
+            segment = int(ordered_segments[start])
+            stop = start + 1
+            while stop < len(order) and ordered_segments[stop] == segment:
+                stop += 1
+            positions = order[start:stop]
+            segment_start = int(segment_ends[segment - 1]) if segment else 0
+            local_indices = source_indices[positions] - segment_start
+            rows[positions] = self._fields[segment][local_indices]
+            start = stop
+        return rows
 
     def __array__(self, dtype=None, copy=None):
         import numpy as np
