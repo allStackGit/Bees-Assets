@@ -179,6 +179,22 @@ class NativePocaPreallocatedField:
         self.clear()
         self.extend(values)
 
+    def shuffle_sequences(self, order, sequence_length):
+        """Reorder complete sequence blocks without building a Python row list."""
+        selected = len(order) * sequence_length
+        if selected > self._length:
+            raise ValueError("native PPO shuffle exceeds its available rows")
+        source = self._rows[:selected].copy()
+        for destination_sequence, source_sequence in enumerate(order):
+            destination = destination_sequence * sequence_length
+            start = int(source_sequence) * sequence_length
+            self._rows[destination:destination + sequence_length] = (
+                source[start:start + sequence_length]
+            )
+        if selected < self._length:
+            self._rows[selected:self._length] = None
+        self._length = selected
+
     def clear(self):
         if self._length:
             self._rows[:self._length] = None
@@ -525,6 +541,9 @@ class NativePocaBuffer(MutableMapping):
         np.random.shuffle(order)
         for key in keys:
             field = self[key]
+            if isinstance(field, NativePocaPreallocatedField):
+                field.shuffle_sequences(order, sequence_length)
+                continue
             values = []
             for index in order:
                 start = int(index) * sequence_length
