@@ -750,7 +750,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             .ok_or(StepError::MissingWorld { index })?;
         step_one(
             &self.rules, self.dt_seconds, self.sample_every,
-            world, decisions, &mut self.measurements,
+            world, decisions, &mut self.measurements, false,
         )
     }
 
@@ -846,7 +846,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 report.serialized_arenas += usize::from(
                     serialized_indices.binary_search(&index).is_ok());
                 if let Err(error) = step_one(
-                    rules, dt, sample, world, action, &mut measurements,
+                    rules, dt, sample, world, action, &mut measurements, false,
                 ) {
                     report.failed_worlds.push((index, error));
                     break;
@@ -873,6 +873,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 let world = &mut self.worlds[index];
                 if let Err(error) = step_one(
                     rules, dt, sample, world, &actions[index], &mut measurements,
+                    false,
                 ) {
                     report.failed_worlds.push((index, error));
                     break;
@@ -921,6 +922,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                             (index, world, action)| {
                             if let Err(error) = step_one(
                                 rules, dt, sample, world, action, &mut measurements,
+                                false,
                             ) {
                                 failures.push((index, error));
                             }
@@ -1145,11 +1147,14 @@ fn step_one<S, R: GameRules<S>>(
     world: &mut World<S>,
     decisions: &[Decision],
     aggregate: &mut Measurements,
+    completion_prechecked: bool,
 ) -> Result<StepCounts, StepError<R::Error>> {
     if world.failed {
         return Err(StepError::FailedWorld { id: world.id });
     }
-    if rules.is_complete(world) {
+    // run_partition checks before its first tick and after each successful
+    // tick, so the next tick in that same window needs no duplicate query.
+    if !completion_prechecked && rules.is_complete(world) {
         return Err(StepError::CompletedWorld { id: world.id });
     }
     let sampled = sample_every.is_some_and(|period|
@@ -1205,7 +1210,7 @@ where
             decide(world, decisions);
             if let Err(error) = step_one(
                 rules, dt, sample_every, world, decisions.as_slice(),
-                &mut report.measurements,
+                &mut report.measurements, true,
             ) {
                 report.failed_worlds.push(error);
                 break;
