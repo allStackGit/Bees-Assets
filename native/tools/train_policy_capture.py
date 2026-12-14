@@ -77,14 +77,6 @@ def _agent_decision_periods(context, agents):
     return periods
 
 
-# Non-learner controllers need only lifetime/side validation. This
-# packed representation retains named field access without one Python
-# dict (and three boxed integers) per opponent decision.
-OPPONENT_IDENTITY = np.dtype([
-    ("ship", "<u8"), ("binding_revision", "<u8"), ("team", "u1"),
-])
-
-
 class _CaptureRowView:
     """Keep one row of an immutable mmap-backed frame without copying it."""
 
@@ -321,7 +313,6 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         if learner_slot not in matching:
             raise ValueError("learner slot must match the optimizer input checkpoint")
         learner_slots = {learner_slot}
-    has_opponent_slots = learner_slots != set(models)
     terminals = {}
     all_terminals = {}
     rewards = defaultdict(GroupRewardSeries)
@@ -746,27 +737,6 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         # Retain full observations only for the selected learner. Row views
         # borrow the read-only completed capture mapping, so retained learner
         # rows do not copy their 7,743-float observations.
-        learner_rows = None
-        opponent_rows = None
-        if (generation is not None and all_episodes_match and
-                has_opponent_slots and len(rows) > 3):
-            selected = (
-                rows["model_slot"] == next(iter(learner_slots))
-                if len(learner_slots) == 1 else
-                np.isin(rows["model_slot"], list(learner_slots))
-            )
-            learner_rows = (
-                _CaptureRowView(rows, index)
-                for index, keep in enumerate(selected) if keep
-            )
-            # Project only the three opponent fields. Never materialize
-            # rows[~selected]: that would copy wide observations.
-            opponent_identities = np.empty(
-                len(rows) - np.count_nonzero(selected), dtype=OPPONENT_IDENTITY,
-            )
-            for name in OPPONENT_IDENTITY.names:
-                opponent_identities[name] = rows[name][~selected]
-            opponent_rows = iter(opponent_identities)
         source_rows = rows
         if generation is None:
             # With one matching manifest, every boundary belongs to the
@@ -857,12 +827,6 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     # team. Their actions still drive CombatWorld, but they
                     # were never registered with GroupRewardDelivery and
                     # therefore have no PPO trajectory or group reward.
-                    # Advance the compact selected-row iterator so later
-                    # genuine learner rows retain their original alignment.
-                    if learner_rows is not None and int(row["model_slot"]) in learner_slots:
-                        next(learner_rows)
-                    elif opponent_rows is not None:
-                        next(opponent_rows)
                     if stats is not None:
                         stats["ungrouped_policy_decision_rows"] = (
                             stats.get("ungrouped_policy_decision_rows", 0) + 1
@@ -877,18 +841,15 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 if agent in frame:
                     raise ValueError("duplicate agent at a decision tick")
                 if int(row["model_slot"]) in learner_slots:
-                    frame[agent] = (
-                        next(learner_rows) if learner_rows is not None else row
-                    )
+                    frame[agent] = row
                 else:
                     # The validator uses these exact fields for opponents;
                     # only learner-side rows are fed to the group critic.
-                    frame[agent] = (
-                        next(opponent_rows) if opponent_rows is not None else
-                        {"ship": int(row["ship"]),
-                         "binding_revision": int(row["binding_revision"]),
-                         "team": team}
-                    )
+                    frame[agent] = {
+                        "ship": int(row["ship"]),
+                        "binding_revision": int(row["binding_revision"]),
+                        "team": team,
+                    }
                     if stats is not None:
                         stats["compact_opponent_decisions"] = (
                             stats.get("compact_opponent_decisions", 0) + 1
