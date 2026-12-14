@@ -33,6 +33,17 @@ from native_mission_contract import (
     OBJECTIVE_WIDTH, verified_policy_observations,
 )
 
+_RESIDENT_LEARNER = None
+_TORCH_THREAD_COUNT = None
+_TORCH_THREAD_CONFIGURATION_SET = False
+_TRAINER_PLUGINS_REGISTERED = False
+
+
+def clear_resident_learner():
+    """Discard in-memory learner state after an unsuccessful service request."""
+    global _RESIDENT_LEARNER
+    _RESIDENT_LEARNER = None
+
 
 def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
     """Commit a final optimizer artifact only after its bytes are durable.
@@ -1816,7 +1827,8 @@ def synchronized_native_model_digest(modules, torch):
     return digest.hexdigest()
 
 
-def main():
+def main(argv=None):
+    global _RESIDENT_LEARNER
     started_at = time.perf_counter()
     process_cpu_started_at = time.process_time()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1858,7 +1870,7 @@ def main():
                         metavar=("RECEIPT", "SHA256"), help="import a receipt with an approved digest")
     parser.add_argument("--pinned-rollout-list", nargs=2,
                         metavar=("FILE", "SHA256"), help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.pinned_rollout_list is not None:
         if args.pinned_rollout_bundle or args.rollout_bundle:
             parser.error("use one native collector pin list or individual bundle pins")
@@ -1872,12 +1884,18 @@ def main():
     if args.torch_threads is not None and not 1 <= args.torch_threads <= 256:
         parser.error("--torch-threads must be between 1 and 256")
     import torch
-    if args.torch_threads is not None:
+    global _TORCH_THREAD_COUNT, _TORCH_THREAD_CONFIGURATION_SET
+    if not _TORCH_THREAD_CONFIGURATION_SET:
         # Each torchrun rank receives its share of the Hub CPU lease.
         # Bound both Torch's intra-op and inter-op pools before importing
         # the ML-Agents trainer or launching any parallel optimizer work.
-        torch.set_num_threads(args.torch_threads)
-        torch.set_num_interop_threads(args.torch_threads)
+        if args.torch_threads is not None:
+            torch.set_num_threads(args.torch_threads)
+            torch.set_num_interop_threads(args.torch_threads)
+        _TORCH_THREAD_COUNT = args.torch_threads
+        _TORCH_THREAD_CONFIGURATION_SET = True
+    elif _TORCH_THREAD_COUNT != args.torch_threads:
+        raise ValueError("resident learner cannot change Torch thread counts")
     import yaml
     from mlagents.plugins.trainer_type import register_trainer_plugins
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
@@ -1968,11 +1986,16 @@ def main():
     # not clear that PyTorch default, so implicit critic tensors can still
     # land on CUDA. Reset it for CPU and retain the explicit CUDA index.
     torch.set_default_device(device if device.type == "cuda" else None)
-    register_trainer_plugins()
+    global _TRAINER_PLUGINS_REGISTERED
+    if not _TRAINER_PLUGINS_REGISTERED:
+        register_trainer_plugins()
+        _TRAINER_PLUGINS_REGISTERED = True
 
     behavior = BehaviorIdentifiers.from_name_behavior_id("BeesRL1v1?team=0")
+    trainer_config_bytes = args.config.read_bytes()
+    trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
     settings = TrainerSettings.structure(
-        yaml.safe_load(args.config.read_text(encoding="utf-8"))["behaviors"][behavior.brain_name],
+        yaml.safe_load(trainer_config_bytes.decode("utf-8"))["behaviors"][behavior.brain_name],
         TrainerSettings,
     )
     network = settings.network_settings
@@ -2005,17 +2028,32 @@ def main():
         ]
         if len(candidates) != 1 or candidates[0].get("backend") not in ("mlagents", "onnx"):
             parser.error("refreshed opponent must be an existing native opponent slot")
+    resident = _RESIDENT_LEARNER
     with args.checkpoint.open("rb") as source:
         input_sha = stream_sha256(source)
+        reuse_resident = (
+            resident is not None and
+            resident["checkpoint_sha256"] == input_sha and
+            resident["trainer_config_sha256"] == trainer_config_sha and
+            resident["device"] == str(device) and
+            resident["torch_threads"] == args.torch_threads and
+            args.learner_gpus == 1 and args.learner_nodes == 1
+        )
         source.seek(0)
-        checkpoint = torch.load(source, map_location="cpu", weights_only=True)
-        source.seek(0)
-        if stream_sha256(source) != input_sha:
-            raise ValueError("optimizer input checkpoint changed while loading")
-    # This one-shot learner restarts between native rounds. Key its global
-    # sampling streams to the verified checkpoint so a retry is reproducible
-    # while a successor checkpoint receives a fresh minibatch permutation
-    # stream. ML-Agents' Policy.seed field alone does not seed these globals.
+        if reuse_resident:
+            if stream_sha256(source) != input_sha:
+                raise ValueError("resident optimizer input checkpoint changed while verifying")
+            checkpoint = None
+        else:
+            checkpoint = torch.load(source, map_location="cpu", weights_only=True)
+            source.seek(0)
+            if stream_sha256(source) != input_sha:
+                raise ValueError("optimizer input checkpoint changed while loading")
+    if not reuse_resident:
+        _RESIDENT_LEARNER = None
+    # Key global sampling streams to the verified checkpoint so a retry is
+    # reproducible while a successor checkpoint receives a fresh minibatch
+    # permutation stream. Policy.seed alone does not seed these globals.
     learner_seed = int(input_sha[:16], 16)
     random.seed(learner_seed)
     np.random.seed(learner_seed & 0xffffffff)
@@ -2051,25 +2089,26 @@ def main():
     def optimizer_factory(policy):
         return optimizer_type(policy, native_optimizer_config)
 
-    memory = native_settings.network_settings.memory
-    trainer = NativePocaRound(
-        max_steps=native_settings.max_steps,
-        hyperparameters=native_settings.hyperparameters,
-        sequence_length=None if memory is None else memory.sequence_length,
-        trajectory_chunk_size=native_settings.time_horizon,
-        seed=learner_seed,
-        update_policy=native_poca_update_policy,
-        optimizer_factory=optimizer_factory,
-        policy_factory=policy_factory,
-    )
-    optimizer_modules = trainer.load_checkpoint(
-        mlagents_behavior_spec(), checkpoint,
-    )
+    if reuse_resident:
+        trainer = resident["trainer"]
+        trainer.begin_next_round()
+    else:
+        _RESIDENT_LEARNER = None
+        memory = native_settings.network_settings.memory
+        trainer = NativePocaRound(
+            max_steps=native_settings.max_steps,
+            hyperparameters=native_settings.hyperparameters,
+            sequence_length=None if memory is None else memory.sequence_length,
+            trajectory_chunk_size=native_settings.time_horizon,
+            seed=learner_seed,
+            update_policy=native_poca_update_policy,
+            optimizer_factory=optimizer_factory,
+            policy_factory=policy_factory,
+        )
+        trainer.load_checkpoint(mlagents_behavior_spec(), checkpoint)
     policy = trainer.policy
-    # load_state_dict copies checkpoint tensors into these already-created
-    # modules. The deserialized CPU checkpoint is no longer an input after
-    # this boundary; keeping it live duplicates model and Adam state through
-    # rollout ingestion and the full optimizer update on every rank.
+    # The CPU checkpoint is needed only when initializing a fresh learner.
+    # Resident rounds already hold the verified checkpoint state in place.
     del checkpoint
     processing_started = time.perf_counter()
     processing_cpu_started = time.process_time()
@@ -2527,6 +2566,7 @@ def main():
         "next_checkpoint_sha256": next_sha,
         "next_manifest": str(next_manifest.resolve()),
         "next_manifest_sha256": file_sha256(next_manifest),
+        "resident_learner_reused": bool(reuse_resident),
         "frozen_opponent_snapshots": len(frozen_artifacts),
         "frozen_opponent_snapshot_fallback_copies": frozen_snapshot_copies,
         "frozen_opponent_snapshot_copy_bytes": frozen_snapshot_copy_bytes,
@@ -2678,6 +2718,14 @@ def main():
     publish_immutable_optimizer_artifact(
         args.output / "metrics.json", write_metrics,
     )
+    if learner_workers == 1:
+        _RESIDENT_LEARNER = {
+            "trainer": trainer,
+            "checkpoint_sha256": next_sha,
+            "trainer_config_sha256": trainer_config_sha,
+            "device": str(device),
+            "torch_threads": args.torch_threads,
+        }
     if learner_workers > 1:
         torch.distributed.destroy_process_group()
     print(json.dumps(metrics))

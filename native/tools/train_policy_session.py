@@ -7,6 +7,7 @@ are authoritative for resumption.
 """
 
 import argparse
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import secrets
 import subprocess
 import sys
 import time
@@ -1903,6 +1905,51 @@ def launch_round(command, log_path, *, finish_optimizer=False):
         raise subprocess.CalledProcessError(code, command)
 
 
+def start_resident_learner_service(root, python):
+    """Start one local single-rank learner for a multi-round session."""
+    ready_file = root / (
+        f"resident-learner-{os.getpid()}-{time.time_ns()}.json"
+    )
+    service_log = ready_file.with_suffix(".log")
+    command = [
+        python, str(Path(__file__).with_name("native_learner_service.py")),
+        "--ready-file", str(ready_file),
+    ]
+    service_environment = os.environ.copy()
+    service_environment["BEES_NATIVE_LEARNER_SERVICE_TOKEN"] = secrets.token_hex(32)
+    with service_log.open("ab") as stream:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=stream,
+            stderr=subprocess.STDOUT, env=service_environment,
+        )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if ready_file.is_file():
+            try:
+                service = read_json(ready_file)
+            except BaseException:
+                process.terminate()
+                process.wait()
+                raise
+            if (not isinstance(service, dict) or
+                    service.get("host") != "127.0.0.1" or
+                    type(service.get("port")) is not int or
+                    not 1 <= service["port"] <= 65535 or
+                    not isinstance(service.get("token"), str) or
+                    len(service["token"]) != 64):
+                process.terminate()
+                process.wait()
+                raise ValueError("resident learner published an invalid local endpoint")
+            return process, ready_file
+        code = process.poll()
+        if code is not None:
+            raise subprocess.CalledProcessError(code, command)
+        time.sleep(0.05)
+    process.terminate()
+    process.wait()
+    raise TimeoutError("resident learner service did not become ready")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_config", type=Path)
@@ -2545,6 +2592,34 @@ def main():
             complete_generations(root, recipe, completed,
                 final=len(completed) == args.rounds or bool(stop_state and stop_state["stop"]))
         first_pending_round = len(completed) + 1
+        if (not distributed and args.learner_gpus == 1 and
+                args.rounds - first_pending_round >= 1 and
+                not (stop_state is not None and stop_state["stop"]) and
+                not (args.operator_stop_file is not None and
+                     args.operator_stop_file.is_file())):
+            service_process, service_info = start_resident_learner_service(
+                root, round_python,
+            )
+            previous_service_info = os.environ.get(
+                "BEES_NATIVE_LEARNER_SERVICE_INFO",
+            )
+            os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
+
+            def stop_resident_service():
+                if previous_service_info is None:
+                    os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
+                else:
+                    os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = previous_service_info
+                if service_process.poll() is None:
+                    service_process.terminate()
+                    try:
+                        service_process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        service_process.kill()
+                        service_process.wait()
+                service_info.unlink(missing_ok=True)
+
+            atexit.register(stop_resident_service)
         # The game or a local operator can request a graceful stop without
         # signalling the optimizer or interrupting a distributed collector.
         # A committed round is always finished before this is consulted.

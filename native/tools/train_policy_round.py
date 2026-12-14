@@ -16,6 +16,7 @@ import re
 from pathlib import Path, PurePosixPath
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1363,7 +1364,31 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
         for bundle in result.get("rollout_bundles", []):
             verify_bundle_files(Path(bundle["path"]))
     else:
-        run_stage(train_command, output / "optimizer.log" if args.stage_diagnostics else None)
+        service_info = os.environ.get("BEES_NATIVE_LEARNER_SERVICE_INFO")
+        if (service_info is not None and args.learner_nodes == 1 and
+                args.learner_gpus == 1 and train_command[1].endswith(
+                    "train_policy_capture.py")):
+            service = json.loads(Path(service_info).read_text(encoding="utf-8"))
+            with socket.create_connection(
+                    (service["host"], service["port"]), timeout=30) as connection:
+                connection.settimeout(None)
+                connection.sendall(json.dumps({
+                    "argv": train_command[2:],
+                    "token": service["token"],
+                    "log_path": str(output / "optimizer.log")
+                    if args.stage_diagnostics else None,
+                }).encode("utf-8") + b"\n")
+                with connection.makefile("rb") as response_stream:
+                    raw_response = response_stream.readline(1_048_577)
+            if not raw_response.endswith(b"\n") or len(raw_response) > 1_048_576:
+                raise ValueError("resident learner returned an incomplete response")
+            response = json.loads(raw_response)
+            if response.get("returncode") != 0:
+                raise subprocess.CalledProcessError(
+                    response.get("returncode", 1), train_command,
+                )
+        else:
+            run_stage(train_command, output / "optimizer.log" if args.stage_diagnostics else None)
     # A successful optimizer subprocess is not enough if source weights or
     # their resolved paths changed while gradients were being computed.
     if native_manifest_model_dependencies(
