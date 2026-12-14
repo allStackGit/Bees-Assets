@@ -2112,8 +2112,8 @@ function approvedTinyBrainsProfiles(machines) {
         checkpointCheckedAt=Date.now();
         try {
             const response=await fetch('/api/hub/desktop/observe-checkpoints',{cache:'no-store'});
-            if(!response.ok)throw Error('HTTP '+response.status);
             const data=await response.json();
+            if(!response.ok)throw Error(data.error||'HTTP '+response.status);
             if(!Array.isArray(data.checkpoints))throw Error('Invalid checkpoint list.');
             checkpoints=new Map(data.checkpoints.map(row=>[checkpointKey(row),row]));
             for(const [index,select] of selections.entries()) {
@@ -2130,6 +2130,8 @@ function approvedTinyBrainsProfiles(machines) {
                 select.title=index===0?'Network 1 determines the curriculum environment.':
                     'Network 2 is the opposing policy in the same environment.';
             }
+            if(!desktopBusy&&desktopMessage.textContent.startsWith('Checkpoint list unavailable:'))
+                desktopMessage.textContent='';
         }catch(error){
             for(const select of selections)
                 select.title='Checkpoint list unavailable: '+String(error.message||error);

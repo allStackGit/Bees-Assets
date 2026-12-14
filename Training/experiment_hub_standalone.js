@@ -8,11 +8,10 @@ const os=require('node:os');
 const crypto=require('node:crypto');
 const http=require('node:http');
 const path=require('node:path');
-const {spawn,spawnSync,execFile}=require('node:child_process');
-const {promisify}=require('node:util');
+const {spawn,spawnSync}=require('node:child_process');
 const {ExperimentHub}=require('./experiment_hub_core');
 const {JobExporter}=require('./experiment_hub_job_export');
-const {curriculumOpponentControl}=require('./experiment_hub_curriculum_opponents');
+const {curriculumOpponentControl,observationCheckpoints}=require('./experiment_hub_curriculum_opponents');
 const localServices=require('./experiment_hub_local_services');
 const {BeesBridge}=require('./experiment_hub_bees_bridge');
 const {route:hubRoute}=require('./experiment_hub_admin');
@@ -433,13 +432,8 @@ function beesDesktopRoot() {
     return path.join(os.homedir(),'ai/experiments/experiment-hub-native-halifax');
 }
 
-async function beesObservationCheckpoints() {
-    if(!beesDesktopAvailable())return {checkpoints:[]};
-    const {stdout}=await promisify(execFile)('/usr/bin/python3',[
-        path.join(__dirname,'experiment_hub_bees_desktop.py'),'list-checkpoints',
-        '--root',beesDesktopRoot(),
-    ],{encoding:'utf8',timeout:5000,maxBuffer:65536});
-    return JSON.parse(stdout);
+function beesObservationCheckpoints() {
+    return beesDesktopAvailable()?observationCheckpoints(beesDesktopRoot()):{checkpoints:[]};
 }
 
 function validObserveCheckpoint(row) {
@@ -620,7 +614,7 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                     machine_update_policies:hub.state.machine_update_policies||{},
                 });
             if(req.method==='GET'&&route==='/api/hub/desktop/observe-checkpoints')
-                return json(res,200,await beesObservationCheckpoints());
+                return json(res,200,beesObservationCheckpoints());
             if(req.method==='POST'&&['/api/hub/desktop/observe','/api/hub/desktop/rebuild'].includes(route))
                 return json(res,202,launchBeesDesktop(route.split('/').pop(),await readJson(req),releases));
             if(req.method==='GET'&&route==='/api/hub/local-services')

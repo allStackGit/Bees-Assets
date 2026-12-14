@@ -13,11 +13,15 @@ function object(value,keys) {
     return value&&typeof value==='object'&&!Array.isArray(value)&&
         Object.keys(value).sort().join(',')===keys.slice().sort().join(',');
 }
-function regular(file,max=65536) {
+function regularStat(file,max=Infinity) {
     const stat=fs.lstatSync(file);
     if(!stat.isFile()||stat.isSymbolicLink()||fs.realpathSync(file)!==file||
         stat.size>max||(typeof process.getuid==='function'&&stat.uid!==process.getuid()))
         throw Error('Invalid local curriculum opponent file.');
+    return stat;
+}
+function regular(file,max=65536) {
+    regularStat(file,max);
     return fs.readFileSync(file);
 }
 function directory(file) {
@@ -104,4 +108,45 @@ function curriculumOpponentControl(hub,dataRoot,body,write=false) {
     return {job_id:job.id,stage:active.stage,step:active.step,revision,controls,entries,
         retained:Object.fromEntries(POOLS.map(name=>[name,selection(name==='evaluation'?available:entries,controls[name])]))};
 }
-module.exports={curriculumOpponentControl,selection};
+// The desktop observer selects the latest local job by progress mtime.
+// Listing reads only small checkpoint identities; launching independently
+// verifies the selected model's digest in the observer's private session.
+function observationCheckpoints(dataRoot) {
+    const root=path.join(dataRoot,'artifacts','bees_native');
+    if(!trustedRoot(root))return {checkpoints:[]};
+    const candidates=[];
+    for(const id of fs.readdirSync(root)) {
+        if(!UUID.test(id))continue;
+        const jobRoot=path.join(root,id);
+        try {
+            const modified=regularStat(path.join(jobRoot,'progress.json')).mtimeMs;
+            candidates.push({id,jobRoot,modified});
+        }catch { /* No locally owned progress for this job. */ }
+    }
+    candidates.sort((a,b)=>b.modified-a.modified||b.id.localeCompare(a.id));
+    for(const {id,jobRoot} of candidates) {
+        let job;
+        try {
+            job=JSON.parse(regular(path.join(jobRoot,'job.json'),4*1024*1024));
+            if(job?.job_id!==id||!job.game_binary||!job.training_script||
+                !Array.isArray(job.curriculum?.stages))continue;
+        }catch {continue;}
+        const checkpoints=[];
+        for(let stage=1;stage<=Math.min(64,job.curriculum.stages.length);stage++) {
+            try {
+                const folder=path.join(jobRoot,'curriculum-opponents',
+                    'stage-'+String(stage).padStart(3,'0'));
+                const row=JSON.parse(regular(path.join(folder,'identity.json'),4096));
+                if(!object(row,['completed_stage','step','model_sha256'])||
+                    row.completed_stage!==stage||!Number.isSafeInteger(row.step)||
+                    row.step<0||row.step<job.curriculum.stages[stage-1].start_step||
+                    typeof row.model_sha256!=='string'||!SHA.test(row.model_sha256)||
+                    regularStat(path.join(folder,'model.onnx')).size<1)continue;
+                checkpoints.push({...row,job_id:id});
+            }catch { /* An unpublished or removed boundary is not selectable. */ }
+        }
+        return {checkpoints};
+    }
+    return {checkpoints:[]};
+}
+module.exports={curriculumOpponentControl,selection,observationCheckpoints};
