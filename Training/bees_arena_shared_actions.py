@@ -375,9 +375,9 @@ class ActionMemory:
         values = np.ndarray((hi-lo,32),dtype="<f4",buffer=view,offset=delta+OBS_CHUNK_VALUES+lo*128)
         return IndexedObservationRow(positions,values)
 
-    def _indexed_extent(self,arena,pid,fd,offset,token,row):
+    def _indexed_chunk(self,arena,pid,fd,offset,token):
         import fcntl
-        if not pid or not token or row>=OBS_CHUNK_ROWS or offset%64:
+        if not pid or not token or offset%64:
             raise ValueError("Invalid indexed observation extent.")
         key = (pid,fd,offset,token)
         cached = self._observation_chunks.get(arena)
@@ -399,7 +399,12 @@ class ActionMemory:
             # Existing ndarray views keep an older mapping alive until
             # the entire inference preparation wave has finished.
             self._observation_chunks[arena] = cached
-        _,view,delta = cached
+        return cached[1],cached[2]
+
+    def _indexed_extent(self,arena,pid,fd,offset,token,row):
+        if not 0<=row<OBS_CHUNK_ROWS:
+            raise ValueError("Invalid indexed observation extent.")
+        view,delta=self._indexed_chunk(arena,pid,fd,offset,token)
         magic,version,count,used = struct.unpack_from("<4sIII",view,delta)
         if magic!=b"BOC1" or version!=token or not row<count<=OBS_CHUNK_ROWS or used>OBS_CHUNK_BLOCKS:
             raise ValueError("Indexed observation ownership changed.")
@@ -409,36 +414,31 @@ class ActionMemory:
         return view,delta,lo,hi
 
     def append_native_observations(self,arena,references,sources):
-        """Resolve the validated wire descriptors directly into native pointers."""
+        """Resolve one boundary's reference bytes without per-row Python work."""
         _offset(arena)
         if arena>=struct.unpack_from("<I",self.mapping,4)[0]:
             raise ValueError("Invalid observation arena population.")
-        start=OBSERVATION_BASE+arena*OBSERVATION_SLOT_BYTES
-        descriptors=(references.descriptors() if isinstance(references,PackedObservationReferences)
-                     else _observation_descriptors(references))
-        previous_dense=False
-        for descriptor in descriptors:
-            if descriptor[0]==INDEXED_OBSERVATION_REFERENCE:
-                previous_dense=False
-                view,delta,lo,hi=self._indexed_extent(arena,*descriptor[1:])
-                base=sources.chunk_address(view)+delta
-                sources.append(base+OBS_CHUNK_VALUES+lo*128,
-                               base+OBS_CHUNK_POSITIONS+lo*2,1,hi-lo,(hi-lo)*130)
-                continue
-            _,offset,size=descriptor
-            if (offset%4 or not 0<size<=OBSERVATION_ROW_BYTES
-                    or offset+size>OBSERVATION_SLOT_BYTES):
-                raise ValueError("Invalid mapped observation extent.")
-            if size==OBSERVATION_ROW_BYTES:
-                encoding=-1
-            else:
-                if (not 36<=size<OBSERVATION_ROW_BYTES or (size-36)%128
-                        or self.mapping[start+offset:start+offset+4]!=b"BBO2"):
-                    raise ValueError("Invalid mapped sparse observation.")
-                encoding=(size-36)//128
-            sources.append(self._base_address+start+offset,0,1,encoding,size,
-                           merge_dense=previous_dense)
-            previous_dense=encoding==-1
+        count=len(references)
+        if not count:
+            return
+        data=(references.data if isinstance(references,PackedObservationReferences)
+              else b"".join(references))
+        address=self._base_address+OBSERVATION_BASE+arena*OBSERVATION_SLOT_BYTES
+        # All indexed references in a source come from this boundary's
+        # single producer allocation. Authenticate/map it once, not per row.
+        offset=data.find(INDEXED_OBSERVATION_REFERENCE)
+        while offset>=0 and offset%12:
+            offset=data.find(INDEXED_OBSERVATION_REFERENCE,offset+1)
+        if offset<0:
+            sources.append_references(data,count,address)
+            return
+        if offset+24>len(data):
+            raise ValueError("Invalid indexed observation reference.")
+        pid,fd,extent,token=struct.unpack_from("<IIII",data,offset+4)
+        view,delta=self._indexed_chunk(arena,pid,fd,extent,token)
+        sources.append_references(data,count,address,
+            chunk_address=sources.chunk_address(view)+delta,
+            chunk_key=struct.unpack_from("<QQ",data,offset+4))
 
     def observation_parts(self,arena,references):
         _offset(arena)
@@ -655,18 +655,6 @@ class MappedArenaServer:
         self.memory.close()
 
 
-def _observation_descriptors(references):
-    for ref in references:
-        if isinstance(ref,bytes):
-            if len(ref)==12 and ref[:4]==OBSERVATION_REFERENCE:
-                yield struct.unpack("<4sII",ref)
-                continue
-            if len(ref)==24 and ref[:4]==INDEXED_OBSERVATION_REFERENCE:
-                yield struct.unpack("<4sIIIII",ref)
-                continue
-        raise ValueError("Invalid mapped observation reference.")
-
-
 class PackedObservationReferences:
     """One lossless wire buffer instead of a pickle object per observed row."""
     __slots__=("data","count")
@@ -699,11 +687,6 @@ class PackedObservationReferences:
             cursor+=size
         if cursor!=len(self.data):
             raise ValueError("Trailing packed observation descriptors.")
-
-    def descriptors(self):
-        for cursor,size in self._ranges():
-            yield struct.unpack_from("<4sII" if size==12 else "<4sIIIII",
-                                     self.data,cursor)
 
     def __iter__(self):
         for cursor,size in self._ranges():

@@ -12,6 +12,7 @@ import ctypes as ct
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,86 @@ int publish_mapped_actions(const float *rows, int64_t count,
         __atomic_store_n(marker,job[5],__ATOMIC_RELEASE);
     }
     return 1;
+}
+
+/* Resolve all arena reference buffers in one call. The caller retains
+ * their bytes and authenticated producer maps until scan/fill finishes. */
+int64_t mapped_reference_parts(const uint8_t *const *references, const uint64_t *jobs,
+        int64_t nsources, int64_t nrows, int64_t arena_bytes, int64_t width,
+        int64_t chunk_rows, int64_t chunk_blocks, int64_t offsets,
+        int64_t positions_offset, int64_t values_offset,
+        uintptr_t *src, uintptr_t *pos, int64_t *counts, int64_t *encodings,
+        int64_t *totals) {
+    int64_t parts=0, rows=0, sparse=0, source_bytes=0;
+    for (int64_t i=0;i<nsources;++i) {
+        const uint64_t *job=jobs+6*i;
+        if (!job[1] || job[1]>(uint64_t)(nrows-rows) ||
+            job[0]<12*job[1] || job[0]>24*job[1] || !job[2]) return 0;
+        const uint8_t *refs=references[i], *arena=(const uint8_t *)(uintptr_t)job[2];
+        const uint8_t *chunk=(const uint8_t *)(uintptr_t)job[3];
+        const uint8_t *key=(const uint8_t *)(job+4);
+        int64_t bytes=(int64_t)job[0], n=(int64_t)job[1];
+        int64_t cursor=0, first_part=parts;
+        for (int64_t r=0;r<n;++r) {
+            if (bytes-cursor<12) return 0;
+            const uint8_t *ref=refs+cursor;
+            uintptr_t address=0, positions=0;
+            int64_t encoding=-1, size=0;
+            if (!memcmp(ref,"BSO1",4)) {
+                uint32_t offset, length;
+                memcpy(&offset,ref+4,4);
+                memcpy(&length,ref+8,4);
+                if (offset%4 || !length || length>width*4 ||
+                    (uint64_t)offset+length>(uint64_t)arena_bytes) return 0;
+                address=(uintptr_t)(arena+offset);
+                size=length;
+                if (length!=width*4) {
+                    if (length<36 || (length-36)%128 ||
+                        memcmp(arena+offset,"BBO2",4)) return 0;
+                    encoding=(length-36)/128;
+                }
+                cursor+=12;
+            } else if (!memcmp(ref,"BSI1",4)) {
+                if (bytes-cursor<24 || !chunk || memcmp(ref+4,key,16)) return 0;
+                uint32_t token,row,version,count,used;
+                memcpy(&token,ref+16,4);
+                memcpy(&row,ref+20,4);
+                memcpy(&version,chunk+4,4);
+                memcpy(&count,chunk+8,4);
+                memcpy(&used,chunk+12,4);
+                if (memcmp(chunk,"BOC1",4) || version!=token ||
+                    row>=count || count>(uint64_t)chunk_rows ||
+                    used>(uint64_t)chunk_blocks) return 0;
+                int64_t lo,hi;
+                memcpy(&lo,chunk+offsets+(int64_t)row*8,8);
+                memcpy(&hi,chunk+offsets+((int64_t)row+1)*8,8);
+                if (lo<0 || hi<lo || hi>used || hi-lo>(width+31)/32)
+                    return 0;
+                address=(uintptr_t)(chunk+values_offset+lo*128);
+                positions=(uintptr_t)(chunk+positions_offset+lo*2);
+                encoding=hi-lo;
+                size=encoding*130;
+                cursor+=24;
+            } else return 0;
+            if (encoding<0 && parts>first_part && encodings[parts-1]<0 &&
+                src[parts-1]+counts[parts-1]*width*4==address) {
+                ++counts[parts-1];
+            } else {
+                src[parts]=address;
+                pos[parts]=positions;
+                counts[parts]=1;
+                encodings[parts++]=encoding;
+            }
+            sparse+=encoding>=0;
+            source_bytes+=size;
+        }
+        if (cursor!=bytes) return 0;
+        rows+=n;
+    }
+    if (rows!=nrows) return 0;
+    totals[0]=sparse;
+    totals[1]=source_bytes;
+    return parts;
 }
 
 void scan(const float *src, int64_t n, int64_t width,
@@ -819,6 +900,10 @@ def _library():
             native.publish_mapped_actions.argtypes=[_PTR,_I64,_PTR,_I64,
                                                     _I64,_I64,_I64,_I64]
             native.publish_mapped_actions.restype=_INT
+        native.mapped_reference_parts.argtypes=[
+            _PTR,_PTR,_I64,_I64,_I64,_I64,_I64,_I64,_I64,_I64,_I64,
+            _PTR,_PTR,_PTR,_PTR,_PTR]
+        native.mapped_reference_parts.restype=_I64
         native.scan.argtypes=[_PTR,_I64,_I64,_PTR,_INT,_PTR,_PTR]
         native.scan.restype=None
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
@@ -902,18 +987,22 @@ def publish_mapped_actions(rows,jobs,capacity,header_bytes,checked_columns):
 
 class MappedGraphSources:
     """Slot-owned descriptor arrays borrowing the original mapped storage."""
+    _job=struct.Struct("<6Q")
     def __init__(self,capacity):
         self.capacity=capacity
         self.sources=np.empty(capacity,dtype=np.uintp)
         self.positions=np.empty(capacity,dtype=np.uintp)
         self.counts=np.empty(capacity,dtype=np.int64)
         self.encodings=np.empty(capacity,dtype=np.int64)
+        self.totals=np.empty(2,dtype=np.int64)
+        self.reference_jobs=(ct.c_uint64*(capacity*6))()
+        self.references=[]
         self.borrowed={}
         self.reset()
 
     def reset(self):
         self.part_count=self.row_count=self.sparse_rows=self.source_bytes=0
-        self.borrowed.clear()
+        self.release()
 
     def __len__(self):
         return self.part_count
@@ -929,25 +1018,37 @@ class MappedGraphSources:
             self.borrowed[key]=item
         return item[1]
 
-    def append(self,address,positions,count,encoding,source_bytes,*,merge_dense=False):
-        i=self.part_count
-        if (merge_dense and encoding==-1 and i and self.encodings[i-1]==-1
-                and int(self.sources[i-1])+int(self.counts[i-1])*
-                    (source_bytes//count)==address):
-            self.counts[i-1]+=count
-        else:
-            if i>=self.capacity:
-                raise ValueError("Mapped inference descriptor capacity exceeded.")
-            self.sources[i]=address
-            self.positions[i]=positions
-            self.counts[i]=count
-            self.encodings[i]=encoding
-            self.part_count+=1
+    def append_references(self,data,count,arena_address,*,chunk_address=0,chunk_key=(0,0)):
+        if (not isinstance(data,bytes) or not count or self.row_count+count>self.capacity
+                or not count*12<=len(data)<=count*24):
+            raise ValueError("Invalid mapped inference descriptor extent.")
+        i=len(self.references)
+        self._job.pack_into(self.reference_jobs,i*self._job.size,
+                            len(data),count,arena_address,chunk_address,*chunk_key)
+        self.references.append(data)
         self.row_count+=count
-        self.sparse_rows+=count if encoding>=0 else 0
-        self.source_bytes+=source_bytes
+
+    def resolve(self):
+        from bees_arena_shared_actions import (OBSERVATION_SLOT_BYTES,OBSERVATION_WIDTH,
+            OBS_CHUNK_ROWS,OBS_CHUNK_BLOCKS,OBS_CHUNK_OFFSETS,OBS_CHUNK_POSITIONS,OBS_CHUNK_VALUES)
+        native=_library()
+        if native is None or not self.references:
+            raise RuntimeError("Native mapped observation preparation is unavailable.")
+        references=(ct.c_char_p*len(self.references))(*self.references)
+        status=native.mapped_reference_parts(
+            references,self.reference_jobs,len(self.references),self.row_count,
+            OBSERVATION_SLOT_BYTES,OBSERVATION_WIDTH,OBS_CHUNK_ROWS,OBS_CHUNK_BLOCKS,
+            OBS_CHUNK_OFFSETS,OBS_CHUNK_POSITIONS,OBS_CHUNK_VALUES,
+            self.sources.ctypes.data,self.positions.ctypes.data,self.counts.ctypes.data,
+            self.encodings.ctypes.data,self.totals.ctypes.data)
+        if not status:
+            raise ValueError("Invalid mapped observation references or producer ownership.")
+        self.part_count=status
+        self.sparse_rows=int(self.totals[0])
+        self.source_bytes=int(self.totals[1])
 
     def release(self):
+        self.references.clear()
         self.borrowed.clear()
 
 

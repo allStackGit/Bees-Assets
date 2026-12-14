@@ -2042,17 +2042,7 @@ def run_local_inference_owner(directory: Path) -> int:
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=64)
     pending_cohorts = collections.deque()
-    dispatch_wake = threading.Event()
-
-    def wake_dispatch():
-        # Producers publish their work before setting this level-triggered
-        # event. The dispatcher clears it before rechecking all producers.
-        if not dispatch_wake.is_set():
-            dispatch_wake.set()
-
-    def enqueue_pending(item):
-        pending.put(item)
-        wake_dispatch()
+    enqueue_pending = pending.put
     from bees_arena_shared_actions import ActionMappings
     action_mappings = ActionMappings(directory.parent)
 
@@ -2423,7 +2413,7 @@ def run_local_inference_owner(directory: Path) -> int:
         # Reference-only binds can finish while other collectors still
         # use the old model. Keep storage alive until all outstanding GPU
         # events retire; never recycle weights or captures in flight.
-        if active or delivering or work or preparing or ready:
+        if active or work or ready:
             deferred_collection = True
             return
         deferred_collection = False
@@ -2588,10 +2578,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # need to see work awaiting preparation or a GPU credit.
             "queue_depth": pending.qsize()+len(pending_cohorts)
                 +sum(len(group) for _,group in work)
-                +sum(len(group) for _,group,_ in preparing.values())
                 +sum(len(item[1]) for item in ready)
-                +sum(len(item[0]) for item in active.values())
-                +sum(len(item[1]) for item in delivering.values()),
+                +sum(len(item[0]) for item in active.values()),
             "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
             "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
             "gpu_allocator_peak_bytes": int(torch.cuda.max_memory_allocated(0)),
@@ -2619,12 +2607,8 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
-    # Only the dispatcher touches GPU streams, models and graph entries.
-    # Bounded CPU preparation lanes can assemble the next cohorts while
-    # existing execution streams finish. Keep a separate ready-plan credit
-    # so completed plans do not unnecessarily idle the preparation lanes.
-    # Each input slot belongs to one preparation, ready plan or delivery.
-    from concurrent.futures import ThreadPoolExecutor
+    # One owner prepares, submits and publishes each cohort. GPU work
+    # stays asynchronous; only a single next host plan can wait for credit.
     active = {}
     active_depths=collections.Counter()
     active_graph_lanes={}
@@ -2651,33 +2635,14 @@ def run_local_inference_owner(directory: Path) -> int:
                 del active_graph_lanes[graph_key]
         return item
 
-    # Device submissions and CPU output delivery have separate credits.
-    # Only the dispatcher owns GPU events and graph/model state.
-    # CPU lanes handle completed contiguous D2H
-    # buffers and publish disjoint arena rows through their own mappings.
-    parallel_delivery = (os.name != "nt" and not remote_group
-                         and not overflow and not shared_primary)
-    delivery_width = 2 if parallel_delivery else 0
-    delivery_credit = 2*delivery_width
-    delivery_executor = (ThreadPoolExecutor(max_workers=delivery_width,
-                        thread_name_prefix="bees-infer-deliver")
-                         if parallel_delivery else None)
-    delivering = {}
-    delivery_local = threading.local()
-    delivery_caches = []
-    preparation_width = min(2 if overflow else 4,len(graph_cache.streams))
-    ready_credit = 0 if overflow else preparation_width
-    prepare_executor = ThreadPoolExecutor(max_workers=preparation_width,
-                                         thread_name_prefix="bees-infer-prepare")
-    # At most two ordered replays of one captured graph per primary
-    # stream. Each submission keeps independent host input/output buffers.
-    # Borrowers keep a single submission under their learner-priority lease.
+    # Two ordered submissions per dedicated stream; the learner-GPU
+    # borrower retains its single-credit lease. Each active submission
+    # owns its input/output storage until publication has finished.
     execution_width = len(graph_cache.streams)*(1 if overflow else 2)
-    input_slots = [{} for _ in range(execution_width+preparation_width+ready_credit+delivery_credit)]
+    input_slots = [{} for _ in range(execution_width+1)]
     free_slots=set(range(len(input_slots)))
-    # Windows cannot unlink mapped files. Keep a single shared cache per
-    # live player, with slot-owned borrows and an explicit retirement fence.
-    # Linux keeps its independent preparation mapping caches.
+    # Windows cannot unlink mapped files. Retain its explicit retirement
+    # fence and slot borrows. Linux uses one owner-side mapping cache.
     windows_slot_mappings = [None for _ in input_slots] if os.name=="nt" else None
     if windows_slot_mappings is not None:
         from bees_arena_shared_actions import WindowsActionMappingPool
@@ -2733,14 +2698,15 @@ def run_local_inference_owner(directory: Path) -> int:
             service_intervals[:] = sorted(merged)
             inference_seconds += max(0.,elapsed)
             total_inference_seconds += max(0.,elapsed)
-        oldest = min((item[3] for item in (*active.values(),*delivering.values())),
-                     default=time.perf_counter())
+        oldest = min(
+            (item[3] for item in active.values()),
+            default=finished)
+        if ready:
+            oldest=min(oldest,ready[0][3][3])
         service_intervals[:] = [(max(a,oldest),b) for a,b in service_intervals if b>oldest]
 
-    def deliver(group,count,output,started,submitted,input_slot,*,mappings=None):
-        on_cpu_lane = mappings is not None
-        if mappings is None:
-            mappings = slot_mappings(input_slot)
+    def deliver(group,count,output,started,submitted,input_slot):
+        mappings = slot_mappings(input_slot)
         release_output = getattr(output, "release", None)
         changed_mappings = set()
         try:
@@ -2824,8 +2790,7 @@ def run_local_inference_owner(directory: Path) -> int:
                       staged_shared_action_rows=staged_rows,
                       native_action_publication_rows=native_published_rows,
                       native_action_publication_batches=int(native_published_rows>0))
-            if not on_cpu_lane:
-                account(1,len(group),count,0,started,time.perf_counter())
+            account(1,len(group),count,0,started,time.perf_counter())
             return True
         except Exception as exc:
             # Windows never has early futex notifications; release the
@@ -2843,79 +2808,36 @@ def run_local_inference_owner(directory: Path) -> int:
                 if release_output is not None:
                     release_output()
 
-    def deliver_cpu(group,count,output,started,submitted,input_slot,queued_at):
-        # Each completion worker owns a CPU-only mapping cache. Its
-        # pinned staging buffer belongs exclusively to this completion
-        # until deliver() has published all actions and queued all replies.
-        mappings = getattr(delivery_local,"mappings",None)
-        if mappings is None:
-            mappings = ActionMappings(directory.parent)
-            delivery_local.mappings = mappings
-            delivery_caches.append(mappings)
-        now = time.perf_counter()
-        if now >= getattr(delivery_local,"next_reap",0.0):
-            mappings.reap_retired()
-            delivery_local.next_reap = now+1.0
-        add_stage(completion_queue_wait_wall_seconds=now-queued_at,
-                  completion_queue_wait_count=1)
-        return deliver(group,count,output,started,submitted,input_slot,mappings=mappings)
-
     def retire_wave(*, wait=False):
-        # Check CPU completions first so their slots and bounded pinned
-        # buffers can be reused. A finished device event frees the GPU
-        # credit immediately, without waiting for CPU scatter or replies.
-        while active or delivering:
+        # Completion and publication are performed by the same owner that
+        # holds the slot. No futures, secondary mapping caches or wakeups.
+        while active:
             completed = False
-            for slot,(future,group,count,started,submitted) in tuple(delivering.items()):
-                if not future.done():
-                    continue
-                del delivering[slot]
-                try:
-                    if future.result():
-                        account(1,len(group),count,0,started,time.perf_counter())
-                finally:
-                    free_slots.add(slot)
-                completed = True
             unready_lanes=set()
             for ticket,(group,count,output,started,submitted,retained,input_slot,graph_key,lane) in tuple(active.items()):
                 if lane in unready_lanes:
                     continue
-                if getattr(output,"cpu_delivery",False) and len(delivering)>=delivery_credit:
-                    continue
                 if not output.ready():
-                    # Events on one stream are ordered. A later event
-                    # cannot be ready before this earlier submission.
+                    # Events are ordered within a stream.
                     unready_lanes.add(lane)
                     continue
                 remove_active(ticket)
-                now=time.perf_counter()
-                elapsed=now-submitted
+                elapsed=time.perf_counter()-submitted
                 add_stage(device_completion_wall_seconds=elapsed,
                           device_completion_count=1,
-                          maximum=("device_completion_max_seconds",elapsed))
-                if getattr(output,"cpu_delivery",False):
-                    future=delivery_executor.submit(deliver_cpu,group,count,output,
-                        started,submitted,input_slot,now)
-                    delivering[input_slot]=(future,group,count,started,submitted)
-                    future.add_done_callback(lambda _: wake_dispatch())
-                else:
-                    add_stage(completion_queue_wait_wall_seconds=0.0,
-                              completion_queue_wait_count=1)
-                    try:
-                        deliver(group,count,output,started,submitted,input_slot)
-                    finally:
-                        free_slots.add(input_slot)
+                          maximum=("device_completion_max_seconds",elapsed),
+                          completion_queue_wait_wall_seconds=0.0,
+                          completion_queue_wait_count=1)
+                try:
+                    deliver(group,count,output,started,submitted,input_slot)
+                finally:
+                    free_slots.add(input_slot)
                 completed = True
             if completed:
                 return True
             if not wait:
                 break
-            if not active and delivering:
-                from concurrent.futures import wait as wait_futures, FIRST_COMPLETED
-                wait_futures(tuple(item[0] for item in delivering.values()),
-                             return_when=FIRST_COMPLETED)
-            else:
-                poll_timer.pause()
+            poll_timer.pause()
         return False
 
     def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot,lane):
@@ -2959,10 +2881,6 @@ def run_local_inference_owner(directory: Path) -> int:
                           device_launch_count=1,
                           maximum=("device_launch_max_seconds",submitted-lease_entered))
                 if callable(output) and hasattr(output,"ready"):
-                    # Completed mapped output uses the same publication
-                    # routine whether delivered inline or by a CPU lane.
-                    output.cpu_delivery = (parallel_delivery
-                        and input_slots[input_slot]["fully_mapped_actions"])
                     graph_key=graph_cache.prepared_key(policy,host_plan)
                     if graph_key not in graph_cache.entries:
                         graph_key=None
@@ -3000,17 +2918,11 @@ def run_local_inference_owner(directory: Path) -> int:
                 for _,_,result in group:
                     respond(result,error=exc)
 
-    # Preparation lanes borrow the existing player mappings. Keep their
-    # read-side LRU separate from the action delivery mapping cache.
-    observation_local = threading.local()
-    observation_caches = []
-    observation_cache_lock = threading.Lock()
-
+    # Preparation only borrows mapped observations until the independent
+    # pinned host plan has been built. Reuse the delivery mapping cache.
     def prepare_cohort(key,group,input_slot):
         try:
-            # Compute destination coverage once on the preparation lane,
-            # not during GPU submission. The original request order and
-            # disjoint row ranges are unchanged.
+            # Check destination coverage before GPU submission.
             from bees_arena_shared_actions import MappedLocalDecisions
             target_count=0
             fully_mapped=True
@@ -3050,9 +2962,8 @@ def run_local_inference_owner(directory: Path) -> int:
             raise
 
     def prepare_cohort_inputs(key,group,input_slot):
-        # No model mutation can run until every future in this wave has
-        # retired. Host plans read immutable policy shape information and
-        # use exclusively leased scratch and pinned buffers.
+        # The owner holds the exact policy and slot throughout preparation,
+        # execution and publication.
         assembly_started=time.perf_counter()
         # Admission-time queue metrics alone omit the work deque and
         # executor wait. Measure the full time before host preparation.
@@ -3068,14 +2979,7 @@ def run_local_inference_owner(directory: Path) -> int:
         from bees_arena_shared_actions import MappedLocalDecisions
         from bees_native_observation_pack import MappedGraphSources,available
         if any(isinstance(steps,MappedLocalDecisions) for steps,_,_ in group):
-            if windows_slot_mappings is not None:
-                mappings = slot_mappings(input_slot)
-            else:
-                mappings = getattr(observation_local,"mappings",None)
-                if mappings is None:
-                    mappings = observation_local.mappings = ActionMappings(directory.parent)
-                    with observation_cache_lock:
-                        observation_caches.append(mappings)
+            mappings = slot_mappings(input_slot)
             structured = _structured_graph_eligible(policy)
             if (structured and graph_cache.enabled and available() and all(
                     isinstance(steps,MappedLocalDecisions) for steps,_,_ in group)):
@@ -3091,6 +2995,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 try:
                     for steps in combined.parts:
                         steps.append_native_observations(mappings,protected,sources)
+                    sources.resolve()
                     add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu,
                               mapped_read_wall_seconds=time.perf_counter()-mapping_started)
                     plan_cpu=time.thread_time()
@@ -3210,7 +3115,6 @@ def run_local_inference_owner(directory: Path) -> int:
     work=collections.deque()
     work_tail={}
     work_requests=work_agents=0
-    preparing={}
     ready=collections.deque()
     next_forced_capture=0.0
 
@@ -3270,97 +3174,13 @@ def run_local_inference_owner(directory: Path) -> int:
                       work_coalesced_agents=appended_agents)
 
     def preparation_available():
-        return (len(preparing)<preparation_width and
-                len(preparing)+len(ready)<preparation_width+ready_credit)
+        return not ready and bool(free_slots)
 
     def dispatch_once(*, prepare=True):
         nonlocal next_forced_capture,work_requests,work_agents
         retire_wave()
         graph_cache.finish_timings()
-        for future,(key,group,slot) in tuple(preparing.items()):
-            if not future.done():
-                continue
-            del preparing[future]
-            try:
-                plan=future.result()
-                ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
-            except Exception as exc:
-                free_slots.add(slot)
-                for _,_,result in group:
-                    respond(result,error=exc)
-        # Launch any ready plan instead of waiting for the oldest
-        # preparation or a slow policy in the same dispatch wave.
-        capture_waiting=False
-        while ready and len(active)<execution_width:
-            # A graph's static device addresses may be reused before
-            # host completion only on the SAME stream: the preceding
-            # D2H is ordered before the next H2D/replay. Never allow
-            # simultaneous use of these addresses on different streams.
-            depths=active_depths
-            busy_graphs=active_graph_lanes
-            free=set(range(len(graph_cache.streams)))-depths.keys()
-            index=lane=None
-            # Prefer independent work on idle streams.
-            for i,(_,_,_,_,graph_key) in enumerate(ready):
-                if graph_key not in busy_graphs and free:
-                    index=i
-                    lane=next(j for j in ((graph_cache.next_lane+k)%len(graph_cache.streams)
-                                          for k in range(len(graph_cache.streams))) if j in free)
-                    break
-            # Use the second submission credit for any captured graph.
-            # A graph already in flight must stay on its owning stream;
-            # an independent graph can follow another graph on any lane.
-            # Both H2D/replay/D2H sequences then have stream ordering.
-            # Never queue eager work or extend learner GPU borrowing.
-            if index is None and not overflow:
-                spare={j for j,depth in depths.items() if depth==1}
-                for i,(_,_,_,_,graph_key) in enumerate(ready):
-                    if graph_key not in graph_cache.entries:
-                        continue
-                    owner=busy_graphs.get(graph_key)
-                    if owner is not None:
-                        if owner not in spare:
-                            continue
-                        index,lane=i,owner
-                    elif spare:
-                        index=i
-                        lane=next(j for j in ((graph_cache.next_lane+k)%len(graph_cache.streams)
-                                              for k in range(len(graph_cache.streams))) if j in spare)
-                    if index is not None:
-                        break
-            if index is None:
-                break
-            key,group,slot,prepared,_=ready[index]
-            combined,ids,host_plan,assembly_started,prepared_at=prepared
-            capture_due=graph_cache.capture_due(policies[key],host_plan)
-            forced_capture=False
-            if capture_due and (active or preparing):
-                # A cold graph is optional. Do not repeatedly stop all
-                # streams for capture while other ready work can execute.
-                # Bound forced drain frequency; naturally idle captures
-                # still proceed without an artificial delay.
-                now=time.monotonic()
-                if now>=next_forced_capture:
-                    if preparing:
-                        capture_waiting=True
-                        break
-                    while retire_wave(wait=True):
-                        pass
-                    forced_capture=True
-            del ready[index]
-            graph_cache.capture_permitted=not active and not preparing
-            launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
-            if slot not in active:
-                free_slots.add(slot)
-            if forced_capture:
-                next_forced_capture=time.monotonic()+1.0
-            # A single pass checks all active lanes. The next scheduler
-            # iteration will check newly completed events; don't repeatedly
-            # rescan unfinished events after each successful retirement.
-            retire_wave()
-        if not prepare or not work or capture_waiting or not preparation_available():
-            return capture_waiting
-        while work and preparation_available() and free_slots:
+        if prepare and work and preparation_available():
             slot=min(free_slots)
             free_slots.remove(slot)
             key,group=work.popleft()
@@ -3369,46 +3189,60 @@ def run_local_inference_owner(directory: Path) -> int:
                 del work_tail[key]
             work_requests-=len(group)
             work_agents-=sum(len(steps) for steps,_,_ in group)
-            if overflow and not active and not preparing and not ready and not work:
-                # Keep the single-credit borrower inline. The primary
-                # must remain available for arrivals and completion dispatch
-                # while a host preparation lane builds the first plan.
-                try:
-                    plan=prepare_cohort(key,group,slot)
-                    ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
-                except Exception as exc:
-                    free_slots.add(slot)
-                    for _,_,result in group:
-                        respond(result,error=exc)
-            else:
-                future=prepare_executor.submit(prepare_cohort,key,group,slot)
-                preparing[future]=(key,group,slot)
-                future.add_done_callback(lambda _: wake_dispatch())
-        return capture_waiting
+            try:
+                plan=prepare_cohort(key,group,slot)
+                ready.append((key,group,slot,plan,graph_cache.prepared_key(policies[key],plan[2])))
+            except Exception as exc:
+                free_slots.add(slot)
+                for _,_,result in group:
+                    respond(result,error=exc)
+        if not ready or len(active)>=execution_width:
+            return
 
-    def wait_dispatch(capture_waiting):
-        if preparing and not active and (not ready or capture_waiting):
-            if (not overflow and not capture_waiting and carried_item is None
-                    and preparation_available() and not work):
-                # Free preparation credit can serve a new IPC frame even
-                # if the oldest host plan is still assembling. Clear before
-                # checking both producers to avoid losing either wakeup.
-                dispatch_wake.clear()
-                if (pending_empty() and not any(f.done() for f in preparing)
-                        and not any(item[0].done() for item in delivering.values())):
-                    dispatch_wake.wait()
-            else:
-                from concurrent.futures import wait, FIRST_COMPLETED
-                wait(preparing,return_when=FIRST_COMPLETED)
-        elif not retire_wave() and (active or not ready):
-            # A prepared plan is waiting for an execution credit. Count
-            # actual blocked waits, not GPU execution or preparation time.
-            blocked=bool(ready and active and not capture_waiting)
-            started=time.perf_counter() if blocked else None
-            poll_timer.pause()
-            if blocked:
-                add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-started,
-                          dispatch_capacity_wait_count=1)
+        key,group,slot,prepared,graph_key=ready[0]
+        # A captured graph's static addresses may only be reused on the
+        # stream that owns its previous in-flight replay.
+        owner=active_graph_lanes.get(graph_key)
+        lane=None
+        captured=graph_key in graph_cache.entries
+        if owner is not None:
+            if not overflow and captured and active_depths[owner]==1:
+                lane=owner
+        else:
+            lanes=len(graph_cache.streams)
+            order=tuple((graph_cache.next_lane+k)%lanes for k in range(lanes))
+            lane=next((j for j in order if not active_depths[j]),None)
+            if lane is None and not overflow and captured:
+                lane=next((j for j in order if active_depths[j]==1),None)
+        if lane is None:
+            return
+
+        combined,ids,host_plan,assembly_started,prepared_at=prepared
+        forced_capture=False
+        if graph_cache.capture_due(policies[key],host_plan) and active:
+            # Graph admission may occasionally drain streams, but never
+            # wait for a CPU executor or interrupt every cold layout.
+            if time.monotonic()>=next_forced_capture:
+                while retire_wave(wait=True):
+                    pass
+                forced_capture=True
+        ready.popleft()
+        graph_cache.capture_permitted=not active
+        launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
+        if slot not in active:
+            free_slots.add(slot)
+        if forced_capture:
+            next_forced_capture=time.monotonic()+1.0
+
+    def wait_dispatch():
+        if retire_wave() or (work and preparation_available()) or not active:
+            return
+        blocked=bool(ready)
+        started=time.perf_counter() if blocked else None
+        poll_timer.pause()
+        if blocked:
+            add_stage(dispatch_capacity_wait_wall_seconds=time.perf_counter()-started,
+                      dispatch_capacity_wait_count=1)
 
     def independent_control(item):
         # These operations do not mutate a policy, graph or mapping. A
@@ -3434,7 +3268,6 @@ def run_local_inference_owner(directory: Path) -> int:
                 and owner not in mapping_owners.values())
 
     next_mapping_reap = 0.0
-    next_action_mapping_reap = 0.0
     # The existing supervisor and broker use this job-scoped atomic status
     # record. Standalone/remote owners without it retain the stable cache.
     curriculum_status = os.environ.get("BEES_HUB_WAN_STATUS_PATH")
@@ -3444,10 +3277,7 @@ def run_local_inference_owner(directory: Path) -> int:
     poll_timer = _InferencePollTimer()
     try:
         while True:
-            # dispatch_once already retires completions when there is
-            # staged work. Avoid a second complete HIP event scan on
-            # every busy dispatcher iteration.
-            if not (work or preparing or ready):
+            if not (work or ready):
                 retire_wave()
             if curriculum_status and time.monotonic()>=next_curriculum_poll:
                 now=time.monotonic()
@@ -3462,13 +3292,8 @@ def run_local_inference_owner(directory: Path) -> int:
                     stage=None
                 if (fresh and type(stage) is int
                         and graph_cache.curriculum_renewal_due(stage,now)):
-                    # No preparation lane may read layout snapshots while
-                    # they are rebuilt. Already prepared host plans remain
-                    # valid even if their graph is retired; the normal
-                    # eager/capture path can consume them without repacking.
-                    if preparing:
-                        from concurrent.futures import wait
-                        wait(tuple(preparing))
+                    # The single prepared host plan remains valid if its
+                    # graph is retired; eager execution can consume it.
                     while retire_wave(wait=True):
                         pass
                     close_primary_lease()
@@ -3477,31 +3302,18 @@ def run_local_inference_owner(directory: Path) -> int:
                             graph_cache.renew_curriculum()
                     close_primary_lease()
                     publish_statistics(time.monotonic(),memory_changed=True)
-            # Launch finished host plans first, then admit already waiting
-            # requests before freezing more cohorts. This is not a timed
-            # gather: an empty queue immediately starts preparation below.
+            # First admit already waiting compatible requests, then build
+            # the next host plan. Never add a timed batching delay.
             queued_requests,queued_agents=work_population()
             can_admit=(not overflow and carried_item is None and not pending_empty()
                        and preparation_available()
                        and queued_requests<64 and queued_agents<wave_target)
-            capture_waiting=dispatch_once(prepare=not can_admit) if (work or preparing or ready) else False
-            staged=bool(work or preparing or ready)
-            # Prepared host plans own their packed storage, not observation
-            # mmap views. Reap idle preparation lanes whenever no preparation
-            # is in flight, even while GPU work is active. Keep the stricter
-            # idle fence for action mappings.
-            if not preparing and time.monotonic() >= next_mapping_reap:
-                for mappings in observation_caches:
-                    mappings.reap_retired()
-                next_mapping_reap = time.monotonic() + 1.0
-            # Observation cleanup may run during GPU execution. Do not
-            # advance the action cleanup deadline until its own safe idle
-            # boundary is actually reached.
-            if not staged and not active and not delivering and time.monotonic() >= next_action_mapping_reap:
+            if work or ready:
+                dispatch_once(prepare=not can_admit)
+            staged=bool(work or ready)
+            if not staged and not active and time.monotonic()>=next_mapping_reap:
                 action_mappings.reap_retired()
-                for mappings in delivery_caches:
-                    mappings.reap_retired()
-                next_action_mapping_reap = time.monotonic() + 1.0
+                next_mapping_reap=time.monotonic()+1.0
             if not staged:
                 if grouped_keys:
                     used = {key for mapping in references.values() for key in mapping.values()}
@@ -3514,7 +3326,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         collect_unused()
                         identities_dirty = True
                         streams_need_weight_fence = True
-                if deferred_collection and not active and not delivering:
+                if deferred_collection and not active:
                     collect_unused()
                     identities_dirty = True
 
@@ -3523,33 +3335,33 @@ def run_local_inference_owner(directory: Path) -> int:
             # to free before beginning host preparation.
             queued_requests,queued_agents=work_population()
             if staged and not (carried_item is not None and independent_control(carried_item)) and (
-                           capture_waiting or carried_item is not None
+                           carried_item is not None
                            or queued_requests>=64 or queued_agents>=wave_target
                            or (overflow and (work or
                                not preparation_available()))):
-                if can_admit and not capture_waiting:
-                    capture_waiting=dispatch_once()
-                wait_dispatch(capture_waiting)
+                if can_admit:
+                    dispatch_once()
+                wait_dispatch()
                 continue
             try:
                 if carried_item is None:
                     first = take_pending(timeout=0.0 if staged else
-                                         (0.0 if os.name == "nt" else 0.0001) if active or delivering else
+                                         (0.0 if os.name == "nt" else 0.0001) if active else
                                          0.002 if primary_lease.guard is not None else 5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
                 if staged:
-                    if can_admit and not capture_waiting:
-                        capture_waiting=dispatch_once()
-                    wait_dispatch(capture_waiting)
+                    if can_admit:
+                        dispatch_once()
+                    wait_dispatch()
                     continue
                 retire_wave()
                 if active and os.name == "nt":
                     poll_timer.pause()
                 if not active and primary_lease.guard is not None:
                     close_primary_lease()
-                if not active and not delivering:
+                if not active:
                     if deferred_collection:
                         collect_unused()
                         identities_dirty = True
@@ -3926,11 +3738,8 @@ def run_local_inference_owner(directory: Path) -> int:
             # request keys until every associated device operation retires.
             grouped_keys.update(execution)
             queue_cohorts(execution)
-            # The next dispatcher pass admits already queued compatible
-            # requests before freezing host plans. Do not freeze this wave
-            # here and then immediately repeat the dispatch scan. The
-            # existing work bounds still force preparation at capacity;
-            # when the input queue is empty, preparation starts at once.
+            # The owner admits already waiting compatible requests before
+            # building the next slot-owned plan.
             now = time.monotonic()
             publish_statistics(now,memory_changed=shared_primary or overflow)
             if now - window_start >= 30:
@@ -3948,18 +3757,11 @@ def run_local_inference_owner(directory: Path) -> int:
                 inference_seconds = 0.0
     finally:
         try:
-            prepare_executor.shutdown(wait=True)
             while retire_wave(wait=True):
                 pass
             close_primary_lease()
         finally:
             try:
-                if delivery_executor is not None:
-                    delivery_executor.shutdown(wait=True)
-                for mappings in delivery_caches:
-                    mappings.close()
-                for mappings in observation_caches:
-                    mappings.close()
                 if windows_slot_mappings is not None:
                     for slot in range(len(windows_slot_mappings)):
                         close_slot_mappings(slot)
