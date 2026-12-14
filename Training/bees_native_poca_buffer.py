@@ -149,10 +149,9 @@ class NativePocaPreallocatedField:
         rows[:self._length] = self._rows[:self._length]
         self._rows = rows
 
-    def _prepare_value_storage(self, value):
+    def _prepare_numeric_storage(self, incoming):
         import numpy as np
 
-        incoming = self._scalar_numeric_dtype(value)
         if self._rows.dtype == object:
             if not self._length and incoming is not None:
                 self._rows = np.empty(self._capacity, dtype=incoming)
@@ -165,6 +164,14 @@ class NativePocaPreallocatedField:
             rows = np.empty(self._capacity, dtype=dtype)
             rows[:self._length] = self._rows[:self._length]
             self._rows = rows
+
+    def _prepare_value_storage(self, value):
+        incoming = self._scalar_numeric_dtype(value)
+        if incoming is None:
+            if self._rows.dtype != object:
+                self._promote_to_object()
+            return
+        self._prepare_numeric_storage(incoming)
 
     def __len__(self):
         return self._length
@@ -215,14 +222,34 @@ class NativePocaPreallocatedField:
         if end > len(self._rows):
             raise OverflowError("native POCA preallocated field capacity exceeded")
         if count:
-            self._prepare_value_storage(values[0])
             if self._length == 0:
                 self.padding_value = getattr(
                     values, "padding_value", self.padding_value,
                 )
-            self._rows[self._length:end] = np.fromiter(
-                iter(values), dtype=self._rows.dtype, count=count,
-            )
+            first_dtype = self._scalar_numeric_dtype(values[0])
+            if self._rows.dtype == object and self._length:
+                source = np.fromiter(iter(values), dtype=object, count=count)
+            elif first_dtype is None:
+                if self._rows.dtype != object:
+                    self._promote_to_object()
+                source = np.fromiter(iter(values), dtype=object, count=count)
+            else:
+                try:
+                    numeric_source = np.asarray(values)
+                except (TypeError, ValueError):
+                    numeric_source = None
+                if (numeric_source is not None and numeric_source.ndim == 1 and
+                        numeric_source.dtype.kind in "biuf"):
+                    self._prepare_numeric_storage(numeric_source.dtype)
+                    if self._rows.dtype == object:
+                        source = np.fromiter(iter(values), dtype=object, count=count)
+                    else:
+                        source = numeric_source
+                else:
+                    if self._rows.dtype != object:
+                        self._promote_to_object()
+                    source = np.fromiter(iter(values), dtype=object, count=count)
+            self._rows[self._length:end] = source
             self._length = end
 
     def set(self, values):
