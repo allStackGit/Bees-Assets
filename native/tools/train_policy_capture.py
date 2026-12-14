@@ -1880,7 +1880,9 @@ def main():
     import yaml
     from mlagents.plugins.trainer_type import register_trainer_plugins
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
+    from mlagents.trainers.policy.torch_policy import TorchPolicy
     from mlagents.trainers.settings import TorchSettings, TrainerSettings
+    from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
     from bees_mlagents_ppo_compat import (
         native_poca_optimizer_type, native_poca_update_policy,
@@ -2019,9 +2021,19 @@ def main():
         args.output.mkdir()
     if learner_workers > 1:
         torch.distributed.barrier()
+    def policy_factory(seed, behavior_spec, network_settings):
+        return TorchPolicy(
+            seed,
+            behavior_spec,
+            network_settings,
+            SimpleActor,
+            {"conditional_sigma": False, "tanh_squash": False},
+        )
+
     trainer = NativePocaRound(
         behavior.brain_name, settings, 0, native_poca_update_policy,
         native_poca_optimizer_type(),
+        policy_factory,
     )
     policy = trainer.create_policy(behavior, mlagents_behavior_spec())
     for name, module in policy.get_modules().items():

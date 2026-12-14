@@ -17,7 +17,7 @@ class NativePocaRound:
 
     def __init__(
         self, behavior_name, trainer_settings, seed, update_policy,
-        optimizer_type,
+        optimizer_type, policy_factory,
     ):
         from bees_native_poca_buffer import NativePocaBuffer
 
@@ -37,19 +37,15 @@ class NativePocaRound:
         self._step = 0
         self._update_policy_impl = update_policy
         self._optimizer_type = optimizer_type
+        self._policy_factory = policy_factory
         self._stats_reporter = _RoundStatistics()
         self.stats_reporter = self._stats_reporter
 
     def create_policy(self, _parsed_behavior_id, behavior_spec):
-        from mlagents.trainers.policy.torch_policy import TorchPolicy
-        from mlagents.trainers.torch_entities.networks import SimpleActor
-
-        return TorchPolicy(
+        return self._policy_factory(
             self.seed,
             behavior_spec,
             self.trainer_settings.network_settings,
-            SimpleActor,
-            {"conditional_sigma": False, "tanh_squash": False},
         )
 
     def add_policy(self, parsed_behavior_id, policy):
