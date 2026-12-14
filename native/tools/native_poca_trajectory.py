@@ -53,21 +53,20 @@ class NativeGroupObservationView:
         self._members = members
         self._observations = observations
         self._excluded_agent_id = excluded_agent_id
-        self._length = len(observations) - int(excluded_agent_id in observations)
+        self._length = len(members) - int(excluded_agent_id in members)
 
     def __len__(self):
         return self._length
 
     def __iter__(self):
-        return (observation for agent_id in self._members
-                if agent_id != self._excluded_agent_id
-                for observation in (self._observations.get(agent_id),)
-                if observation is not None)
+        return (observation for agent_id, observation in
+                zip(self._members, self._observations)
+                if agent_id != self._excluded_agent_id)
 
     def clear(self):
         """Release this trajectory's view without mutating shared cache rows."""
         self._members = ()
-        self._observations = {}
+        self._observations = ()
         self._length = 0
 
 

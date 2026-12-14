@@ -1347,9 +1347,10 @@ def _dynamic_trajectories(
                     measurements.get("dynamic_next_group_cache_hits", 0) + 1
                 )
             observation_key = team, next_tick, done
-            observations_by_mate = next_group_observation_cache.get(observation_key)
-            if observations_by_mate is None:
-                observations_by_mate = {}
+            cached_observations = next_group_observation_cache.get(observation_key)
+            if cached_observations is None:
+                next_members = []
+                observations = []
                 for mate in future:
                     if done:
                         row = boundaries[next_tick].get(mate)
@@ -1363,8 +1364,10 @@ def _dynamic_trajectories(
                         if isinstance(observation, dict):
                             observation = observation["observations"]
                     if observation is not None:
-                        observations_by_mate[mate] = observation
-                next_group_observation_cache[observation_key] = observations_by_mate
+                        next_members.append(mate)
+                        observations.append(observation)
+                cached_observations = tuple(next_members), tuple(observations)
+                next_group_observation_cache[observation_key] = cached_observations
                 if measurements is not None:
                     measurements["dynamic_next_group_observation_cache_builds"] = (
                         measurements.get("dynamic_next_group_observation_cache_builds", 0) + 1
@@ -1377,9 +1380,8 @@ def _dynamic_trajectories(
                 measurements["dynamic_next_group_observation_cache_hits"] = (
                     measurements.get("dynamic_next_group_observation_cache_hits", 0) + 1
                 )
-            next_group = NativeGroupObservationView(
-                future, observations_by_mate, agent,
-            )
+            next_members, observations = cached_observations
+            next_group = NativeGroupObservationView(next_members, observations, agent)
             yield Trajectory(
                 steps, next_obs, next_group,
                 f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,
@@ -1537,10 +1539,10 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                                 mate for mate in members
                                 if closing[mate] > end or end == terminal_tick
                             )
-                            observations = {
-                                mate: observation_frame[mate]["observations"]
+                            observations = tuple(
+                                observation_frame[mate]["observations"]
                                 for mate in next_members
-                            }
+                            )
                             cached_next = next_members, observations
                             next_group_observation_cache[interval] = cached_next
                         next_members, observations = cached_next
