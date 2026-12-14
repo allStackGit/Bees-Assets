@@ -2452,6 +2452,13 @@ def _complete_poca_trajectory(
         trainer._append_to_update_buffer(agent_buffer_trajectory)
     else:
         append_native_buffer(agent_buffer_trajectory)
+        from bees_native_poca_buffer import NativePocaBuffer
+
+        if isinstance(agent_buffer_trajectory, NativePocaBuffer):
+            # The update buffer now owns every retained row reference. Clear
+            # this trajectory's duplicate field containers before the next
+            # trajectory is completed, reducing batch peak memory.
+            agent_buffer_trajectory.reset_agent()
 
     if trajectory.done_reached:
         complete_native_episode = getattr(trainer, "complete_episode", None)
