@@ -127,6 +127,26 @@ class NativePocaRound:
                 module.load_state_dict(checkpoint[name])
         return optimizer_modules
 
+    def load_next_checkpoint(self, checkpoint):
+        """Restore a successor round into the existing policy and optimizer.
+
+        Native round checkpoints contain every module returned by
+        ``checkpoint_modules``. Require that full set before mutating the
+        resident learner so a partial checkpoint cannot start a new round.
+        """
+        if self.policy is None or self.optimizer is None:
+            raise RuntimeError("native POCA round has no initialized learner")
+        modules = self.checkpoint_modules()
+        missing = modules.keys() - checkpoint.keys()
+        if missing:
+            raise ValueError(
+                "successor checkpoint is missing learner modules: "
+                + ", ".join(sorted(missing))
+            )
+        for name, module in modules.items():
+            module.load_state_dict(checkpoint[name])
+        self.begin_next_round()
+
     def checkpoint_modules(self):
         """Return the policy and optimizer modules at one update boundary."""
         if self.policy is None or self.optimizer is None:
