@@ -325,7 +325,7 @@ function hubComparisonPoints(run) {
 // Use observed scheduled stages, not replayed arena stages or inferred
 // wall-clock boundaries. Sparse histories mark the first retained sample
 // reporting a changed stage; no transition is inferred before the first.
-function hubComparisonCurriculumChanges(points,xKey) {
+function hubComparisonCurriculumChanges(points,xKey,includeSteps=false) {
     const changes=[];
     let previous=null;
     for(const point of points) {
@@ -335,7 +335,7 @@ function hubComparisonCurriculumChanges(points,xKey) {
         const coordinate=hubComparisonAxisValue(point,xKey);
         if(coordinate===null)continue;
         if(previous!==null&&stage!==previous)
-            changes.push({stage,coordinate,steps:point.steps_completed});
+            changes.push({stage,coordinate,...(includeSteps?{steps:point.steps_completed}:{})});
         previous=stage;
     }
     return changes;
@@ -2228,6 +2228,8 @@ function approvedTinyBrainsProfiles(machines) {
 
 document.addEventListener('DOMContentLoaded', () => {
     const $ = id => document.getElementById(id);
+    const syncEvaluationRateStep=bindDesignNumberStep($('hub-evaluation-rate'));
+    const syncRegressionDropStep=bindDesignNumberStep($('hub-evaluation-regression-drop'));
     // Navigation/editor identity stays tab-local. Compare preferences survive
     // closing the tab or browser and do not depend on the chart archive.
     const viewKey='experiment-hub-view-v1';
@@ -5371,7 +5373,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 element.append(title);
             };
             for(const run of series) {
-                for(const change of hubComparisonCurriculumChanges(run.valid,xKey)) {
+                for(const change of hubComparisonCurriculumChanges(run.valid,xKey,true)) {
                     const {stage,coordinate}=change;
                     if(coordinate<xmin||coordinate>xmax)continue;
                     const xp=x(coordinate);
@@ -5389,7 +5391,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const groups=[];
             for(const marker of markers.sort((a,b)=>a.xp-b.xp)) {
                 const last=groups[groups.length-1];
-                if(last&&marker.xp-last[0].xp<42)last.push(marker);
+                if(last&&marker.xp-last[0].xp<20)last.push(marker);
                 else groups.push([marker]);
             }
             for(const group of groups) {
@@ -6548,9 +6550,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const replayLabel=document.createElement('label');
         replayLabel.textContent='Earlier-environment learning experience target (%)';
         const replay=document.createElement('input');
-        replay.type='number';replay.min='0';replay.max='99.99';replay.step='any';
+        replay.type='number';replay.min='0';replay.max='99.99';
         replay.dataset.curriculumReplay='1';
-        replay.value=String(100*(parameters.curriculum?.replay_fraction??0.2));
+        replay.value=String(Number((100*(parameters.curriculum?.replay_fraction??0.2)).toPrecision(15)));
+        bindDesignNumberStep(replay);
         replayLabel.append(replay);body.append(replayLabel);
         const stages=document.createElement('div');
         stages.className='hub-curriculum-stages';
@@ -6637,10 +6640,11 @@ document.addEventListener('DOMContentLoaded', () => {
             field('Name',name,'stageName',stage.name);
             const steps=document.createElement('input');steps.type='number';steps.min='1000';steps.step='1';
             field('Learning steps',steps,'stageSteps',stage.steps);
-            const latest=document.createElement('input');latest.type='number';latest.min='0';latest.max='100';latest.step='any';
+            const latest=document.createElement('input');latest.type='number';latest.min='0';latest.max='100';
             latest.placeholder='Inherit';
             field('Current/current battles (%) — blank inherits; base training ratio must be below 100% to enable history later',latest,
-                'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':100*stage.self_play_latest_ratio);
+                'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':Number((100*stage.self_play_latest_ratio).toPrecision(15)));
+            bindDesignNumberStep(latest);
             const args=document.createElement('textarea');
             args.rows=Math.max(8,Math.min(20,(stage.environment_args||[]).length+2));
             field('Environment overrides (only changed Unity options, one per line)',args,
@@ -6947,6 +6951,18 @@ document.addEventListener('DOMContentLoaded', () => {
             precision(field.default),precision(value));
         return String(10**-Math.min(100,digits));
     }
+    function bindDesignNumberStep(input,field={
+        type:'number',min:Number(input.min||0),max:Number(input.max||Infinity),
+        default:Number(input.value||input.placeholder||0),
+    }) {
+        const update=()=>{input.step=designNumberStep(field,input.value);};
+        update();
+        if(field.type!=='integer') {
+            input.addEventListener('input',update);
+            input.addEventListener('focus',update);
+        }
+        return update;
+    }
     function renderDesignEditor(force=false) {
         let parameters;
         try {parameters=JSON.parse($('hub-config-json').value);}
@@ -7188,9 +7204,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.type='number';
                 input.min=String(field.min);input.max=String(field.max);
                 input.value=String(designFieldValue(field));
-                const updateStep=()=>{input.step=designNumberStep(field,input.value);};
-                updateStep();
-                input.addEventListener('input',updateStep);
+                bindDesignNumberStep(input,field);
             }
             const hint=document.createElement('small');
             hint.textContent=field.key+' · default '+String(field.default)+
@@ -7715,7 +7729,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.min=className==='hub-evaluation-extra-rate'?'0':'1';
                 input.max=className==='hub-evaluation-extra-rate'?'1':
                     className==='hub-evaluation-extra-minutes'?'10080':'1000000';
-                input.step=className==='hub-evaluation-extra-rate'?'any':'1';
+                if(className==='hub-evaluation-extra-rate')bindDesignNumberStep(input);
+                else input.step='1';
             }
             if(className==='hub-evaluation-extra-digest') {
                 input.maxLength=64;
@@ -7764,6 +7779,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-evaluation-trials').value=first?.min_trials??'';
         $('hub-evaluation-rate').value=stopBySuite.get(first?.suite_id)
             ?.min_success_rate??first?.min_success_rate??'';
+        syncEvaluationRateStep();
         $('hub-evaluation-frequency').value=String(policy?.every_n_checkpoints??10);
         $('hub-evaluation-minutes').value=String(
             policy?.min_minutes_between_evaluations??'');
@@ -7776,6 +7792,7 @@ document.addEventListener('DOMContentLoaded', () => {
             policy?.regression_alert?.window_checkpoints??3);
         $('hub-evaluation-regression-drop').value=String(
             policy?.regression_alert?.minimum_drop??0.15);
+        syncRegressionDropStep();
         renderEvaluationChartOptions(policy?.preferred_metrics);
         // The ordinary editor exposes a shared schedule for its first
         // suite. An advanced policy can override that first suite too.

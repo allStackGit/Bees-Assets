@@ -1007,14 +1007,17 @@ label.hub-toggle-row > input[type="checkbox"] {
 .hub-metric-default-actions button { min-height: var(--control-height); height: auto; }
 #hub-job-metric-default-status { margin: 6px 0 10px; }
 
+/* Hide the retired banner if the previous coordinator is still serving this frontend. */
+body > .hub-standalone[role="status"]:first-child { display:none; }
 /* Stable standalone header; status content scrolls inside its reserved space. */
 header:has(.hub-version) { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); align-items:center; gap:16px 24px; }
 header .hub-version-controls { display:grid; grid-template-columns:minmax(0,1fr) max-content; align-items:center; gap:12px; min-width:0; }
 header .hub-version { max-width:none; min-width:0; height:4.5em; overflow:auto; }
 header .hub-version-controls button { white-space:nowrap; }
-header .hub-desktop-controls:not([hidden]) { display:grid; grid-column:1/-1; grid-template-columns:max-content minmax(0, 1fr) max-content; align-items:center; gap:8px 12px; margin:0; }
+header .hub-desktop-controls:not([hidden]) { display:grid; grid-column:1/-1; grid-template-columns:max-content minmax(0, 360px) max-content minmax(0,1fr); align-items:center; gap:8px 12px; margin:0; }
 header .hub-desktop-controls select { width:100%; min-width:0; height:var(--control-height); margin:0; }
-header .hub-desktop-controls small { grid-column:1/-1; margin:0; height:3em; overflow:auto; overflow-wrap:anywhere; }
+header .hub-desktop-controls small { grid-column:4; margin:0; height:3em; overflow:auto; overflow-wrap:anywhere; }
+header .hub-desktop-controls button:last-of-type { grid-column:3; }
 header .hub-desktop-controls button { white-space:nowrap; }
 #hub-compare-actions { align-items:stretch; }
 #hub-compare-actions button { flex:0 1 auto; }
@@ -1025,10 +1028,14 @@ header .hub-desktop-controls button { white-space:nowrap; }
 .hub-compare-chart-controls .hub-chart-range select { width:auto; min-width:0; margin:0; height:var(--control-height); }
 .hub-compare-chart-controls .hub-plot-rolling-size-label input[type="number"] { height:var(--control-height); }
 #hub-design-training > .hub-design-value, #hub-design-environment > .hub-design-value { display:grid; grid-template-rows:subgrid; grid-row:span 3; row-gap:4px; align-items:start; }
-.hub-design-value > input, .hub-design-value > select { margin:0; }
+label.hub-design-value > input:not([type="checkbox"]), label.hub-design-value > select { margin:0; }
 .hub-design-value > small, .hub-design-checkbox > small { overflow-wrap:anywhere; margin:0; }
 .hub-design-checks { grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:12px 20px; }
 .hub-progress-plot svg .plot-curriculum-label { font-size:11px; font-weight:700; cursor:help; pointer-events:all; }
+@media (max-width:1100px) {
+    header .hub-desktop-controls:not([hidden]) { grid-template-columns:max-content minmax(0,360px) max-content; }
+    header .hub-desktop-controls small { grid-column:1/-1; }
+}
 @media (max-width:850px) {
     header:has(.hub-version) { grid-template-columns:minmax(0,1fr); }
     header .hub-desktop-controls:not([hidden]) { grid-template-columns:max-content minmax(0,1fr); }
