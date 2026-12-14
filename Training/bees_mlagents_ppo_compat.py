@@ -1915,6 +1915,12 @@ def _poca_group_obs_tensors_from_buffer(
             if factorized:
                 positions.append(compact_tensor)
                 continue
+            if valid_rows.size == batch_size:
+                # Every sample has this groupmate position, so the compact
+                # row order already matches the dense POCA batch. Avoid a
+                # same-sized NaN allocation and identity index_copy_.
+                positions.append(compact_tensor)
+                continue
 
             padded = torch.full(
                 (batch_size, *tuple(spec.shape)),
@@ -2956,6 +2962,9 @@ def _select_poca_ragged_group_obs(
                     device=device,
                     non_blocking=non_blocking,
                 )
+            if valid_rows.size == len(indices):
+                positions.append(compact_tensor)
+                continue
             padded = torch.full(
                 (len(indices), *compact_tensor.shape[1:]),
                 float("nan"),
