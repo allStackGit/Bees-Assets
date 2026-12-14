@@ -7157,6 +7157,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             )
             trainer._bees_poca_update_future = None
             trainer._bees_poca_update_deadline = None
+            trainer._bees_poca_inflight_update_buffer = None
+            trainer._bees_poca_recycled_update_buffer = None
             trainer._bees_poca_staged_trajectories = deque()
             trainer._bees_poca_staged_experiences = 0
 
@@ -7340,6 +7342,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_update_deadline = None
         updated = future.result()
         trainer._bees_poca_update_future = None
+        released_buffer = getattr(
+            trainer, "_bees_poca_inflight_update_buffer", None,
+        )
+        trainer._bees_poca_inflight_update_buffer = None
+        if released_buffer is not None and released_buffer.num_experiences == 0:
+            trainer._bees_poca_recycled_update_buffer = released_buffer
         if updated:
             for policy_queue in trainer.policy_queues:
                 policy_queue.put(
@@ -7360,9 +7368,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return False
         frozen_buffer = trainer.update_buffer
         frozen_experiences = int(frozen_buffer.num_experiences)
-        trainer.update_buffer = NativePocaBuffer(
-            capacity=_native_poca_update_buffer_capacity(trainer),
+        next_buffer = getattr(
+            trainer, "_bees_poca_recycled_update_buffer", None,
         )
+        if next_buffer is None:
+            next_buffer = NativePocaBuffer(
+                capacity=_native_poca_update_buffer_capacity(trainer),
+            )
+        elif next_buffer.num_experiences:
+            raise RuntimeError("recycled native POCA update buffer is not empty")
+        trainer._bees_poca_recycled_update_buffer = None
+        trainer._bees_poca_inflight_update_buffer = frozen_buffer
+        trainer.update_buffer = next_buffer
         # Stock POCA clears this at update start. No trajectory completion occurs while
         # the async optimizer owns the model, so clearing here preserves that boundary.
         trainer.cumulative_returns_since_policy_update.clear()
