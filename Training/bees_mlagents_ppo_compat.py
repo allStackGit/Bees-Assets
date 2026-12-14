@@ -2278,6 +2278,21 @@ def _add_optional_poca_stat(trainer, reporter_name, *values, **options):
         reporter.add_stat(*values, **options)
 
 
+def _native_poca_lambda_return(r, value_estimates, gamma, lambd, value_next):
+    """Apply the ML-Agents POCA return recurrence without trainer utilities."""
+    import numpy as np
+
+    returns = np.zeros_like(r)
+    returns[-1] = r[-1] + gamma * value_next
+    for t in reversed(range(r.size - 1)):
+        returns[t] = (
+            gamma * lambd * returns[t + 1]
+            + r[t]
+            + (1 - lambd) * gamma * value_estimates[t + 1]
+        )
+    return returns
+
+
 def _complete_poca_trajectory(
     trainer,
     trajectory,
@@ -2293,7 +2308,6 @@ def _complete_poca_trajectory(
         StatsAggregationMethod,
     )
     from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
-    from mlagents.trainers.trainer.trainer_utils import lambda_return
 
     agent_id = trajectory.agent_id
     reward_signals = getattr(trainer, "reward_signals", None)
@@ -2364,7 +2378,7 @@ def _complete_poca_trajectory(
             dtype=np.float32,
         )
 
-        lambd_returns = lambda_return(
+        lambd_returns = _native_poca_lambda_return(
             r=local_rewards,
             value_estimates=v_estimates,
             gamma=reward_signals[name].gamma,
