@@ -739,6 +739,9 @@ class NativePocaBuffer(MutableMapping):
         return field
 
     def __setitem__(self, key, value):
+        if (self._capacity is not None and
+                len(value) > self._capacity):
+            raise OverflowError("native POCA update buffer capacity exceeded")
         self._fields[key] = value
 
     def __delitem__(self, key):
