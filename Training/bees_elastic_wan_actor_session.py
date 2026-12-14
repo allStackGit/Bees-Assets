@@ -1213,9 +1213,13 @@ class ElasticActorSession(worker.ActorSession):
     ) -> tuple[list[Any], int, Optional[int]]:
         from bees_wan_transport import hybrid_self_play_ratio, is_current_self_play_behavior
         if hybrid_self_play_ratio(self.central_run_options) is not None:
-            retained = [t for t in trajectories if is_current_self_play_behavior(t.behavior_id)]
-            ghost_steps = sum(len(t.steps) for t in trajectories
-                              if not is_current_self_play_behavior(t.behavior_id))
+            retained = []
+            ghost_steps = 0
+            for trajectory in trajectories:
+                if is_current_self_play_behavior(trajectory.behavior_id):
+                    retained.append(trajectory)
+                else:
+                    ghost_steps += len(trajectory.steps)
             return retained, ghost_steps, None
         learning_team = self._learning_team_id
         epoch = self._learning_team_epoch

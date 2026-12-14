@@ -4804,7 +4804,7 @@ class BrokerClient:
                               collector_observation_segmented_bytes_total=storage.observation_segmented_bytes)
         return result
 
-    def _check_upload_demand(self, payload):
+    def _check_upload_demand(self, payload, step_count):
         # Healthy uploads do not require an extra round trip. Exact credits
         # belong to individual TCP lanes, so only legacy advisory probes
         # share a lock. The broker already bounds aggregate reservations.
@@ -4830,7 +4830,7 @@ class BrokerClient:
             decoded_bytes = (cached[3] if credit and cached[5] not in (None,"raw") else 0)
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
-                "steps": _trajectory_step_count(payload["trajectories"]),
+                "steps": step_count,
                 "bytes": body_bytes,
                 "wait": min(2.0, self.timeout / 4),
                 **({"credit":1,"decoded_bytes":decoded_bytes} if credit else {}),
@@ -4845,7 +4845,7 @@ class BrokerClient:
             if locked:
                 self._admission_lock.release()
 
-    def _submit_local_frame(self,payload,frame):
+    def _submit_local_frame(self,payload,frame,steps):
         from multiprocessing.connection import Client
         from multiprocessing.reduction import send_handle,recv_handle
         from bees_wan_transport import (LocalTrajectoryParts,LocalTrajectoryFrame,
@@ -4854,7 +4854,6 @@ class BrokerClient:
         started=time.perf_counter()
         route = "frame"
         try:
-            steps = _trajectory_step_count(payload["trajectories"])
             storage = self._collector_shared_storage
             mailbox = getattr(local,"experience_mailbox",None)
             if mailbox is not None and (mailbox.storage is not storage
@@ -5001,9 +5000,11 @@ class BrokerClient:
                 return operation(encoding, False)
         return result
 
-    def trajectories(self, payload: Mapping[str, Any]) -> None:
+    def trajectories(self, payload: Mapping[str, Any], *, step_count: Optional[int] = None) -> None:
+        if step_count is None:
+            step_count = _trajectory_step_count(payload["trajectories"])
         if not self._local_shared_trajectory_upload and not self._network_upload_credits:
-            self._check_upload_demand(payload)
+            self._check_upload_demand(payload, step_count)
         # Each uploader retains its immutable wire request across retries.
         from bees_wan_transport import (UploadEncoding,_LOCAL_NUMERIC_MAGIC,_NUMERIC_FRAME_MAGIC,
                                         LocalTrajectoryParts,compress_trajectory_parts)
@@ -5154,16 +5155,15 @@ class BrokerClient:
         started = time.perf_counter()
         try:
             if self._local_shared_trajectory_upload:
-                local_route = self._submit_local_frame(payload,body)
+                local_route = self._submit_local_frame(payload,body,step_count)
             else:
                 admission_wait = self._admission_pressure or getattr(local,"needs_credit",False)
                 if self._network_upload_credits:
-                    self._check_upload_demand(payload)
+                    self._check_upload_demand(payload, step_count)
                 started = time.perf_counter()
                 _,upload_headers,_ = self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
                               upload_codec=codec,upload_raw_size=size if codec is not None else 0,
-                              upload_steps=(_trajectory_step_count(payload["trajectories"])
-                                            if self._demand_admission else None))
+                              upload_steps=(step_count if self._demand_admission else None))
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
@@ -5211,8 +5211,7 @@ class BrokerClient:
                     # Retries omit failed request time, and fallback encodings
                     # include another codec's work. Neither is a comparable
                     # tuning sample. Still release the exploration on ack.
-                    sample_steps = (_trajectory_step_count(payload["trajectories"])
-                                    if sample_codec == codec else 0)
+                    sample_steps = step_count if sample_codec == codec else 0
                     # Admission is timed separately from the body request.
                     # An accepted body's codec timing is useful even when
                     # the next request needs credit; capacity measurements
@@ -6876,9 +6875,11 @@ class ActorSession:
                 return
 
     def _record_accepted_trajectories(
-        self, trajectories: Sequence[Any], *, original_batches: int = 1
+        self, trajectories: Sequence[Any], *, original_batches: int = 1,
+        step_count: Optional[int] = None
     ) -> None:
-        step_count = _trajectory_step_count(trajectories)
+        if step_count is None:
+            step_count = _trajectory_step_count(trajectories)
         with self._throughput_lock:
             self._accepted_steps_total += step_count
             self._accepted_trajectories_total += len(trajectories)
@@ -7908,8 +7909,9 @@ class ActorSession:
 
                 candidate = additional = batch = None
                 batches = [first]
-                trajectories = list(first["trajectories"])
+                trajectories = first["trajectories"]
                 steps = _trajectory_step_count(trajectories)
+                ghost_steps = int(first.get("ghost_steps", 0))
                 # Coalesce only queued cohorts of the exact same policy/control state.
                 # The broker caps requests at 256 trajectories; cap experiences too,
                 # keeping compression memory bounded and avoiding giant uploads.
@@ -7917,13 +7919,11 @@ class ActorSession:
                 # at a time. Give its exact cohort a short, bounded window
                 # to amortize serialization, TCP and broker admission. Do
                 # not delay an already substantial request or shutdown.
-                # A local frame has a substantial fixed admission, mapping
-                # and decode cost even though no payload traverses TCP.
-                # Amortize that cost across completed battles. Keep the
-                # same hard step/trajectory bounds and state fences.
+                # Local publication pays fixed admission and mapping costs.
+                # Allow up to 250 ms to reach the existing target; substantial
+                # batches, shutdown and cohort fences still flush promptly.
                 local_frames = self.client._local_shared_trajectory_upload
-                coalesce_window = (min(0.15,max(0.075,recent_upload_seconds))
-                                   if local_frames else
+                coalesce_window = (0.25 if local_frames else
                                    min(0.05,max(0.005,recent_upload_seconds*0.5)))
                 target_steps = 1024 if local_frames else 512
                 network_batch = self.client._network_direct_receive and not local_frames
@@ -7941,7 +7941,7 @@ class ActorSession:
                     target_steps = MAX_COALESCED_UPLOAD_STEPS
                     coalesce_window = 0.0
                 self.client._upload_connections.transport_backlog = backlogged
-                batch_limit = 64 if local_frames else MAX_COALESCED_UPLOAD_BATCHES
+                batch_limit = MAX_TRAJECTORIES_PER_UPLOAD if local_frames else MAX_COALESCED_UPLOAD_BATCHES
                 coalesce_deadline = time.monotonic() + coalesce_window
                 while len(batches) < batch_limit:
                     if network_batch and steps>=target_steps:
@@ -7961,34 +7961,33 @@ class ActorSession:
                         except queue.Empty:
                             break
                     additional = candidate["trajectories"]
-                    additional_steps = _trajectory_step_count(additional)
-                    if (
-                        not self._same_upload_cohort(first, candidate)
-                        or len(trajectories) + len(additional) > MAX_TRAJECTORIES_PER_UPLOAD
-                        or steps + additional_steps > MAX_COALESCED_UPLOAD_STEPS
-                    ):
+                    if (not self._same_upload_cohort(first, candidate)
+                            or len(trajectories) + len(additional) > MAX_TRAJECTORIES_PER_UPLOAD):
                         carried = candidate
                         break
+                    additional_steps = _trajectory_step_count(additional)
+                    if steps + additional_steps > MAX_COALESCED_UPLOAD_STEPS:
+                        carried = candidate
+                        break
+                    if len(batches) == 1:
+                        trajectories = list(trajectories)
                     batches.append(candidate)
                     trajectories.extend(additional)
                     steps += additional_steps
+                    ghost_steps += int(candidate.get("ghost_steps", 0))
 
-                payload = dict(first)
-                payload["trajectories"] = trajectories
-                payload["ghost_steps"] = sum(
-                    int(batch.get("ghost_steps", 0)) for batch in batches
-                )
+                payload = dict(first, trajectories=trajectories, ghost_steps=ghost_steps)
                 with self._upload_pending_lock:
                     self._upload_inflight += 1
                 try:
                     while not self._upload_stop.is_set():
                         try:
                             upload_started = time.monotonic()
-                            self.client.trajectories(payload)
+                            self.client.trajectories(payload, step_count=steps)
                             recent_upload_seconds = (0.8*recent_upload_seconds+
                                                      0.2*(time.monotonic()-upload_started))
                             self._record_accepted_trajectories(
-                                trajectories, original_batches=len(batches)
+                                trajectories, original_batches=len(batches), step_count=steps
                             )
                             break
                         except BrokerBackpressure:
@@ -8195,10 +8194,20 @@ class ActorSession:
             self._rollout_profiler.observe(
                 "trajectory_collection", time.perf_counter() - collect_started
             )
+        # Frozen controllers discard observations at segmentation time, but
+        # retain cheap opponent-decision accounting for the snapshot scheduler.
+        historical_steps = 0
+        for manager in self.manager.agent_managers.values():
+            take = getattr(manager, "take_historical_steps", None)
+            if take is not None:
+                historical_steps += take()
+        if not trajectories and not historical_steps:
+            return
         # A delayed return can finish under a newer policy. Upload only
         # under the actual behavior-policy cohort that generated its actions.
         cohorts = {}
         current_versions = dict(self.policy_versions)
+        current_key = tuple(sorted(current_versions.items()))
         max_lag = int(self.session.get("max_policy_lag", 0))
         cohort_keys = {}
         expired = []
@@ -8215,18 +8224,11 @@ class ActorSession:
             cohorts.setdefault(key, []).append(trajectory)
         if expired:
             self._record_discarded_trajectories('completed_expired',expired)
-        # Frozen controllers discard observations at segmentation time, but
-        # retain cheap opponent-decision accounting for the snapshot scheduler.
-        historical_steps = 0
-        for manager in self.manager.agent_managers.values():
-            take = getattr(manager, "take_historical_steps", None)
-            if take is not None:
-                historical_steps += take()
         if historical_steps:
-            cohorts.setdefault(tuple(sorted(current_versions.items())), [])
+            cohorts.setdefault(current_key, [])
         for versions, cohort in cohorts.items():
             trajectories, ghost_steps, learning_team_epoch = self._prepare_upload_trajectories(cohort)
-            if versions == tuple(sorted(current_versions.items())):
+            if versions == current_key:
                 ghost_steps += historical_steps
             if not trajectories and not ghost_steps:
                 continue
@@ -8241,7 +8243,8 @@ class ActorSession:
                     "actor_id": self.actor_id,
                     "control_epoch": self.control_epoch,
                     "policy_versions": dict(versions),
-                    "trajectories": trajectories[start : start + MAX_TRAJECTORIES_PER_UPLOAD],
+                    "trajectories": (trajectories if len(trajectories) <= MAX_TRAJECTORIES_PER_UPLOAD
+                                     else trajectories[start : start + MAX_TRAJECTORIES_PER_UPLOAD]),
                 }
                 if learning_team_epoch is not None:
                     payload["learning_team_epoch"] = learning_team_epoch
