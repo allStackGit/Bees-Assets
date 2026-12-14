@@ -2080,11 +2080,22 @@ function approvedTinyBrainsProfiles(machines) {
     const desktopMessage=document.createElement('small');
     desktopMessage.setAttribute('role','status');
     const desktopButtons=[];
+    const networkControls=document.createElement('div');
+    networkControls.className='hub-observe-networks';
+    networkControls.hidden=true;
     const checkpointSelect=document.createElement('select');
-    checkpointSelect.setAttribute('aria-label','Observe checkpoint');
-    checkpointSelect.title='One saved opponent checkpoint per completed curriculum stage.';
-    checkpointSelect.append(new Option('Latest network',''));
-    checkpointSelect.hidden=true;
+    const opponentSelect=document.createElement('select');
+    const selections=[checkpointSelect,opponentSelect];
+    for(const [index,select] of selections.entries()) {
+        select.setAttribute('aria-label','Observe network '+(index+1));
+        select.title=index===0?'Network 1 determines the curriculum environment.':
+            'Network 2 is the opposing policy in the same environment.';
+        select.append(new Option('Network '+(index+1)+' · Latest network',''));
+        networkControls.append(select);
+    }
+    opponentSelect.prepend(new Option('Network 2 · Same as network 1','same'));
+    opponentSelect.value='same';
+    opponentSelect.hidden=true;
     let checkpoints=new Map(),checkpointCheckedAt=0,checkpointLoading=false,desktopBusy=false;
     // A continuation copies identical boundary records into its own archive.
     // Keep the selected model stable while updating the owning job ID.
@@ -2098,18 +2109,24 @@ function approvedTinyBrainsProfiles(machines) {
             if(!response.ok)throw Error('HTTP '+response.status);
             const data=await response.json();
             if(!Array.isArray(data.checkpoints))throw Error('Invalid checkpoint list.');
-            const previous=checkpointSelect.value;
             checkpoints=new Map(data.checkpoints.map(row=>[checkpointKey(row),row]));
-            const options=[new Option('Latest network','')];
-            for(const [key,row] of [...checkpoints].reverse())
-                options.push(new Option('Stage '+row.completed_stage+' completed · '+row.step.toLocaleString()+' steps',key));
-            if(previous&&!checkpoints.has(previous))
-                options.push(new Option('Selected checkpoint no longer available',previous));
-            checkpointSelect.replaceChildren(...options);
-            checkpointSelect.value=previous;
-            checkpointSelect.title='One saved opponent checkpoint per completed curriculum stage.';
+            for(const [index,select] of selections.entries()) {
+                const previous=select.value;
+                const prefix='Network '+(index+1)+' · ';
+                const options=[new Option(prefix+'Latest network','')];
+                if(index===1)options.unshift(new Option(prefix+'Same as network 1','same'));
+                for(const [key,row] of [...checkpoints].reverse())
+                    options.push(new Option(prefix+'Stage '+row.completed_stage+' · '+row.step.toLocaleString()+' steps',key));
+                if(previous&&previous!=='same'&&!checkpoints.has(previous))
+                    options.push(new Option(prefix+'Selected checkpoint no longer available',previous));
+                select.replaceChildren(...options);
+                select.value=previous;
+                select.title=index===0?'Network 1 determines the curriculum environment.':
+                    'Network 2 is the opposing policy in the same environment.';
+            }
         }catch(error){
-            checkpointSelect.title='Checkpoint list unavailable: '+String(error.message||error);
+            for(const select of selections)
+                select.title='Checkpoint list unavailable: '+String(error.message||error);
             if(!checkpoints.size&&!desktopBusy)desktopMessage.textContent=checkpointSelect.title;
         }finally{
             checkpointLoading=false;
@@ -2123,20 +2140,27 @@ function approvedTinyBrainsProfiles(machines) {
         button.addEventListener('click',async()=>{
             if(confirmation&&!window.confirm(confirmation))return;
             if(desktopBusy)return;
-            const selected=operation==='observe'&&checkpointSelect.value;
-            const checkpoint=selected?checkpoints.get(selected):null;
-            if(selected&&!checkpoint) {
-                desktopMessage.textContent='Selected checkpoint is unavailable. Choose another checkpoint.';
-                return;
+            const body={confirm_action:true};
+            if(operation==='observe') {
+                const selected=checkpointSelect.value;
+                const opponent=opponentSelect.hidden?'same':opponentSelect.value;
+                const checkpoint=selected?checkpoints.get(selected):null;
+                const opponentCheckpoint=opponent&&opponent!=='same'?checkpoints.get(opponent):null;
+                if((selected&&!checkpoint)||(opponent&&opponent!=='same'&&!opponentCheckpoint)) {
+                    desktopMessage.textContent='Selected checkpoint is unavailable. Choose another checkpoint.';
+                    return;
+                }
+                if(checkpoint)body.checkpoint=checkpoint;
+                if(opponent!=='same')body.opponent_checkpoint=opponentCheckpoint;
             }
             desktopBusy=true;
-            checkpointSelect.disabled=true;
+            selections.forEach(select=>select.disabled=true);
             desktopButtons.forEach(item=>item.disabled=true);
             desktopMessage.textContent='Opening local terminal…';
             try {
                 const response=await fetch('/api/hub/desktop/'+operation,{
                     method:'POST',headers:{'Content-Type':'application/json'},
-                    body:JSON.stringify({confirm_action:true,...(checkpoint?{checkpoint}:{})}),
+                    body:JSON.stringify(body),
                 });
                 const data=await response.json();
                 if(!response.ok||data.requested!==true)
@@ -2146,7 +2170,7 @@ function approvedTinyBrainsProfiles(machines) {
                 desktopMessage.textContent=String(error.message||error);
             }finally{
                 desktopBusy=false;
-                checkpointSelect.disabled=false;
+                selections.forEach(select=>select.disabled=false);
                 desktopButtons.forEach(item=>item.disabled=false);
             }
         });
@@ -2154,8 +2178,8 @@ function approvedTinyBrainsProfiles(machines) {
         desktopControls.append(button);
     }
     desktopButton('Observe','observe',
-        'Watch the latest network or a selected curriculum boundary checkpoint play itself in Unity. CPU inference; no training experience is submitted.');
-    desktopControls.append(checkpointSelect);
+        'Watch two selected networks compete in Unity. Network 1 determines the environment; the teams alternate Bee/Human sides. CPU inference; no training experience is submitted.');
+    desktopControls.append(networkControls);
     desktopButton('Pull and rebuild','rebuild',
         'Fetch the approved Bees source, build and install a Linux Unity worker release. The Hub adopts releases at its safe idle boundary.',
         'Pull and rebuild the Halifax Unity worker? Close the Bees Unity Editor first. Training will not be stopped; the new worker release will be selected for safe idle adoption.');
@@ -2171,8 +2195,9 @@ function approvedTinyBrainsProfiles(machines) {
                 typeof data.generation!=='string'||!data.generation)
                 throw Error('Invalid version response');
             desktopControls.hidden=data.bees_desktop_actions!==true;
-            checkpointSelect.hidden=data.bees_observe_checkpoints!==true;
-            if(!desktopControls.hidden&&!checkpointSelect.hidden)void refreshObserveCheckpoints();
+            networkControls.hidden=data.bees_observe_checkpoints!==true;
+            opponentSelect.hidden=data.bees_observe_network_pair!==true;
+            if(!desktopControls.hidden&&!networkControls.hidden)void refreshObserveCheckpoints();
             if(data.generation!==generation||
                 (data.source_commit||null)!==commit||
                 (data.frontend_revision||null)!==frontendRevision) {

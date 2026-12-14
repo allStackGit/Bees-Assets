@@ -484,12 +484,21 @@ function validObserveCheckpoint(row) {
         typeof row.model_sha256==='string'&&/^[a-f0-9]{64}$/.test(row.model_sha256);
 }
 
+function validBeesDesktopRequest(operation,body) {
+    if(!body||typeof body!=='object'||Array.isArray(body)||body.confirm_action!==true)
+        return false;
+    const keys=Object.keys(body);
+    if(operation==='rebuild')return keys.length===1;
+    return operation==='observe'&&keys.every(key=>
+        key==='confirm_action'||
+        (key==='checkpoint'&&validObserveCheckpoint(body.checkpoint))||
+        (key==='opponent_checkpoint'&&(body.opponent_checkpoint===null||
+            validObserveCheckpoint(body.opponent_checkpoint))));
+}
+
 function launchBeesDesktop(operation,body,releases) {
-    if(!body||body.confirm_action!==true||
-        !['observe','rebuild'].includes(operation)||
-        (Object.keys(body).length!==1&&
-            !(operation==='observe'&&Object.keys(body).length===2&&validObserveCheckpoint(body.checkpoint))))
-        throw Error('Confirm the requested local desktop operation with a valid checkpoint.');
+    if(!validBeesDesktopRequest(operation,body))
+        throw Error('Confirm the requested local desktop operation with valid checkpoints.');
     if(!beesDesktopAvailable())
         throw Error('Bees desktop operations require the configured Halifax Linux/Konsole installation.');
     const graphical=beesLocalDesktopEnvironment();
@@ -510,6 +519,8 @@ function launchBeesDesktop(operation,body,releases) {
     if(operation==='observe') {
         args.push('--root',beesDesktopRoot());
         if(body.checkpoint)args.push('--checkpoint',JSON.stringify(body.checkpoint));
+        if(Object.hasOwn(body,'opponent_checkpoint'))
+            args.push('--opponent-checkpoint',JSON.stringify(body.opponent_checkpoint));
     }else {
         const branch=releases?.sources?.worker?.branch;
         if(typeof branch!=='string'||!/^[A-Za-z0-9._/-]{1,128}$/.test(branch)||
@@ -609,6 +620,7 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
                     ...runtime,
                     bees_desktop_actions:beesDesktopAvailable(),
                     bees_observe_checkpoints:true,
+                    bees_observe_network_pair:true,
                     checkout_commit:checkout||null,
                     activated_source_commit:activated||null,
                     latest_source_commit:candidate||null,

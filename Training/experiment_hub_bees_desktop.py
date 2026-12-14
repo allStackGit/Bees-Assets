@@ -132,7 +132,7 @@ def historical_snapshot(root, checkpoint):
     return job, row, model
 
 
-def prepare_snapshot(root, work, checkpoint=None):
+def prepare_snapshot(root, work, checkpoint=None, model_only=False):
     destination = work / "model.onnx"
     if checkpoint is not None:
         job, identity, model = historical_snapshot(root, checkpoint)
@@ -176,6 +176,10 @@ def prepare_snapshot(root, work, checkpoint=None):
     else:
         raise RuntimeError("No verified published ONNX checkpoint found for " + job["job_id"])
 
+    if model_only:
+        print("Network 2 checkpoint:", step, "job:", job["job_id"], flush=True)
+        return
+
     args = []
     skip = False
     for arg in scenario["environment_args"]:
@@ -218,17 +222,25 @@ def port_available():
         listener.bind(("127.0.0.1", 5004))
 
 
-def observer(root, checkpoint=None):
+# Omitted opponent retains the original self-play behavior. Explicit null
+# selects the latest network, independently of the first selection.
+SAME_NETWORK = object()
+
+
+def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK):
     require_closed_editor()
     if not os.access(EDITOR, os.X_OK):
         raise RuntimeError("Unity Editor not found: " + str(EDITOR))
     port_available()
     with tempfile.TemporaryDirectory(prefix="bees-observe-") as directory:
         work = Path(directory)
-        if checkpoint is None:
-            runtime, args = prepare_snapshot(root, work)
+        runtime, args = prepare_snapshot(root, work, checkpoint)
+        if opponent_checkpoint is not SAME_NETWORK and opponent_checkpoint != checkpoint:
+            opponent_work = work / "opponent"
+            opponent_work.mkdir()
+            prepare_snapshot(root, opponent_work, opponent_checkpoint, model_only=True)
         else:
-            runtime, args = prepare_snapshot(root, work, checkpoint)
+            print("Network 2: same verified checkpoint as network 1.", flush=True)
         docker = docker_command()
         name = "bees-observe-" + str(os.getpid())
         # Copy this driver into the private session before the Hub checkout
@@ -295,8 +307,13 @@ def drive(work):
     UnityEnvironment, ActionTuple, _ = _import_mlagents()
     engine = EngineConfigurationChannel()
     engine.set_configuration_parameters(time_scale=1.0, capture_frame_rate=0)
-    policies = {team: OnnxPolicy(work / "model.onnx", provider="CPUExecutionProvider")
-                for team in (0, 1)}
+    primary = work / "model.onnx"
+    opponent = work / "opponent" / "model.onnx"
+    policies = {
+        0: OnnxPolicy(primary, provider="CPUExecutionProvider"),
+        1: OnnxPolicy(opponent if opponent.is_file() else primary,
+                      provider="CPUExecutionProvider"),
+    }
     print("Waiting for Unity Editor...", flush=True)
     (work / "ready").touch()
     env = UnityEnvironment(file_name=None, worker_id=0, no_graphics=False,
@@ -306,7 +323,8 @@ def drive(work):
         teams = _validate_environment_behaviors(env.behavior_specs, "BeesRL1v1")
         for team, name in teams.items():
             policies[team].validate_behavior_spec(env.behavior_specs[name])
-        print("Both teams are using the saved model. Stop Play mode to finish.", flush=True)
+        print("Network 1 controls team 0; network 2 controls team 1. "
+              "Bee/Human sides alternate by episode. Stop Play mode to finish.", flush=True)
         while True:
             for team, name in teams.items():
                 decisions, terminals = env.get_steps(name)
@@ -392,6 +410,7 @@ def main():
     parser.add_argument("--root", type=Path)
     parser.add_argument("--branch")
     parser.add_argument("--checkpoint", type=json.loads)
+    parser.add_argument("--opponent-checkpoint", type=json.loads, default=SAME_NETWORK)
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
     if args.operation == "rebuild":
@@ -401,7 +420,7 @@ def main():
     elif args.root is None or not args.root.is_absolute():
         parser.error("observation requires an absolute root")
     elif args.operation == "observe":
-        observer(args.root, args.checkpoint)
+        observer(args.root, args.checkpoint, args.opponent_checkpoint)
     elif args.operation == "list-checkpoints":
         print(json.dumps({"checkpoints": observation_checkpoints(args.root)}))
     else:
