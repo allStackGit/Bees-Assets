@@ -330,6 +330,14 @@ where
         &mut NativeBatchedStepCounts,
     ) -> Result<(), NativeBatchedStepError<SourceError, B::Error>>,
 {
+    if let Some(selected) = selected {
+        if selected.len() != simulation.world_count() {
+            return Err(NativeBatchedStepError::WorldSelectionCount {
+                expected: simulation.world_count(),
+                actual: selected.len(),
+            });
+        }
+    }
     let sample_phases =
         batch.sample_rollout_phase_timing(simulation.timing_sample_period());
     batch.clear();
