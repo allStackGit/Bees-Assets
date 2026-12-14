@@ -207,10 +207,31 @@ class NativePocaSegmentedField:
 
         if copy is False:
             raise ValueError("native POCA segmented fields cannot expose a zero-copy array")
-        # Building an ndarray from these Python-backed segments already makes
-        # the requested copy; copying that result again needlessly doubles the
-        # peak numeric allocation on NumPy versions that pass copy=True here.
-        return np.asarray(list(self), dtype=dtype)
+        if not self._fields:
+            return np.asarray([], dtype=dtype)
+
+        # Buffer keys have one fixed row schema across trajectories. Infer
+        # dtype from one row per segment, then materialize one trajectory at
+        # a time. Converting list(self) first held one Python reference per
+        # experience alongside the final dense array.
+        if dtype is None:
+            dtype = np.result_type(*(
+                np.asarray(field[0]).dtype for field in self._fields
+            ))
+        row_shape = np.asarray(self._fields[0][0], dtype=dtype).shape
+        result = np.empty((self._length, *row_shape), dtype=dtype)
+        offset = 0
+        for field in self._fields:
+            segment = np.asarray(field, dtype=dtype)
+            expected = (len(field), *row_shape)
+            if segment.shape != expected:
+                # Keep NumPy's established error behavior for malformed or
+                # ragged fields; this path is outside the native fixed ABI.
+                return np.asarray(list(self), dtype=dtype)
+            end = offset + len(field)
+            result[offset:end] = segment
+            offset = end
+        return result
 
     @property
     def contains_lists(self):
