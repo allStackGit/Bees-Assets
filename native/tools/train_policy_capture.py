@@ -78,6 +78,11 @@ def _agent_decision_periods(context, agents):
 OPPONENT_IDENTITY = np.dtype([
     ("ship", "<u8"), ("binding_revision", "<u8"), ("team", "u1"),
 ])
+
+# Keep a bounded pointer window for each dynamic learner. The observation
+# arrays themselves are released as soon as they fall outside that window;
+# occasional batch compaction also releases the otherwise-growing list slots.
+DYNAMIC_OBSERVATION_COMPACT_INTERVAL = 4096
 OBSERVATION_VALIDATION_CHUNK_ROWS = 256
 
 
@@ -1163,6 +1168,7 @@ def _dynamic_trajectories(
     prefixes = {team: events.prefix() for team, events in rewards.items()}
     decision_observations = defaultdict(list)
     decision_observation_base = {}
+    decision_observation_list_base = {}
     # One uint64 per decision is sufficient for the capture ABI. A Python
     # list of boxed integers costs several times more and grows with each
     # long-lived dynamic controller in a large Queen/reinforcement episode.
@@ -1223,6 +1229,7 @@ def _dynamic_trajectories(
             decision_ticks.pop(agent, None)
             decision_observations.pop(agent, None)
             decision_observation_base.pop(agent, None)
+            decision_observation_list_base.pop(agent, None)
             left += 1
         latest.update(frame)
         actions = {
@@ -1315,7 +1322,9 @@ def _dynamic_trajectories(
 
             next_obs = (
                 boundaries[next_tick][agent]["observations"]
-                if done else decision_observations[agent][slot + 1]
+                if done else decision_observations[agent][
+                    slot + 1 - decision_observation_list_base.get(agent, 0)
+                ]
             )
             # Most next actions are only one policy period away. Start from
             # the currently live cohort and add only real admissions in
@@ -1361,9 +1370,13 @@ def _dynamic_trajectories(
                     else:
                         indices = decision_ticks[mate]
                         found = bisect_right(indices, next_tick) - 1
-                        observation = (decision_observations[mate][found]
-                                       if found >= 0 else
-                                       boundaries.get(starts[mate], {}).get(mate))
+                        observation = (
+                            decision_observations[mate][
+                                found - decision_observation_list_base.get(mate, 0)
+                            ]
+                            if found >= 0 else
+                            boundaries.get(starts[mate], {}).get(mate)
+                        )
                         if isinstance(observation, dict):
                             observation = observation["observations"]
                     if observation is not None:
@@ -1400,11 +1413,20 @@ def _dynamic_trajectories(
                 continue
             latest_index = next_index[agent] - 1
             base_index = decision_observation_base.get(agent, 0)
+            list_base = decision_observation_list_base.get(agent, 0)
             for index in range(base_index, latest_index):
-                decision_observations[agent][index] = None
+                decision_observations[agent][index - list_base] = None
                 pruned_observation_refs += 1
             if latest_index > base_index:
                 decision_observation_base[agent] = latest_index
+            if (latest_index - list_base >=
+                    DYNAMIC_OBSERVATION_COMPACT_INTERVAL):
+                del decision_observations[agent][:latest_index - list_base]
+                decision_observation_list_base[agent] = latest_index
+                if measurements is not None:
+                    measurements["dynamic_observation_index_compactions"] = (
+                        measurements.get("dynamic_observation_index_compactions", 0) + 1
+                    )
         if measurements is not None and pruned_observation_refs:
             measurements["dynamic_observation_history_refs_pruned"] = (
                 measurements.get("dynamic_observation_history_refs_pruned", 0)
