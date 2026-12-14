@@ -64,6 +64,12 @@ class NativeGroupObservationView:
                 for observation in (self._observations.get(agent_id),)
                 if observation is not None)
 
+    def clear(self):
+        """Release this trajectory's view without mutating shared cache rows."""
+        self._members = ()
+        self._observations = {}
+        self._length = 0
+
 
 class NativePocaTrajectory:
     __slots__ = (
