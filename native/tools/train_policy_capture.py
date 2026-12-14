@@ -1468,20 +1468,20 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
             # rather than building an O(team_size**2) number of identical
             # status objects for each agent's centralized critic input.
             group_status_cache = {} if len(actions) > 4 else None
+            next_group_observation_cache = {} if len(actions) > 4 else None
             for agent in actions:
                 row = frame[agent]
                 end = min(next_tick, closing[agent])
                 done = end == closing[agent]
                 team = teams[agent]
-                mates = (
-                    [mate for mate in members_by_team[team] if mate != agent]
-                    if members_by_team is not None else
-                    [mate for mate in frame if mate != agent and teams[mate] == team]
+                members = (
+                    members_by_team[team] if members_by_team is not None else
+                    [mate for mate in frame if teams[mate] == team]
                 )
                 if group_status_cache is None:
                     group_status = [
                         AgentStatus(frame[mate]["observations"], 0.0, actions[mate], closing[mate] <= end)
-                        for mate in mates
+                        for mate in members if mate != agent
                     ]
                 else:
                     interval = (team, end)
@@ -1492,7 +1492,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                                 frame[member]["observations"], 0.0,
                                 actions[member], closing[member] <= end,
                             ))
-                            for member in members_by_team[team]
+                            for member in members
                         )
                         group_status_cache[interval] = statuses
                     # Keep teammate order and exclude self lazily. Same-tick
@@ -1523,10 +1523,33 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                 previous[agent] = actions[agent].discrete
                 if done or len(steps) == horizon:
                     observation_frame = boundaries[end] if done else following
+                    if next_group_observation_cache is None:
+                        next_group = [
+                            observation_frame[mate]["observations"]
+                            for mate in members if mate != agent and
+                            (closing[mate] > end or end == terminal_tick)
+                        ]
+                    else:
+                        interval = team, end, done
+                        cached_next = next_group_observation_cache.get(interval)
+                        if cached_next is None:
+                            next_members = tuple(
+                                mate for mate in members
+                                if closing[mate] > end or end == terminal_tick
+                            )
+                            observations = {
+                                mate: observation_frame[mate]["observations"]
+                                for mate in next_members
+                            }
+                            cached_next = next_members, observations
+                            next_group_observation_cache[interval] = cached_next
+                        next_members, observations = cached_next
+                        next_group = NativeGroupObservationView(
+                            next_members, observations, agent,
+                        )
                     yield Trajectory(
                         steps, observation_frame[agent]["observations"],
-                        [observation_frame[mate]["observations"] for mate in mates
-                         if closing[mate] > end or end == terminal_tick],
+                        next_group,
                         f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,
                     )
                     experiences[agent] = []
