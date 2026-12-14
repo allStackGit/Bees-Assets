@@ -408,6 +408,89 @@ class NativePocaRound:
                 self.cumulative_returns_since_policy_update.append(value)
                 self.reward_buffer.appendleft(value)
 
+    def complete_trajectory(
+        self, trajectory, trajectory_buffer, value_estimates,
+        baseline_estimates, value_next,
+    ):
+        """Own reward evaluation, POCA returns, and buffer admission."""
+        import numpy as np
+        from bees_native_poca_optimizer import native_poca_lambda_return
+
+        from bees_native_poca_buffer import (
+            NativePocaFieldKey as FieldKey,
+        )
+
+        agent_id = trajectory.agent_id
+        reward_signals = self.reward_signals
+        for name, values in value_estimates.items():
+            trajectory_buffer[("returns", name)].extend(values)
+            trajectory_buffer[("baselines", name)].extend(
+                baseline_estimates[name]
+            )
+
+        self.collected_rewards["environment"][agent_id] += np.sum(
+            trajectory_buffer[FieldKey.ENVIRONMENT_REWARDS]
+        )
+        self.collected_group_rewards[agent_id] += np.sum(
+            trajectory_buffer[FieldKey.GROUP_REWARD]
+        )
+
+        for name, reward_signal in reward_signals.items():
+            evaluated = (
+                reward_signal.evaluate(trajectory_buffer)
+                * reward_signal.strength
+            )
+            trajectory_buffer[("rewards", name)].extend(evaluated)
+            self.collected_rewards[name][agent_id] += np.sum(evaluated)
+
+        global_advantages = None
+        advantage_count = 0
+        for name, reward_signal in reward_signals.items():
+            local_rewards = np.asarray(
+                trajectory_buffer[("rewards", name)], dtype=np.float32,
+            )
+            baseline = np.asarray(
+                trajectory_buffer[("baselines", name)], dtype=np.float32,
+            )
+            values = np.asarray(
+                trajectory_buffer[("returns", name)], dtype=np.float32,
+            )
+            returns = native_poca_lambda_return(
+                local_rewards,
+                values,
+                reward_signal.gamma,
+                self.lambd,
+                value_next[name],
+            )
+            advantage = returns - baseline
+            trajectory_buffer[("returns", name)].set(returns)
+            trajectory_buffer[("advantage", name)].set(advantage)
+            if global_advantages is None:
+                global_advantages = np.array(
+                    advantage, dtype=np.float32, copy=True,
+                )
+            else:
+                np.add(
+                    global_advantages,
+                    advantage,
+                    out=global_advantages,
+                    casting="unsafe",
+                )
+            advantage_count += 1
+
+        np.divide(
+            global_advantages,
+            np.float32(advantage_count),
+            out=global_advantages,
+        )
+        trajectory_buffer[FieldKey.ADVANTAGES].set(global_advantages)
+        self.append_trajectory_buffer(trajectory_buffer)
+        trajectory_buffer.reset_agent()
+
+        if trajectory.done_reached:
+            self.complete_episode(agent_id)
+            self.collected_group_rewards.pop(agent_id, None)
+
     def update(self):
         """Apply one learner update through the installed native POCA kernel."""
         if self.policy is None or self.optimizer is None:

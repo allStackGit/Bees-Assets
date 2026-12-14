@@ -1,6 +1,21 @@
 """Native MA-POCA optimizer state and checkpoint contract."""
 
 
+def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next):
+    """Apply the preserved POCA lambda-return recurrence to one signal."""
+    import numpy as np
+
+    returns = np.zeros_like(rewards)
+    returns[-1] = rewards[-1] + gamma * value_next
+    for index in reversed(range(rewards.size - 1)):
+        returns[index] = (
+            gamma * lambd * returns[index + 1]
+            + rewards[index]
+            + (1 - lambd) * gamma * value_estimates[index + 1]
+        )
+    return returns
+
+
 class NativePocaDecayedValue:
     """Constant or linear POCA schedule owned by the native learner."""
 
