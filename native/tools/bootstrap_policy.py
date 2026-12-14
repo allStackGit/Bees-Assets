@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Create a fresh native Bees v26 MA-POCA actor/critic and verified model manifest.
 
-The same POCATrainer, policy extensions and checkpoint module names are used
-by train_policy_capture.py. No Unity process, exported game scene or alternate
-neural architecture is involved. The completion receipt is written last.
+Bootstrap and capture training create the same policy and optimizer modules
+directly. No Unity process, exported game scene or alternate neural
+architecture is involved. The completion receipt is written last.
 """
 
 import argparse
@@ -24,7 +24,9 @@ from native_training_artifacts import (atomic_json, file_sha256, sync_directory,
                                        snapshot_native_stage_assets, native_stage_snapshot_hashes,
                                        verify_frozen_stage_assets)
 from native_training_holdout import write_native_holdout
-from policy_worker import checked_manifest, install_bees_actor, mlagents_behavior_spec
+from policy_worker import (
+    checked_manifest, install_bees_actor, mlagents_behavior_spec,
+)
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 
 
@@ -226,8 +228,9 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     import yaml
     from mlagents.plugins.trainer_type import register_trainer_plugins
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
-    from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.settings import TorchSettings, TrainerSettings
+    from mlagents.trainers.policy.torch_policy import TorchPolicy
+    from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
 
     install_bees_actor()
@@ -248,6 +251,10 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
             not network.normalize or (network.hidden_units, network.num_layers) != (128, 3) or
             settings.time_horizon <= 0):
         raise ValueError("expected feed-forward structured v26 MA-POCA trainer settings")
+    from bees_mlagents_ppo_compat import native_poca_optimizer_type
+    from native_poca_round import NativePocaSettings
+
+    native_settings = NativePocaSettings.from_trainer_settings(settings)
 
     # Seed before either actor or critic initialization. Reproducibility is
     # pinned by the saved weight digest, not an assumption that different
@@ -330,12 +337,17 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         )
     sync_directory(output)
 
-    trainer = POCATrainer(
-        behavior.brain_name, 100, settings, True, False, 0, str(output),
+    policy = TorchPolicy(
+        100,
+        mlagents_behavior_spec(),
+        network,
+        SimpleActor,
+        {"conditional_sigma": False, "tanh_squash": False},
     )
-    policy = trainer.create_policy(behavior, mlagents_behavior_spec())
-    trainer.add_policy(behavior, policy)
-    modules = {**policy.get_modules(), **trainer.optimizer.get_modules()}
+    optimizer = native_poca_optimizer_type()(
+        policy, native_settings.optimizer_config,
+    )
+    modules = {**policy.get_modules(), **optimizer.get_modules()}
     if "Policy" not in modules:
         raise RuntimeError("native MA-POCA bootstrap did not create its policy module")
     checkpoint = output / "checkpoint.pt"
