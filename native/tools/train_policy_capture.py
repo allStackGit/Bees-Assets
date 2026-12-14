@@ -1151,6 +1151,7 @@ def _dynamic_trajectories(
     from native_poca_trajectory import (
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
+        NativeGroupObservationView,
         NativeGroupStatusView,
         NativePocaTrajectory as Trajectory,
     )
@@ -1313,7 +1314,6 @@ def _dynamic_trajectories(
                 boundaries[next_tick][agent]["observations"]
                 if done else decision_observations[agent][slot + 1]
             )
-            next_group = []
             # Most next actions are only one policy period away. Start from
             # the currently live cohort and add only real admissions in
             # (tick, next_tick], rather than scanning every historical child.
@@ -1377,10 +1377,9 @@ def _dynamic_trajectories(
                 measurements["dynamic_next_group_observation_cache_hits"] = (
                     measurements.get("dynamic_next_group_observation_cache_hits", 0) + 1
                 )
-            for mate in future:
-                observation = observations_by_mate.get(mate)
-                if mate != agent and observation is not None:
-                    next_group.append(observation)
+            next_group = NativeGroupObservationView(
+                future, observations_by_mate, agent,
+            )
             yield Trajectory(
                 steps, next_obs, next_group,
                 f"{key[0]}:{key[1]}:{key[2]}:{agent}", behavior_id,

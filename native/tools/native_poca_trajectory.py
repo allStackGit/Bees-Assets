@@ -44,6 +44,27 @@ class NativeGroupStatusView:
                 if agent_id != self._excluded_agent_id)
 
 
+class NativeGroupObservationView:
+    """Read cached teammate observations without copying a whole group row."""
+
+    __slots__ = ("_members", "_observations", "_excluded_agent_id", "_length")
+
+    def __init__(self, members, observations, excluded_agent_id):
+        self._members = members
+        self._observations = observations
+        self._excluded_agent_id = excluded_agent_id
+        self._length = len(observations) - int(excluded_agent_id in observations)
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        return (observation for agent_id in self._members
+                if agent_id != self._excluded_agent_id
+                for observation in (self._observations.get(agent_id),)
+                if observation is not None)
+
+
 class NativePocaTrajectory:
     __slots__ = (
         "steps", "next_obs", "next_group_obs", "agent_id", "behavior_id",
