@@ -151,7 +151,7 @@ fn total_observed_firepower(
 /// Unity RlCombatPerception.GetObservedCurrentSpeed hides the stored speed
 /// setting while a ship's physical velocity is below its stationary cutoff.
 /// Keep the gameplay speed untouched; this value is observation-only.
-fn observed_current_speed(body: &ShipBody) -> f32 {
+pub fn observed_current_speed(body: &ShipBody) -> f32 {
     if body.motion.body_velocity.length_squared() <= 0.0001 {
         0.0
     } else {

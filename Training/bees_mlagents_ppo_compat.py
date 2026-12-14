@@ -1913,18 +1913,17 @@ def _build_poca_next_observation_buffer(trajectories, n_obs):
     from mlagents.trainers.buffer import AgentBuffer
     from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
 
+    if n_obs != 1:
+        raise ValueError(
+            "native POCA trajectories require one flattened observation field"
+        )
+
     buffer = AgentBuffer()
     for trajectory in trajectories:
-        for obs_index in range(n_obs):
-            buffer[ObsUtil.get_name_at(obs_index)].append(
-                trajectory.next_obs[obs_index]
-            )
-            buffer[GroupObsUtil.get_name_at(obs_index)].append(
-                [
-                    groupmate_obs[obs_index]
-                    for groupmate_obs in trajectory.next_group_obs
-                ]
-            )
+        buffer[ObsUtil.get_name_at(0)].append(trajectory.next_obs)
+        buffer[GroupObsUtil.get_name_at(0)].append(
+            list(trajectory.next_group_obs)
+        )
     return buffer
 
 
@@ -2098,8 +2097,17 @@ def _evaluate_poca_trajectory_batch(
 
             with learner_stage("trajectory.bootstrap_observations"):
                 next_obs = [
-                    ModelUtils.list_to_tensor(obs)
-                    for obs in ObsUtil.from_buffer(next_buffer, n_obs)
+                    _poca_bounded_observation_tensor(
+                        field,
+                        spec.shape,
+                    ).to(
+                        device=current_obs[0].device,
+                        non_blocking=False,
+                    )
+                    for field, spec in zip(
+                        ObsUtil.from_buffer(next_buffer, n_obs),
+                        trainer.policy.behavior_spec.observation_specs,
+                    )
                 ]
             next_counts = _poca_groupmate_counts(
                 trainer.policy,
@@ -2381,9 +2389,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             )
             # The completed AgentBuffer now owns the rollout fields needed
             # by PPO. Release step wrappers, teammate status objects and
-            # bootstrap observation lists before completing the next row.
+            # bootstrap observation rows before completing the next row.
             trajectory.release_step_storage()
-            trajectory.next_obs.clear()
+            trajectory.next_obs = None
             trajectory.next_group_obs.clear()
             offset = end
 

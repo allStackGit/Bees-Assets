@@ -12,9 +12,14 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
+
+_TRAINING_DIRECTORY = str(Path(__file__).resolve().parents[2] / "Training")
+if _TRAINING_DIRECTORY not in sys.path:
+    sys.path.insert(0, _TRAINING_DIRECTORY)
 
 from policy_worker import file_sha256, install_bees_actor, mlagents_behavior_spec, stream_sha256
 from read_policy_capture import capture_frames

@@ -11,7 +11,9 @@ use std::num::NonZeroU32;
 use std::time::Instant;
 
 use bees_sim::combat_world::CombatWorldError;
-use bees_sim::combat_perception_bridge::live_ship_counts;
+use bees_sim::combat_perception_bridge::{
+    live_ship_counts, observed_current_speed,
+};
 use bees_sim::full_perception::{
     NativePerceptionWriter, PerceptionWork, PolicyPerceptionSnapshot,
 };
@@ -32,7 +34,7 @@ pub enum NativeInferenceError {
     RepeatedGroupAgent { world: WorldId, agent: u64 },
     UnregisteredGroupAgent { world: WorldId, agent: u64 },
     SnapshotIdentityMismatch,
-    SnapshotStateMismatch,
+    SnapshotStateMismatch(&'static str),
     UnmatchedTeamRoute,
     WorldUnavailable,
     AlreadyFinalized,
@@ -468,38 +470,62 @@ impl NativeLevelInferenceBatch {
         // previous tick or an externally fabricated training roster.
         let combat = &world.state.combat;
         let body = combat.ship_body(ship_id)
-            .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
+            .ok_or(NativeInferenceError::SnapshotStateMismatch("missing ship body"))?;
         let counts = live_ship_counts(combat, ship.side)
-            .map_err(|_| NativeInferenceError::SnapshotStateMismatch)?;
+            .map_err(|_| NativeInferenceError::SnapshotStateMismatch("invalid live ship counts"))?;
         let policy_state = combat.policy_observation_state(ship_id)
-            .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
+            .ok_or(NativeInferenceError::SnapshotStateMismatch("missing policy observation state"))?;
         let special = policy_state.special;
         let capabilities = policy_state.capabilities;
         let obs = snapshot.ship;
-        if !body.active || ship.vitals.is_dead() ||
-            obs.ship_type != ship.ship_type ||
-            obs.position != body.motion.position ||
-            obs.rotation_degrees != body.motion.rotation_degrees ||
-            obs.health != ship.vitals.health() ||
-            obs.max_health != ship.vitals.max_health() ||
-            obs.speed != body.motion.base_speed ||
-            obs.current_speed != body.motion.current_speed ||
-            obs.rotation_speed != body.motion.rotation_speed_degrees_per_second ||
-            obs.linear_velocity != body.motion.body_velocity ||
-            obs.live_allies_including_self != counts.same_side ||
-            obs.live_enemies != counts.opponents ||
-            obs.has_special != special.has_special ||
-            obs.special_ready != special.ready ||
-            snapshot.capability.mining_possible != capabilities.mining_possible ||
-            snapshot.capability.healing_possible != capabilities.healing_possible ||
-            snapshot.capability.warp_possible != capabilities.warp_possible ||
-            snapshot.capability.special_resource_fraction != special.resource_fraction ||
-            snapshot.capability.special_cooldown_fraction != special.cooldown_fraction ||
-            snapshot.capability.special_phase != special.phase {
-            return Err(NativeInferenceError::SnapshotStateMismatch);
+        let mismatch = if !body.active || ship.vitals.is_dead() {
+            Some("inactive or dead ship")
+        } else if obs.ship_type != ship.ship_type {
+            Some("ship type")
+        } else if obs.position != body.motion.position {
+            Some("position")
+        } else if obs.rotation_degrees != body.motion.rotation_degrees {
+            Some("rotation")
+        } else if obs.health != ship.vitals.health() {
+            Some("health")
+        } else if obs.max_health != ship.vitals.max_health() {
+            Some("maximum health")
+        } else if obs.speed != body.motion.base_speed {
+            Some("base speed")
+        } else if obs.current_speed != observed_current_speed(body) {
+            Some("current speed")
+        } else if obs.rotation_speed != body.motion.rotation_speed_degrees_per_second {
+            Some("rotation speed")
+        } else if obs.linear_velocity != body.motion.body_velocity {
+            Some("linear velocity")
+        } else if obs.live_allies_including_self != counts.same_side {
+            Some("live ally count")
+        } else if obs.live_enemies != counts.opponents {
+            Some("live enemy count")
+        } else if obs.has_special != special.has_special {
+            Some("special weapon presence")
+        } else if obs.special_ready != special.ready {
+            Some("special weapon readiness")
+        } else if snapshot.capability.mining_possible != capabilities.mining_possible {
+            Some("mining capability")
+        } else if snapshot.capability.healing_possible != capabilities.healing_possible {
+            Some("healing capability")
+        } else if snapshot.capability.warp_possible != capabilities.warp_possible {
+            Some("warp capability")
+        } else if snapshot.capability.special_resource_fraction != special.resource_fraction {
+            Some("special resource fraction")
+        } else if snapshot.capability.special_cooldown_fraction != special.cooldown_fraction {
+            Some("special cooldown fraction")
+        } else if snapshot.capability.special_phase != special.phase {
+            Some("special phase")
+        } else {
+            None
+        };
+        if let Some(field) = mismatch {
+            return Err(NativeInferenceError::SnapshotStateMismatch(field));
         }
         if !world.state.events.sides().contains(&ship.side) {
-            return Err(NativeInferenceError::SnapshotStateMismatch);
+            return Err(NativeInferenceError::SnapshotStateMismatch("episode side"));
         }
         if world.state.events.policy_team_id(ship.side)
             .is_some_and(|team| team != route.team_id) {
