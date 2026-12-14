@@ -7533,6 +7533,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         operator_profiler = _start_poca_one_update_profile()
         hardware_started = time.perf_counter() if diagnostics_enabled else 0.0
         hardware_summary = {}
+        if tensor_cache is None and not update_buffer.check_length(
+            list(update_buffer)
+        ):
+            raise ValueError(
+                "native PPO cannot shuffle fields with unequal lengths"
+            )
+        fallback_order = (
+            np.arange(buffer_length, dtype=np.int64)
+            if tensor_cache is None else None
+        )
         try:
             for _epoch_index in range(num_epoch):
                 if native_workers > 1:
@@ -7557,16 +7567,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     ),
                     1,
                 )
-                epoch_order = None
+                # Keep the source buffer in place in both the tensor-cache
+                # and fallback paths. The same permutation drives minibatch
+                # selection, avoiding a full-field Python-list reorder when
+                # tensor caching is unavailable. Compose fallback permutations
+                # so its epoch ordering remains identical to the old in-place
+                # field shuffle behavior.
                 if tensor_cache is None:
-                    update_buffer.shuffle(
-                        sequence_length=self.policy.sequence_length
-                    )
+                    permutation = np.arange(buffer_length, dtype=np.int64)
+                    np.random.shuffle(permutation)
+                    fallback_order = fallback_order[permutation]
+                    epoch_order = fallback_order
                 else:
-                    epoch_order = np.arange(
-                        buffer_length,
-                        dtype=np.int64,
-                    )
+                    epoch_order = np.arange(buffer_length, dtype=np.int64)
                     np.random.shuffle(epoch_order)
 
                 epoch_num_batches = buffer_length // batch_size
@@ -7617,9 +7630,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     completed_minibatches += 1
                     minibatch_started = time.perf_counter()
                     if tensor_cache is None:
-                        minibatch = update_buffer.make_mini_batch(
-                            i,
-                            i + current_batch_size,
+                        minibatch = update_buffer.make_indexed_mini_batch(
+                            epoch_order[i : i + current_batch_size]
                         )
                         _POCA_UPDATE_CACHE_STATE.indices = None
                     else:

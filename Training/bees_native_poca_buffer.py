@@ -83,16 +83,24 @@ class NativePocaField(list):
 class NativePocaFieldView:
     """Read-only row window used while an optimizer consumes a minibatch."""
 
-    __slots__ = ("_field", "_start", "_stop")
+    __slots__ = ("_field", "_start", "_stop", "_indices")
 
-    def __init__(self, field, start, stop):
+    def __init__(self, field, start=0, stop=None, indices=None):
         self._field = field
-        self._start, self._stop, _ = slice(start, stop).indices(len(field))
+        self._indices = indices
+        if indices is None:
+            self._start, self._stop, _ = slice(
+                start, len(field) if stop is None else stop,
+            ).indices(len(field))
+        else:
+            self._start, self._stop = 0, len(indices)
 
     def __len__(self):
         return max(0, self._stop - self._start)
 
     def __iter__(self):
+        if self._indices is not None:
+            return (self._field[int(index)] for index in self._indices)
         return (self._field[index] for index in range(self._start, self._stop))
 
     def __getitem__(self, index):
@@ -105,7 +113,11 @@ class NativePocaFieldView:
             index += length
         if not 0 <= index < length:
             raise IndexError("native POCA field view index out of range")
-        return self._field[self._start + index]
+        source_index = (
+            int(self._indices[index]) if self._indices is not None
+            else self._start + index
+        )
+        return self._field[source_index]
 
     @property
     def padding_value(self):
@@ -212,6 +224,12 @@ class NativePocaBuffer(MutableMapping):
         batch = NativePocaBuffer()
         for key, field in self._fields.items():
             batch[key] = NativePocaFieldView(field, start, end)
+        return batch
+
+    def make_indexed_mini_batch(self, indices):
+        batch = NativePocaBuffer()
+        for key, field in self._fields.items():
+            batch[key] = NativePocaFieldView(field, indices=indices)
         return batch
 
     def resequence_and_append(
