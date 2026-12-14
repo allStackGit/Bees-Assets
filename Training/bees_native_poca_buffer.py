@@ -1,7 +1,6 @@
 """Small list-backed buffers for the native Bees POCA learner."""
 
 from collections.abc import MutableMapping
-from itertools import islice
 
 
 class NativePocaField(list):
@@ -94,7 +93,7 @@ class NativePocaFieldView:
         return max(0, self._stop - self._start)
 
     def __iter__(self):
-        return islice(iter(self._field), self._start, self._stop)
+        return (self._field[index] for index in range(self._start, self._stop))
 
     def __getitem__(self, index):
         if isinstance(index, slice):
