@@ -539,7 +539,15 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     # Keep only active episodes in memory. The writer emits a final
     # observation frame for each completed world before recycling it.
     # Preserve the original first-decision episode order for optimizer input.
+    # In-flight decisions retain one compact unsigned-index record per row:
+    # (tick, agent, source-frame slot, source-row, ship, binding, team, compact-opponent).
+    # The previous nested dict held a Python row wrapper and dict entry for
+    # every decision, several times larger than this fixed-width record.
     frames = {}
+    capture_frame_rows = []
+    capture_frame_references = []
+    reusable_capture_frame_slots = []
+    decision_record_width = 8
     boundaries = defaultdict(dict)
     first_seen = deque()
     ready = set()
@@ -547,13 +555,67 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     queued_decisions = 0
     selected_terminal_count = len(terminals)
     all_episodes_match = selected_terminal_count == len(all_terminals)
-    def emit_ready():
+
+    def retain_capture_frame(rows):
+        if reusable_capture_frame_slots:
+            slot = reusable_capture_frame_slots.pop()
+            capture_frame_rows[slot] = rows
+            capture_frame_references[slot] = 0
+            return slot
+        capture_frame_rows.append(rows)
+        capture_frame_references.append(0)
+        return len(capture_frame_rows) - 1
+
+    def decode_episode_frames(key):
+        records = frames.pop(key)
+        if len(records) % decision_record_width:
+            raise ValueError("truncated in-flight policy decision index")
+        ticks = {}
+        decoded_frames = {}
+        for offset in range(0, len(records), decision_record_width):
+            (tick, agent, source_slot, source_row, ship, binding, team,
+             compact_opponent) = records[offset:offset + decision_record_width]
+            if compact_opponent:
+                row = {
+                    "ship": ship,
+                    "binding_revision": binding,
+                    "team": team,
+                }
+            else:
+                if not 0 <= source_slot < len(capture_frame_rows):
+                    raise ValueError("policy decision references an unknown capture frame")
+                source = capture_frame_rows[source_slot]
+                if source is None or not 0 <= source_row < len(source):
+                    raise ValueError("policy decision references a released capture row")
+                frame = decoded_frames.get(source_slot)
+                if frame is None:
+                    frame = _CaptureFrameView(source)
+                    decoded_frames[source_slot] = frame
+                row = _CaptureRowView(frame, source_row)
+                capture_frame_references[source_slot] -= 1
+                if capture_frame_references[source_slot] == 0:
+                    capture_frame_rows[source_slot] = None
+                    reusable_capture_frame_slots.append(source_slot)
+            tick_rows = ticks.setdefault(tick, {})
+            if agent in tick_rows:
+                raise ValueError("duplicate agent at a decision tick")
+            tick_rows[agent] = row
+        # Returned row wrappers keep their frame-column views alive through
+        # trajectory construction after the compact source slot is recycled.
+        queued_decisions_delta = len(records) // decision_record_width
+        return ticks, queued_decisions_delta
+
+    def take_episode_frames(key):
         nonlocal queued_decisions
+        ticks, decision_count = decode_episode_frames(key)
+        queued_decisions -= decision_count
+        return ticks
+
+    def emit_ready():
         while first_seen and first_seen[0] in ready:
             key = first_seen.popleft()
             ready.remove(key)
-            ticks = frames.pop(key)
-            queued_decisions -= sum(len(frame) for frame in ticks.values())
+            ticks = take_episode_frames(key)
             episode_boundaries = boundaries.pop(key, {})
             completed.add(key)
             learning_agents = learner_agents_by_episode.pop(key)
@@ -748,6 +810,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         # rows do not copy their 7,743-float observations.
         source_rows = rows
         frame_view = _CaptureFrameView(rows)
+        retained_frame_slot = None
         if generation is None:
             # With one matching manifest, every boundary belongs to the
             # optimizer's validated episode set. Check the same full rows in
@@ -845,25 +908,31 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 if agent not in context["group_agents_by_team"][str(team)]:
                     raise ValueError("decision references an unregistered MA-POCA group agent")
                 if key not in frames:
-                    frames[key] = {}
+                    frames[key] = array("Q")
                     first_seen.append(key)
-                frame = frames[key].setdefault(tick, {})
-                if agent in frame:
-                    raise ValueError("duplicate agent at a decision tick")
-                if int(row["model_slot"]) in learner_slots:
-                    frame[agent] = row
+                is_learner = int(row["model_slot"]) in learner_slots
+                if is_learner:
+                    if retained_frame_slot is None:
+                        retained_frame_slot = retain_capture_frame(source_rows)
+                    capture_frame_references[retained_frame_slot] += 1
+                    source_slot = retained_frame_slot
+                    source_row = index
+                    compact_opponent = 0
                 else:
                     # The validator uses these exact fields for opponents;
                     # only learner-side rows are fed to the group critic.
-                    frame[agent] = {
-                        "ship": int(row["ship"]),
-                        "binding_revision": int(row["binding_revision"]),
-                        "team": team,
-                    }
+                    source_slot = 0
+                    source_row = 0
+                    compact_opponent = 1
                     if stats is not None:
                         stats["compact_opponent_decisions"] = (
                             stats.get("compact_opponent_decisions", 0) + 1
                         )
+                frames[key].extend((
+                    tick, agent, source_slot, source_row,
+                    int(row["ship"]), int(row["binding_revision"]), team,
+                    compact_opponent,
+                ))
                 queued_decisions += 1
 
         if stats is not None:
@@ -888,7 +957,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     for key, terminal in terminals.items():
         if key in completed or key in frames:
             continue
-        frames[key] = {}
+        frames[key] = array("Q")
         context = terminal["evaluation_context"]
         learner_agents_by_episode[key] = {
             int(agent)
@@ -913,7 +982,16 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         original = terminals[key]["evaluation_context"]["group_agents_by_team"]
         members = {int(agent) for agents in original.values() for agent in agents}
         observed = {}
-        for frame in [*frames[key].values(), *boundaries.get(key, {}).values()]:
+        records = frames[key]
+        if len(records) % decision_record_width:
+            raise ValueError("truncated in-flight policy decision index")
+        for offset in range(0, len(records), decision_record_width):
+            agent = records[offset + 1]
+            binding = records[offset + 4], records[offset + 5]
+            if agent in observed and observed[agent] != binding:
+                raise ValueError("policy identity changed before the empty terminal")
+            observed[agent] = binding
+        for frame in boundaries.get(key, {}).values():
             for agent, row in frame.items():
                 binding = int(row["ship"]), int(row["binding_revision"])
                 if agent in observed and observed[agent] != binding:
@@ -933,6 +1011,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 stats["empty_policy_terminal_boundaries"] = (
                     stats.get("empty_policy_terminal_boundaries", 0) + 1
                 )
+    # Preserve the capture order of learner rows within each decision tick
+    # while releasing compact indices as soon as their episode is ready.
     yield from emit_ready()
 
     if len(completed) != selected_terminal_count:
