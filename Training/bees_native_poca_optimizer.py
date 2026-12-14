@@ -1,6 +1,30 @@
 """Native MA-POCA optimizer state and checkpoint contract."""
 
 
+class NativePocaDecayedValue:
+    """Constant or linear POCA schedule owned by the native learner."""
+
+    __slots__ = ("schedule", "initial_value", "min_value", "max_step")
+
+    def __init__(self, schedule, initial_value, min_value, max_step):
+        self.schedule = getattr(schedule, "value", schedule)
+        self.initial_value = initial_value
+        self.min_value = min_value
+        self.max_step = max_step
+
+    def get_value(self, global_step):
+        if self.schedule == "constant":
+            return self.initial_value
+        if self.schedule == "linear":
+            step = min(global_step, self.max_step)
+            return (
+                (self.initial_value - self.min_value)
+                * (1 - float(step) / self.max_step)
+                + self.min_value
+            )
+        raise ValueError(f"unsupported native POCA schedule: {self.schedule}")
+
+
 def create_native_poca_optimizer_type(critic_type, update_impl):
     """Bind the preserved POCA math to the native learner-owned optimizer."""
 
@@ -9,7 +33,6 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
         from mlagents.trainers.torch_entities.components.reward_providers import (
             ExtrinsicRewardProvider, create_reward_provider,
         )
-        from mlagents.trainers.torch_entities.utils import ModelUtils
 
         if settings.behavioral_cloning is not None:
             raise ValueError("native POCA does not support behavioral cloning")
@@ -46,19 +69,19 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
         self.optimizer = torch.optim.Adam(
             parameters, lr=hyperparameters.learning_rate,
         )
-        self.decay_learning_rate = ModelUtils.DecayedValue(
+        self.decay_learning_rate = NativePocaDecayedValue(
             hyperparameters.learning_rate_schedule,
             hyperparameters.learning_rate,
             1e-10,
             settings.max_steps,
         )
-        self.decay_epsilon = ModelUtils.DecayedValue(
+        self.decay_epsilon = NativePocaDecayedValue(
             hyperparameters.epsilon_schedule,
             hyperparameters.epsilon,
             0.1,
             settings.max_steps,
         )
-        self.decay_beta = ModelUtils.DecayedValue(
+        self.decay_beta = NativePocaDecayedValue(
             hyperparameters.beta_schedule,
             hyperparameters.beta,
             1e-5,
