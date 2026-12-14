@@ -16,14 +16,17 @@ class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""
 
     def __init__(
-        self, behavior_name, trainer_settings, seed, update_policy,
-        optimizer_type, policy_factory,
+        self, behavior_name, *, max_steps, hyperparameters,
+        sequence_length, checkpoint_interval, seed, update_policy,
+        optimizer_factory, policy_factory,
     ):
         from bees_native_poca_buffer import NativePocaBuffer
 
         self.brain_name = behavior_name
-        self.trainer_settings = trainer_settings
-        self.hyperparameters = trainer_settings.hyperparameters
+        self.max_steps = max_steps
+        self.hyperparameters = hyperparameters
+        self.sequence_length = sequence_length
+        self.checkpoint_interval = checkpoint_interval
         self.seed = seed
         self.is_training = True
         self.policy = None
@@ -36,7 +39,7 @@ class NativePocaRound:
         self.policies = {}
         self._step = 0
         self._update_policy_impl = update_policy
-        self._optimizer_type = optimizer_type
+        self._optimizer_factory = optimizer_factory
         self._policy_factory = policy_factory
         self._stats_reporter = _RoundStatistics()
         self.stats_reporter = self._stats_reporter
@@ -45,20 +48,19 @@ class NativePocaRound:
         return self._policy_factory(
             self.seed,
             behavior_spec,
-            self.trainer_settings.network_settings,
         )
 
     def add_policy(self, parsed_behavior_id, policy):
         self.policy = policy
         self.policies[parsed_behavior_id.behavior_id] = policy
-        self.optimizer = self._optimizer_type(policy, self.trainer_settings)
+        self.optimizer = self._optimizer_factory(policy)
         for name in self.optimizer.reward_signals:
             self.collected_rewards[name] = defaultdict(float)
         self._step = policy.get_current_step()
 
     @property
     def should_still_train(self):
-        return self.is_training and self._step <= self.trainer_settings.max_steps
+        return self.is_training and self._step <= self.max_steps
 
     def record_trajectory(self, trajectory):
         steps = trajectory.step_count
@@ -72,16 +74,14 @@ class NativePocaRound:
     def _append_to_update_buffer(self, trajectory_buffer):
         if not self.should_still_train:
             return
-        memory = self.trainer_settings.network_settings.memory
-        if memory is None:
+        if self.sequence_length is None:
             fields = trajectory_buffer.keys()
             if not trajectory_buffer.check_length(fields):
                 raise ValueError("native POCA trajectory fields have unequal lengths")
             self.update_buffer.append_buffer(trajectory_buffer, fields)
             return
-        sequence_length = memory.sequence_length
         trajectory_buffer.resequence_and_append(
-            self.update_buffer, training_length=sequence_length,
+            self.update_buffer, training_length=self.sequence_length,
         )
 
     def _clear_update_buffer(self):

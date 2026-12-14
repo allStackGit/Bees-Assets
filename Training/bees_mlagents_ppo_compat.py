@@ -7137,7 +7137,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             next_save = trainer._next_save_step
             if next_save == 0:
                 next_save = trainer._get_next_interval_step(
-                    trainer.trainer_settings.checkpoint_interval
+                    trainer.checkpoint_interval
                 )
             candidates = [
                 step

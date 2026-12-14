@@ -2032,19 +2032,31 @@ def main():
         args.output.mkdir()
     if learner_workers > 1:
         torch.distributed.barrier()
-    def policy_factory(seed, behavior_spec, network_settings):
+    def policy_factory(seed, behavior_spec):
         return TorchPolicy(
             seed,
             behavior_spec,
-            network_settings,
+            settings.network_settings,
             SimpleActor,
             {"conditional_sigma": False, "tanh_squash": False},
         )
 
+    optimizer_type = native_poca_optimizer_type()
+
+    def optimizer_factory(policy):
+        return optimizer_type(policy, settings)
+
+    memory = settings.network_settings.memory
     trainer = NativePocaRound(
-        behavior.brain_name, settings, learner_seed, native_poca_update_policy,
-        native_poca_optimizer_type(),
-        policy_factory,
+        behavior.brain_name,
+        max_steps=settings.max_steps,
+        hyperparameters=settings.hyperparameters,
+        sequence_length=None if memory is None else memory.sequence_length,
+        checkpoint_interval=settings.checkpoint_interval,
+        seed=learner_seed,
+        update_policy=native_poca_update_policy,
+        optimizer_factory=optimizer_factory,
+        policy_factory=policy_factory,
     )
     policy = trainer.create_policy(behavior, mlagents_behavior_spec())
     for name, module in policy.get_modules().items():
