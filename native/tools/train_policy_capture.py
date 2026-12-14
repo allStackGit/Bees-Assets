@@ -2296,6 +2296,9 @@ def main(argv=None):
     controller_return_mean = controller_returns.mean
     controller_return_min = controller_returns.minimum
     controller_return_max = controller_returns.maximum
+    group_returns = trainer.group_returns_since_policy_update
+    if not group_returns.all_finite:
+        raise ValueError("native learner produced a non-finite group return")
     with OptimizerResourceSampler(torch, device) as resources:
         update_started = time.perf_counter()
         update_cpu_started = time.process_time()
@@ -2644,6 +2647,10 @@ def main(argv=None):
         "learner_controller_environment_return_mean": controller_return_mean,
         "learner_controller_environment_return_min": controller_return_min,
         "learner_controller_environment_return_max": controller_return_max,
+        "learner_group_cumulative_reward_count": group_returns.count,
+        "learner_group_cumulative_reward_mean": group_returns.mean,
+        "learner_group_cumulative_reward_min": group_returns.minimum,
+        "learner_group_cumulative_reward_max": group_returns.maximum,
         "opponent_steps": opponent_steps,
         "capture_policy_decisions_by_slot": capture_stats.get("policy_decisions_by_slot", {}),
         "capture_peak_inflight_decisions": capture_stats.get("peak_inflight_decisions", 0),

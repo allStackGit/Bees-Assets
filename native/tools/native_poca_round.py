@@ -278,6 +278,7 @@ class NativePocaRound:
         self.collected_rewards = {"environment": defaultdict(float)}
         self.collected_group_rewards = defaultdict(float)
         self.cumulative_returns_since_policy_update = NativeEpisodeReturnSummary()
+        self.group_returns_since_policy_update = NativeEpisodeReturnSummary()
         self.reward_buffer = deque(maxlen=100)
         self._step = 0
         self._update_policy_impl = update_policy
@@ -347,6 +348,7 @@ class NativePocaRound:
         }
         self.collected_group_rewards.clear()
         self.cumulative_returns_since_policy_update.clear()
+        self.group_returns_since_policy_update.clear()
         self.reward_buffer.clear()
         self._step = self.policy.get_current_step()
         self.is_training = True
@@ -519,6 +521,10 @@ class NativePocaRound:
 
         if trajectory.done_reached:
             self.complete_episode(agent_id)
+            if trajectory.all_group_dones_reached:
+                self.group_returns_since_policy_update.append(
+                    self.collected_group_rewards.get(agent_id, 0.0)
+                )
             self.collected_group_rewards.pop(agent_id, None)
 
     def update(self):
