@@ -7944,13 +7944,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # Keep the source buffer in place in both the tensor-cache
                 # and fallback paths. The same permutation drives minibatch
                 # selection, avoiding a full-field Python-list reorder when
-                # tensor caching is unavailable. Compose fallback permutations
-                # so its epoch ordering remains identical to the old in-place
-                # field shuffle behavior.
+                # tensor caching is unavailable.
                 if tensor_cache is None:
-                    permutation = np.arange(buffer_length, dtype=np.int64)
-                    np.random.shuffle(permutation)
-                    fallback_order = fallback_order[permutation]
+                    np.random.shuffle(fallback_order)
                     epoch_order = fallback_order
                 else:
                     epoch_order = np.arange(buffer_length, dtype=np.int64)
