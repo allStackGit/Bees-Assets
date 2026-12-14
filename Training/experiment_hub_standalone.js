@@ -10,7 +10,6 @@ const http=require('node:http');
 const path=require('node:path');
 const {spawn,spawnSync,execFile}=require('node:child_process');
 const {promisify}=require('node:util');
-const gzip=promisify(require('node:zlib').gzip);
 const {ExperimentHub}=require('./experiment_hub_core');
 const {JobExporter}=require('./experiment_hub_job_export');
 const {curriculumOpponentControl}=require('./experiment_hub_curriculum_opponents');
@@ -267,38 +266,6 @@ function json(res,status,data) {
         'Content-Length':bytes.length,
         'Cache-Control':'no-store',
         'X-Content-Type-Options':'nosniff',
-    });
-    res.end(bytes);
-}
-// Native comparison data contains many repeated metric names and units.
-// Compress the selected-run response off the coordinator event loop. Keep
-// the ordinary JSON API contract, including clients without gzip support.
-async function comparisonJson(req,res,status,data) {
-    let bytes=Buffer.from(JSON.stringify(data));
-    const acceptsGzip=String(req.headers['accept-encoding']||'').split(',').some(item=>{
-        const [encoding,...parameters]=item.trim().toLowerCase().split(';');
-        return encoding.trim()==='gzip'&&
-            !parameters.some(parameter=>/^\s*q\s*=\s*0(?:\.0*)?\s*$/.test(parameter));
-    });
-    let compressed=false;
-    if(acceptsGzip&&bytes.length>=256*1024) {
-        try {
-            const packed=await gzip(bytes,{level:1});
-            if(packed.length<bytes.length) {
-                bytes=packed;
-                compressed=true;
-            }
-        }catch {
-            // Compression is only a transport optimization.
-        }
-    }
-    if(res.destroyed)return;
-    res.writeHead(status,{
-        'Content-Type':'application/json; charset=utf-8',
-        'Content-Length':bytes.length,
-        'Cache-Control':'no-store','Vary':'Accept-Encoding',
-        'X-Content-Type-Options':'nosniff',
-        ...(compressed?{'Content-Encoding':'gzip'}:{}),
     });
     res.end(bytes);
 }
@@ -733,10 +700,6 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
             const value=req.method==='POST'?await readJson(req):null;
             const result=hubRoute(hub,req.method,route,url.searchParams,value,
                 route==='/api/hub/state'?beesBridge.snapshot():null);
-            if(result&&req.method==='GET'&&route==='/api/hub/progress'&&
-                url.searchParams.get('scope')==='selected'&&
-                ['bees_native','bees_rollout'].includes(url.searchParams.get('project_id')))
-                return await comparisonJson(req,res,result.status,result.data);
             return result
                 ?json(res,result.status,result.data)
                 :json(res,404,{error:'Unknown Hub API route.'});
