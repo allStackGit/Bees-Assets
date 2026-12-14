@@ -2096,6 +2096,12 @@ function approvedTinyBrainsProfiles(machines) {
     opponentSelect.prepend(new Option('Network 2 · Same as network 1','same'));
     opponentSelect.value='same';
     opponentSelect.hidden=true;
+    const actionModeSelect=document.createElement('select');
+    actionModeSelect.setAttribute('aria-label','Observe action mode');
+    actionModeSelect.title='Stochastic samples policy actions as live training does; deterministic uses evaluation actions.';
+    actionModeSelect.append(new Option('Stochastic actions','stochastic'),
+        new Option('Deterministic actions','deterministic'));
+    networkControls.append(actionModeSelect);
     let checkpoints=new Map(),checkpointCheckedAt=0,checkpointLoading=false,desktopBusy=false;
     // A continuation copies identical boundary records into its own archive.
     // Keep the selected model stable while updating the owning job ID.
@@ -2150,11 +2156,12 @@ function approvedTinyBrainsProfiles(machines) {
                     desktopMessage.textContent='Selected checkpoint is unavailable. Choose another checkpoint.';
                     return;
                 }
+                body.action_mode=actionModeSelect.value;
                 if(checkpoint)body.checkpoint=checkpoint;
                 if(opponent!=='same')body.opponent_checkpoint=opponentCheckpoint;
             }
             desktopBusy=true;
-            selections.forEach(select=>select.disabled=true);
+            [...selections,actionModeSelect].forEach(select=>select.disabled=true);
             desktopButtons.forEach(item=>item.disabled=true);
             desktopMessage.textContent='Opening local terminal…';
             try {
@@ -2170,7 +2177,7 @@ function approvedTinyBrainsProfiles(machines) {
                 desktopMessage.textContent=String(error.message||error);
             }finally{
                 desktopBusy=false;
-                selections.forEach(select=>select.disabled=false);
+                [...selections,actionModeSelect].forEach(select=>select.disabled=false);
                 desktopButtons.forEach(item=>item.disabled=false);
             }
         });
@@ -2178,7 +2185,7 @@ function approvedTinyBrainsProfiles(machines) {
         desktopControls.append(button);
     }
     desktopButton('Observe','observe',
-        'Watch two selected networks compete in Unity. Network 1 determines the environment; the teams alternate Bee/Human sides. CPU inference; no training experience is submitted.');
+        'Watch two selected networks compete in Unity. Latest requests the current learner model. Network 1 determines the environment; the teams alternate Bee/Human sides. CPU inference; no training experience is submitted.');
     desktopControls.append(networkControls);
     desktopButton('Pull and rebuild','rebuild',
         'Fetch the approved Bees source, build and install a Linux Unity worker release. The Hub adopts releases at its safe idle boundary.',

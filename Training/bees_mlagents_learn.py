@@ -1908,15 +1908,30 @@ def _handle_model_snapshot_request(trainer, request_path: Path, response_path: P
             )
 
         step = int(trainer.get_step)
-        model_root = Path(str(trainer.model_saver.model_path)).expanduser().resolve()
-        model_root.mkdir(parents=True, exist_ok=True)
-        output_base = model_root / (
-            f"diagnostic-{trainer.brain_name}-{step}-{request_id[:12]}"
-        )
-        trainer.model_saver.export(str(output_base), trainer.brain_name)
-        model_path = output_base.with_suffix(".onnx")
-        if not model_path.is_file():
-            raise RuntimeError(f"model exporter did not create {model_path}")
+        if request.get("purpose") == "observe":
+            # Keep a single replaceable observation artifact outside recovery
+            # checkpoints and evaluation queues. Publish only a complete export.
+            from hashlib import sha256
+            model_path = response_path.parent / "model.onnx"
+            with tempfile.TemporaryDirectory(prefix=".observe-", dir=model_path.parent) as scratch:
+                staged = Path(scratch) / "model.onnx"
+                trainer.model_saver.export(str(staged.with_suffix("")), trainer.brain_name)
+                if not staged.is_file() or staged.stat().st_size == 0:
+                    raise RuntimeError("Observation exporter did not create a model")
+                digest = sha256(staged.read_bytes()).hexdigest()
+                os.replace(staged, model_path)
+            observation_identity = {"model_sha256": digest}
+        else:
+            model_root = Path(str(trainer.model_saver.model_path)).expanduser().resolve()
+            model_root.mkdir(parents=True, exist_ok=True)
+            output_base = model_root / (
+                f"diagnostic-{trainer.brain_name}-{step}-{request_id[:12]}"
+            )
+            trainer.model_saver.export(str(output_base), trainer.brain_name)
+            model_path = output_base.with_suffix(".onnx")
+            if not model_path.is_file():
+                raise RuntimeError(f"model exporter did not create {model_path}")
+            observation_identity = {}
 
         _atomic_json(
             response_path,
@@ -1927,6 +1942,7 @@ def _handle_model_snapshot_request(trainer, request_path: Path, response_path: P
                 "run_id": os.environ.get("BEES_TRAINING_RUN_ID", ""),
                 "step": step,
                 "model_path": str(model_path),
+                **observation_identity,
                 "completed_unix_seconds": time.time(),
             },
         )

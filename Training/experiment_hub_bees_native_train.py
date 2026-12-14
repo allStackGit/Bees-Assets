@@ -2052,6 +2052,12 @@ def main():
         child_env.pop("ROCPROFILER_REGISTER_LIBRARY", None)
         child_env.setdefault("ROCPROFILER_SET_ROCPROFILER_REGISTER_LIBRARY", "0")
     child_env["BEES_NATIVE_CHECKPOINT_STORAGE"] = "1"
+    # The desktop requests an export only when Observe Latest is opened.
+    observe_root = root / "observe"
+    observe_root.mkdir(mode=0o700, exist_ok=True)
+    child_env["BEES_TRAINING_MODEL_SNAPSHOT_REQUEST_FILE"] = str(observe_root / "request.json")
+    child_env["BEES_TRAINING_MODEL_SNAPSHOT_RESPONSE_FILE"] = str(observe_root / "response.json")
+    child_env["BEES_TRAINING_RUN_ID"] = job["lineage_root_id"]
     child_env.pop('BEES_WAN_TAILNET_BIND', None)
     if native_wan and job.get('wan_tailnet_host'):
         child_env['BEES_WAN_TAILNET_BIND'] = job['wan_tailnet_host']

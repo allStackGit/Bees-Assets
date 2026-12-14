@@ -491,6 +491,7 @@ function validBeesDesktopRequest(operation,body) {
     if(operation==='rebuild')return keys.length===1;
     return operation==='observe'&&keys.every(key=>
         key==='confirm_action'||
+        (key==='action_mode'&&['stochastic','deterministic'].includes(body.action_mode))||
         (key==='checkpoint'&&validObserveCheckpoint(body.checkpoint))||
         (key==='opponent_checkpoint'&&(body.opponent_checkpoint===null||
             validObserveCheckpoint(body.opponent_checkpoint))));
@@ -517,7 +518,7 @@ function launchBeesDesktop(operation,body,releases) {
     }
     args.push('/usr/bin/python3',path.join(__dirname,'experiment_hub_bees_desktop.py'),operation);
     if(operation==='observe') {
-        args.push('--root',beesDesktopRoot());
+        args.push('--root',beesDesktopRoot(),'--action-mode',body.action_mode||'stochastic');
         if(body.checkpoint)args.push('--checkpoint',JSON.stringify(body.checkpoint));
         if(Object.hasOwn(body,'opponent_checkpoint'))
             args.push('--opponent-checkpoint',JSON.stringify(body.opponent_checkpoint));

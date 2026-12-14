@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 
 HOME = Path.home()
 PROJECT = HOME / "ai/projects/bees-unity"
@@ -132,49 +133,84 @@ def historical_snapshot(root, checkpoint):
     return job, row, model
 
 
+def request_live_snapshot(job_root, job):
+    channel = job_root / "observe"
+    if not channel.is_dir() or channel.is_symlink():
+        raise RuntimeError("This run has no live observation channel. Start or resume it with the updated learner; alternatively select a saved stage.")
+    request_path = channel / "request.json"
+    response_path = channel / "response.json"
+    request_id = uuid.uuid4().hex
+    deadline = time.monotonic() + 120
+    # The learner removes a request after publishing its response. Never
+    # overwrite an outstanding request, including one from a closed observer.
+    while request_path.exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The learner has not serviced the previous observation request.")
+        time.sleep(0.25)
+    with tempfile.TemporaryDirectory(prefix=".request-", dir=channel) as scratch:
+        staged = Path(scratch) / "request.json"
+        staged.write_text(json.dumps({"request_id": request_id,
+                                      "run_id": job["lineage_root_id"],
+                                      "purpose": "observe"}), encoding="utf-8")
+        os.link(staged, request_path)
+    print("Requesting the current in-memory learner network...", flush=True)
+    while time.monotonic() < deadline:
+        try:
+            response = json.loads(owned_regular(response_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            time.sleep(0.25)
+            continue
+        if response.get("request_id") != request_id or request_path.exists():
+            time.sleep(0.25)
+            continue
+        if response.get("status") != "succeeded":
+            raise RuntimeError("Live observation export failed: " + str(response.get("error")))
+        if (response.get("run_id") != job["lineage_root_id"] or
+                type(response.get("step")) is not int or response["step"] < 0 or
+                response.get("model_path") != str(channel / "model.onnx") or
+                not re.fullmatch(r"[a-f0-9]{64}", str(response.get("model_sha256", "")))):
+            raise RuntimeError("Invalid live observation model identity.")
+        return response["step"], owned_regular(channel / "model.onnx"), response["model_sha256"]
+    raise RuntimeError("The active learner did not respond to the observation request. No older network was substituted.")
+
+
+def latest_snapshot(job_root, job):
+    receipt_path = job_root / "model.json"
+    if receipt_path.is_file():
+        receipt = json.loads(owned_regular(receipt_path).read_text(encoding="utf-8"))
+        expected = job_root / "results" / job["lineage_root_id"] / "BeesRL1v1.onnx"
+        if (receipt.get("job_id") != job["job_id"] or
+                receipt.get("model") != str(expected) or
+                type(receipt.get("steps_completed")) is not int or receipt["steps_completed"] < 0 or
+                not re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("sha256", "")))):
+            raise RuntimeError("Invalid final model receipt.")
+        return receipt["steps_completed"], owned_regular(expected), receipt["sha256"]
+    return request_live_snapshot(job_root, job)
+
+
 def prepare_snapshot(root, work, checkpoint=None, model_only=False):
     destination = work / "model.onnx"
     if checkpoint is not None:
         job, identity, model = historical_snapshot(root, checkpoint)
         stage, step = identity["completed_stage"], identity["step"]
-        snapshots = [(step, model.parent / "identity.json", identity)]
+        digest = identity["model_sha256"]
     else:
         job_root, job = latest_job(root)
-        progress = json.loads((job_root / "progress.json").read_text())
-        stage = int(progress["metrics"]["curriculum_stage"]["value"])
-        snapshots = []
-        base = job_root / "checkpoint-evaluations"
-        for pattern in ("completed/*/snapshot.json", "queued/*/snapshot.json",
-                        "pending/snapshot.json"):
-            for identity_file in base.glob(pattern):
-                try:
-                    identity = json.loads(identity_file.read_text())
-                    if (type(identity["step"]) is int and identity["step"] >= 0
-                            and re.fullmatch(r"[a-f0-9]{64}", identity["model_sha256"])
-                            and (identity_file.parent / "model.onnx").is_file()):
-                        snapshots.append((identity["step"], identity_file, identity))
-                except (OSError, ValueError, KeyError, TypeError):
-                    continue
+        step, model, digest = latest_snapshot(job_root, job)
+        # Derive the environment from the exported model's own step, not a
+        # separately sampled progress file that can advance during export.
+        stage = max((index for index, row in enumerate(job["curriculum"]["stages"], 1)
+                     if row["start_step"] <= step), default=0)
     if not 1 <= stage <= len(job["curriculum"]["stages"]):
         raise RuntimeError("Selected job has no valid curriculum stage.")
     scenario = job["curriculum"]["stages"][stage - 1]
-    for step, identity_file, identity in sorted(snapshots, key=lambda item: item[0], reverse=True):
-        try:
-            source = identity_file.parent / "model.onnx"
-            if checkpoint is not None:
-                owned_regular(source)
-            shutil.copyfile(source, destination)
-            digest_state = hashlib.sha256()
-            with destination.open("rb") as model:
-                for block in iter(lambda: model.read(1 << 20), b""):
-                    digest_state.update(block)
-            digest = digest_state.hexdigest()
-            if digest == identity["model_sha256"]:
-                break
-        except OSError:
-            continue
-    else:
-        raise RuntimeError("No verified published ONNX checkpoint found for " + job["job_id"])
+    shutil.copyfile(model, destination)
+    with destination.open("rb") as stream:
+        digest_state = hashlib.sha256()
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest_state.update(block)
+    if digest_state.hexdigest() != digest:
+        raise RuntimeError("Observation model failed SHA-256 verification.")
 
     if model_only:
         print("Network 2 checkpoint:", step, "job:", job["job_id"], flush=True)
@@ -227,7 +263,7 @@ def port_available():
 SAME_NETWORK = object()
 
 
-def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK):
+def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK, action_mode="stochastic"):
     require_closed_editor()
     if not os.access(EDITOR, os.X_OK):
         raise RuntimeError("Unity Editor not found: " + str(EDITOR))
@@ -256,7 +292,7 @@ def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK):
                 "-e", "OPENBLAS_NUM_THREADS=1",
                 "-v", f"{runtime}:{runtime}:ro", "-v", f"{work}:{work}:rw",
                 IMAGE, "/opt/bees-venv/bin/python", "-B", str(script), "driver",
-                "--root", str(work)])
+                "--root", str(work), "--action-mode", action_mode])
             # The driver marks readiness after importing and loading both ONNX
             # sessions. Wait until the editor listener actually owns port 5004
             # without opening a connection to its ML-Agents gRPC server.
@@ -298,7 +334,7 @@ def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK):
     print("Observation ended. No training experience was submitted.", flush=True)
 
 
-def drive(work):
+def drive(work, action_mode="stochastic"):
     from bees_continual_evaluate import (
         OnnxPolicy, _import_mlagents, _validate_environment_behaviors,
     )
@@ -309,11 +345,20 @@ def drive(work):
     engine.set_configuration_parameters(time_scale=1.0, capture_frame_rate=0)
     primary = work / "model.onnx"
     opponent = work / "opponent" / "model.onnx"
-    policies = {
-        0: OnnxPolicy(primary, provider="CPUExecutionProvider"),
-        1: OnnxPolicy(opponent if opponent.is_file() else primary,
-                      provider="CPUExecutionProvider"),
-    }
+    def observe_policy(path):
+        # Reuse the pinned evaluation runtime's input preparation, recurrent
+        # state and action validation. ML-Agents exports both action variants.
+        policy = OnnxPolicy(path, provider="CPUExecutionProvider", cpu_threads=1)
+        if action_mode == "stochastic":
+            names = ["continuous_actions", "discrete_actions"]
+            if not set(names).issubset(policy.output_names):
+                raise RuntimeError(f"{path.name} lacks stochastic ONNX outputs; choose deterministic observation.")
+            policy._requested_outputs[:2] = names
+        return policy
+
+    policies = {0: observe_policy(primary),
+                1: observe_policy(opponent if opponent.is_file() else primary)}
+    print("Action mode:", action_mode, flush=True)
     print("Waiting for Unity Editor...", flush=True)
     (work / "ready").touch()
     env = UnityEnvironment(file_name=None, worker_id=0, no_graphics=False,
@@ -411,6 +456,7 @@ def main():
     parser.add_argument("--branch")
     parser.add_argument("--checkpoint", type=json.loads)
     parser.add_argument("--opponent-checkpoint", type=json.loads, default=SAME_NETWORK)
+    parser.add_argument("--action-mode", choices=("stochastic", "deterministic"), default="stochastic")
     parser.add_argument("--node", default="node")
     args = parser.parse_args()
     if args.operation == "rebuild":
@@ -420,11 +466,11 @@ def main():
     elif args.root is None or not args.root.is_absolute():
         parser.error("observation requires an absolute root")
     elif args.operation == "observe":
-        observer(args.root, args.checkpoint, args.opponent_checkpoint)
+        observer(args.root, args.checkpoint, args.opponent_checkpoint, args.action_mode)
     elif args.operation == "list-checkpoints":
         print(json.dumps({"checkpoints": observation_checkpoints(args.root)}))
     else:
-        drive(args.root)
+        drive(args.root, args.action_mode)
 
 
 if __name__ == "__main__":
