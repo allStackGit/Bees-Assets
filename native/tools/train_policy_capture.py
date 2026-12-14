@@ -8,6 +8,7 @@ import hashlib
 from itertools import chain, pairwise
 import json
 import os
+import random
 import re
 import shutil
 import struct
@@ -2006,6 +2007,16 @@ def main():
         source.seek(0)
         if stream_sha256(source) != input_sha:
             raise ValueError("optimizer input checkpoint changed while loading")
+    # This one-shot learner restarts between native rounds. Key its global
+    # sampling streams to the verified checkpoint so a retry is reproducible
+    # while a successor checkpoint receives a fresh minibatch permutation
+    # stream. ML-Agents' Policy.seed field alone does not seed these globals.
+    learner_seed = int(input_sha[:16], 16)
+    random.seed(learner_seed)
+    np.random.seed(learner_seed & 0xffffffff)
+    torch.manual_seed(learner_seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(learner_seed)
     partitions = defaultdict(list)
     for receipt, digest in bundles:
         inputs.extend(
@@ -2031,7 +2042,7 @@ def main():
         )
 
     trainer = NativePocaRound(
-        behavior.brain_name, settings, 0, native_poca_update_policy,
+        behavior.brain_name, settings, learner_seed, native_poca_update_policy,
         native_poca_optimizer_type(),
         policy_factory,
     )
