@@ -1283,14 +1283,14 @@ def _normalize_poca_advantages(
         scratch = np.empty_like(advantages, dtype=np.float32)
         np.multiply(weights, advantages, out=scratch)
         mean = float(np.sum(scratch) / weight_sum)
-        centered = advantages - mean
+        np.subtract(advantages, mean, out=advantages)
         # Preserve NumPy's left-to-right float32 products while reusing one
         # scratch row set instead of allocating both variance intermediates.
-        np.multiply(weights, centered, out=scratch)
-        np.multiply(scratch, centered, out=scratch)
+        np.multiply(weights, advantages, out=scratch)
+        np.multiply(scratch, advantages, out=scratch)
         variance = float(np.sum(scratch) / weight_sum)
-        centered /= math.sqrt(max(0.0, variance)) + 1e-10
-        normalized = centered
+        advantages /= math.sqrt(max(0.0, variance)) + 1e-10
+        normalized = advantages
 
     if cached_advantages is None:
         batch[BufferKey.ADVANTAGES].set(normalized)
