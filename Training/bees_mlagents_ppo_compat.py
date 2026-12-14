@@ -1124,7 +1124,8 @@ def _normalize_poca_advantages(policy, batch):
         mean = float(np.sum(weights * advantages) / weight_sum)
         centered = advantages - mean
         variance = float(np.sum(weights * centered * centered) / weight_sum)
-        normalized = centered / (math.sqrt(max(0.0, variance)) + 1e-10)
+        centered /= math.sqrt(max(0.0, variance)) + 1e-10
+        normalized = centered
 
     batch[BufferKey.ADVANTAGES].set(normalized)
     return normalized
