@@ -161,6 +161,36 @@ class NativePocaSettings:
         )
 
 
+class NativeEpisodeReturnSummary:
+    """Bounded statistics for completed episode returns in one capture."""
+
+    __slots__ = ("count", "total", "minimum", "maximum", "all_finite")
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.count = 0
+        self.total = 0.0
+        self.minimum = None
+        self.maximum = None
+        self.all_finite = True
+
+    def append(self, value):
+        value = float(value)
+        self.count += 1
+        if not isfinite(value):
+            self.all_finite = False
+            return
+        self.total += value
+        self.minimum = value if self.minimum is None else min(self.minimum, value)
+        self.maximum = value if self.maximum is None else max(self.maximum, value)
+
+    @property
+    def mean(self):
+        return self.total / self.count if self.count else None
+
+
 class NativePocaPolicy:
     """Native owner of the actor contract required by the POCA optimizer."""
 
@@ -247,7 +277,7 @@ class NativePocaRound:
         self.update_buffer = NativePocaBuffer(capacity=self.update_buffer_capacity)
         self.collected_rewards = {"environment": defaultdict(float)}
         self.collected_group_rewards = defaultdict(float)
-        self.cumulative_returns_since_policy_update = []
+        self.cumulative_returns_since_policy_update = NativeEpisodeReturnSummary()
         self.reward_buffer = deque(maxlen=100)
         self._step = 0
         self._update_policy_impl = update_policy

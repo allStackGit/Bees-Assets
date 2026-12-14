@@ -2289,22 +2289,13 @@ def main(argv=None):
         )
     processing_wall_seconds = time.perf_counter() - processing_started
     processing_cpu_seconds = time.process_time() - processing_cpu_started
-    controller_returns = np.asarray(
-        trainer.cumulative_returns_since_policy_update,
-        dtype=np.float64,
-    )
-    if not np.isfinite(controller_returns).all():
+    controller_returns = trainer.cumulative_returns_since_policy_update
+    if not controller_returns.all_finite:
         raise ValueError("native learner produced a non-finite environment return")
-    controller_return_count = int(controller_returns.size)
-    controller_return_mean = (
-        float(controller_returns.mean()) if controller_return_count else None
-    )
-    controller_return_min = (
-        float(controller_returns.min()) if controller_return_count else None
-    )
-    controller_return_max = (
-        float(controller_returns.max()) if controller_return_count else None
-    )
+    controller_return_count = controller_returns.count
+    controller_return_mean = controller_returns.mean
+    controller_return_min = controller_returns.minimum
+    controller_return_max = controller_returns.maximum
     with OptimizerResourceSampler(torch, device) as resources:
         update_started = time.perf_counter()
         update_cpu_started = time.process_time()
