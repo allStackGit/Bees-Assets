@@ -334,6 +334,8 @@ class NativePocaPreallocatedField:
             self._length = end
 
     def set(self, values):
+        if len(values) > self._capacity:
+            raise OverflowError("native POCA preallocated field capacity exceeded")
         self.clear()
         self.extend(values)
 
