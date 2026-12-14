@@ -286,16 +286,15 @@ where
             }
             counts.serialized_for_stage_ids =
                 !serialized_worlds.is_empty() && workers.get() > 1;
-            let report = simulation.step_selected_worlds_partitioned(
+            let report = simulation.step_selected_worlds_partitioned_summary(
                 per_world_actions, active_worlds, workers, serialized_worlds,
             ).map_err(NativeBatchedStepError::ParallelPlan)?;
             counts.worlds_stepped = report.worlds_stepped;
             counts.serialized_stage_arenas = report.serialized_arenas;
             counts.parallel_physics_workers = report.parallel_workers;
             counts.parallel_physics_direct_dispatch = report.direct_dispatch;
-            counts.parallel_physics_worker_nanos = report.worker_loads.iter()
-                .map(|load| load.wall_elapsed.as_nanos())
-                .sum();
+            counts.parallel_physics_worker_nanos =
+                report.worker_wall_elapsed.as_nanos();
             if !report.failed_worlds.is_empty() {
                 return Err(NativeBatchedStepError::ParallelStep {
                     worlds_stepped: report.worlds_stepped,

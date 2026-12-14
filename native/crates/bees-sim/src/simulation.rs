@@ -513,7 +513,11 @@ impl<E> Default for ParallelWindow<E> {
 pub struct ParallelSelectedStep<E> {
     pub worlds_stepped: usize,
     pub failed_worlds: Vec<(usize, StepError<E>)>,
+    /// Populated by detailed APIs; empty in the aggregate-only hot path.
     pub worker_loads: Vec<ParallelWorkerMeasurements>,
+    /// Sum of worker wall durations, including overlap. Hot rollout callers
+    /// can aggregate this without retaining a per-worker vector each tick.
+    pub worker_wall_elapsed: Duration,
     /// Number of parallel CPU workers (not including the source-ordered
     /// Stage-identity lane). One denotes serial execution.
     pub parallel_workers: usize,
@@ -797,6 +801,43 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         R: Sync,
         R::Error: Send,
     {
+        self.step_selected_worlds_partitioned_with_summary(
+            actions, active_worlds, worker_count, serialized_indices, false,
+        )
+    }
+
+    /// Summary variant for per-tick rollout loops that consume only aggregate
+    /// worker time. It avoids building the diagnostic per-worker result vector.
+    pub fn step_selected_worlds_partitioned_summary(
+        &mut self,
+        actions: &[Vec<Decision>],
+        active_worlds: &[bool],
+        worker_count: NonZeroUsize,
+        serialized_indices: &[usize],
+    ) -> Result<ParallelSelectedStep<R::Error>, &'static str>
+    where
+        S: Send,
+        R: Sync,
+        R::Error: Send,
+    {
+        self.step_selected_worlds_partitioned_with_summary(
+            actions, active_worlds, worker_count, serialized_indices, true,
+        )
+    }
+
+    fn step_selected_worlds_partitioned_with_summary(
+        &mut self,
+        actions: &[Vec<Decision>],
+        active_worlds: &[bool],
+        worker_count: NonZeroUsize,
+        serialized_indices: &[usize],
+        aggregate_only: bool,
+    ) -> Result<ParallelSelectedStep<R::Error>, &'static str>
+    where
+        S: Send,
+        R: Sync,
+        R::Error: Send,
+    {
         if actions.len() != self.worlds.len() ||
             active_worlds.len() != self.worlds.len() {
             return Err("parallel action count must match registered worlds");
@@ -810,6 +851,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             worlds_stepped: 0,
             failed_worlds: Vec::new(),
             worker_loads: Vec::new(),
+            worker_wall_elapsed: Duration::ZERO,
             parallel_workers: 0,
             direct_dispatch: false,
             serialized_arenas: 0,
@@ -854,9 +896,13 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             }
             report.worlds_stepped = measurements.ticks as usize;
             report.parallel_workers = 1;
-            report.worker_loads.push(ParallelWorkerMeasurements::from_report(
-                arenas, &measurements, started.elapsed(),
-            ));
+            let worker_elapsed = started.elapsed();
+            report.worker_wall_elapsed += worker_elapsed;
+            if !aggregate_only {
+                report.worker_loads.push(ParallelWorkerMeasurements::from_report(
+                    arenas, &measurements, worker_elapsed,
+                ));
+            }
             self.measurements.merge(&measurements);
             return Ok(report);
         }
@@ -880,9 +926,13 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 }
             }
             report.worlds_stepped += measurements.ticks as usize;
-            report.worker_loads.push(ParallelWorkerMeasurements::from_report(
-                report.serialized_arenas, &measurements, started.elapsed(),
-            ));
+            let worker_elapsed = started.elapsed();
+            report.worker_wall_elapsed += worker_elapsed;
+            if !aggregate_only {
+                report.worker_loads.push(ParallelWorkerMeasurements::from_report(
+                    report.serialized_arenas, &measurements, worker_elapsed,
+                ));
+            }
             self.measurements.merge(&measurements);
             if !report.failed_worlds.is_empty() {
                 // No unsafe resumption of a partially failed batch.
@@ -967,9 +1017,12 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             report.parallel_workers += 1;
             report.direct_dispatch &= *arenas == 1;
             report.worlds_stepped += measurements.ticks as usize;
-            report.worker_loads.push(ParallelWorkerMeasurements::from_report(
-                *arenas, measurements, *elapsed,
-            ));
+            report.worker_wall_elapsed += *elapsed;
+            if !aggregate_only {
+                report.worker_loads.push(ParallelWorkerMeasurements::from_report(
+                    *arenas, measurements, *elapsed,
+                ));
+            }
             self.measurements.merge(measurements);
         }
         report.failed_worlds.sort_unstable_by_key(|(index, _)| *index);
