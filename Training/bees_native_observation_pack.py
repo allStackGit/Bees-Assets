@@ -30,10 +30,10 @@ static uint32_t bits(const float *p) {
     return u;
 }
 
-/* The Linux early-release action ABI: validate every boundary before
- * writing any row, then release each disjoint behavior only after all
- * copies are complete.  No Python/GIL work between individual rows. */
-int publish_packed_actions(const float *rows, int64_t count,
+/* Copy the common packed action ABI on both platforms. Only explicitly
+ * authorized Linux boundaries publish release markers; ordinary collector
+ * completions use the same copies without touching the release header. */
+int publish_mapped_actions(const float *rows, int64_t count,
                            const uint64_t *jobs, int64_t njobs,
                            int64_t capacity, int64_t columns,
                            int64_t header_bytes, int64_t checked_columns) {
@@ -42,18 +42,21 @@ int publish_packed_actions(const float *rows, int64_t count,
     const int64_t row_bytes=columns*sizeof(float);
     int64_t cursor=0;
     for (int64_t j=0;j<njobs;++j) {
-        const uint64_t *job=jobs+6*j;
+        const uint64_t *job=jobs+7*j;
         const uint8_t *header=(const uint8_t *)(uintptr_t)job[0];
-        uint64_t first=job[1], start=job[2], n=job[3], epoch, sequence;
-        uint32_t population, armed;
+        uint64_t first=job[1], start=job[2], n=job[3];
         if (!header || !n || first>=(uint64_t)capacity || n>(uint64_t)capacity-first ||
             start!=(uint64_t)cursor || n>(uint64_t)(count-cursor)) return 0;
-        memcpy(&epoch,header,8);
-        memcpy(&sequence,header+8,8);
-        memcpy(&population,header+16,4);
-        memcpy(&armed,header+20,4);
-        if (!armed || epoch!=job[4] || sequence!=job[5] ||
-            population>capacity || first+n>population) return 0;
+        if (job[6]) {
+            uint64_t epoch, sequence;
+            uint32_t population, armed;
+            memcpy(&epoch,header,8);
+            memcpy(&sequence,header+8,8);
+            memcpy(&population,header+16,4);
+            memcpy(&armed,header+20,4);
+            if (!armed || epoch!=job[4] || sequence!=job[5] ||
+                population>(uint64_t)capacity || first+n>population) return 0;
+        }
         cursor+=(int64_t)n;
     }
     if (cursor!=count || count<=0) return 0;
@@ -62,13 +65,14 @@ int publish_packed_actions(const float *rows, int64_t count,
             if ((bits(rows+r*columns+c)&UINT32_C(0x7f800000))==
                  UINT32_C(0x7f800000)) return -1;
     for (int64_t j=0;j<njobs;++j) {
-        const uint64_t *job=jobs+6*j;
+        const uint64_t *job=jobs+7*j;
         uint8_t *header=(uint8_t *)(uintptr_t)job[0];
         memcpy(header+header_bytes+job[1]*row_bytes,
                rows+job[2]*columns,(size_t)job[3]*row_bytes);
     }
     for (int64_t j=0;j<njobs;++j) {
-        const uint64_t *job=jobs+6*j;
+        const uint64_t *job=jobs+7*j;
+        if (!job[6]) continue;
         uint8_t *header=(uint8_t *)(uintptr_t)job[0];
         uint64_t *marker=(uint64_t *)(header+header_bytes+
                             capacity*row_bytes+job[1]*8);
@@ -811,10 +815,10 @@ def _library():
                 native = ct.CDLL(str(library))
         else:
             return None
-        if hasattr(native,"publish_packed_actions"):
-            native.publish_packed_actions.argtypes=[_PTR,_I64,_PTR,_I64,
+        if hasattr(native,"publish_mapped_actions"):
+            native.publish_mapped_actions.argtypes=[_PTR,_I64,_PTR,_I64,
                                                     _I64,_I64,_I64,_I64]
-            native.publish_packed_actions.restype=_INT
+            native.publish_mapped_actions.restype=_INT
         native.scan.argtypes=[_PTR,_I64,_I64,_PTR,_INT,_PTR,_PTR]
         native.scan.restype=None
         native.pack.argtypes=[_PTR,_I64,_I64,_I64,_PTR,_INT,_PTR,_PTR,_PTR,_PTR,
@@ -874,15 +878,18 @@ def available():
     return _library() is not None
 
 
-def publish_packed_actions(rows,jobs,capacity,header_bytes,checked_columns):
-    """Copy and release a complete, already resolved mapped action cohort."""
-    native=_library()
-    publish=getattr(native,"publish_packed_actions",None)
+def mapped_actions_available():
+    return getattr(_library(),"publish_mapped_actions",None) is not None
+
+
+def publish_mapped_actions(rows,jobs,capacity,header_bytes,checked_columns):
+    """Copy a complete mapped cohort, releasing only authorized boundaries."""
+    publish=getattr(_library(),"publish_mapped_actions",None)
     if publish is None:
-        return False
+        raise RuntimeError("Native mapped action publication is unavailable.")
     if (rows.dtype!=np.float32 or rows.ndim!=2
             or not rows.flags.c_contiguous or not rows.flags.aligned
-            or jobs.dtype!=np.uint64 or jobs.ndim!=2 or jobs.shape[1]!=6
+            or jobs.dtype!=np.uint64 or jobs.ndim!=2 or jobs.shape[1]!=7
             or not jobs.flags.c_contiguous or not jobs.flags.aligned):
         raise ValueError("Invalid native packed action cohort.")
     status=publish(rows.ctypes.data,len(rows),jobs.ctypes.data,len(jobs),
@@ -890,8 +897,7 @@ def publish_packed_actions(rows,jobs,capacity,header_bytes,checked_columns):
     if status<0:
         raise RuntimeError("Nonfinite packed arena actions.")
     if status!=1:
-        raise RuntimeError("Early action publication lost boundary ownership.")
-    return True
+        raise RuntimeError("Mapped action publication has invalid range or boundary ownership.")
 
 
 class MappedGraphSources:

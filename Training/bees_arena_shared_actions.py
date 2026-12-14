@@ -904,16 +904,10 @@ class ActionMappings:
     def __init__(self, directory, *, borrow_pool=None):
         self.directory = Path(directory)
         self.mappings = OrderedDict()
-        self.dma = None
-        self.dma_plan_rejections = 0
-        self.dma_unmapped_rejections = 0
-        self.dma_registration_rejections = 0
         self.borrow_pool = borrow_pool
 
     def _evict(self, name):
         memory = self.mappings[name]
-        if self.dma is not None:
-            self.dma.unregister(memory)
         if self.borrow_pool is None:
             memory.close()
         else:
@@ -926,9 +920,7 @@ class ActionMappings:
         # in the LRU until hundreds of replacement players have appeared.
         # Call only on this cache's owning lane, or after preparation drains.
         for name, memory in tuple(self.mappings.items()):
-            if (memory not in protected
-                    and (self.dma is None or not self.dma.busy(memory))
-                    and not memory.path.exists()):
+            if memory not in protected and not memory.path.exists():
                 self._evict(name)
 
     def get(self, name, protected=()):
@@ -946,101 +938,10 @@ class ActionMappings:
         self.mappings[name] = memory
         if len(self.mappings) > 256:
             candidate = next((key for key, item in self.mappings.items()
-                              if key != name and item not in protected
-                              and (self.dma is None or not self.dma.busy(item))), None)
+                              if key != name and item not in protected), None)
             if candidate is not None:
                 self._evict(candidate)
         return memory
-
-    def direct_transfer(self, torch, group):
-        if not getattr(torch.version, "hip", None):
-            return None
-        if self.dma is not None and not self.dma.available:
-            return None
-        # Every row must have a final shared destination. Coalesce adjacent
-        # action ranges and regular arena strides; do not submit one HIP
-        # operation per agent or serialize a highly fragmented cohort.
-        ranges = []
-        base_row = 0
-        for steps, _, _ in group:
-            cursor = 0
-            for name, arena, first, start, end in getattr(steps, "_bees_shared_action_targets", ()):
-                if not 0 <= start < end <= len(steps) or start != cursor:
-                    return None
-                if type(first) is not int or not 0 <= first <= first+end-start <= CAPACITY:
-                    raise ValueError("Invalid direct action destination.")
-                offset = _offset(arena) + SLOT_HEADER + first * ROW_BYTES
-                rows = end-start
-                if ranges:
-                    old_name, old_arena, old_offset, old_start, old_rows = ranges[-1]
-                    if (name == old_name and arena == old_arena
-                            and offset == old_offset+old_rows*ROW_BYTES
-                            and base_row+start == old_start+old_rows):
-                        ranges[-1] = (name, arena, old_offset, old_start, old_rows+rows)
-                    else:
-                        ranges.append((name, arena, offset, base_row+start, rows))
-                else:
-                    ranges.append((name, arena, offset, base_row+start, rows))
-                cursor = end
-            if cursor != len(steps):
-                self.dma_unmapped_rejections += 1
-                return None
-            base_row += len(steps)
-        if not ranges:
-            return None
-        if self.dma is None:
-            self.dma = _HipActionDMA()
-        if not self.dma.available:
-            return None
-        # Copies write disjoint destinations; submission order is not
-        # decision order. Group a player's ranges even if another player's
-        # requests were interleaved in the inference batch. HIP 2D supports
-        # independent source and destination pitches, so a regular stride
-        # through the output matrix needs only one submission as well.
-        ranges.sort(key=lambda row:(row[0],row[3]))
-        plans = []
-        index = 0
-        while index < len(ranges):
-            name, arena, offset, start, rows = ranges[index]
-            width = rows*ROW_BYTES
-            height, pitch, source_pitch = 1, width, width
-            if self.dma.copy_2d is not None and index+1 < len(ranges):
-                nn, na, no, ns, nr = ranges[index+1]
-                stride = no-offset
-                source_stride = (ns-start)*ROW_BYTES
-                if (nn == name and na != arena and nr == rows
-                        and stride >= width and source_stride >= width):
-                    pitch,source_pitch = stride,source_stride
-                    height = 2
-                    while index+height < len(ranges):
-                        nn, _, no, ns, nr = ranges[index+height]
-                        if (nn != name or nr != rows or no != offset+height*pitch
-                                or (ns-start)*ROW_BYTES != height*source_pitch):
-                            break
-                        height += 1
-            plans.append((name, offset, start, width, height, pitch,source_pitch))
-            if len(plans) > self.dma.MAX_COPY_SUBMISSIONS:
-                self.dma_plan_rejections += 1
-                return None
-            index += height
-        # Opening another mapping may evict a previous one. Protect every
-        # destination until prepare has acquired the registration leases.
-        memories = {}
-        destinations = []
-        for name, offset, start, width, height, pitch,source_pitch in plans:
-            memory = memories.get(name)
-            if memory is None:
-                memory = self.get(name, protected=memories.values())
-                memories[name] = memory
-            arena_count = struct.unpack_from("<I", memory.mapping, 4)[0]
-            last = offset+(height-1)*pitch
-            if not 1 <= arena_count <= MAX_ARENAS or last >= _offset(arena_count-1)+SLOT_BYTES:
-                raise ValueError("Invalid direct action arena.")
-            destinations.append((memory, offset, start, width, height, pitch,source_pitch))
-        transfer = self.dma.prepare(destinations, base_row)
-        if transfer is None:
-            self.dma_registration_rejections += 1
-        return transfer
 
     def write(self, steps, continuous, discrete):
         targets = getattr(steps, "_bees_shared_action_targets", ())
@@ -1064,34 +965,30 @@ class ActionMappings:
         return complete and cursor == len(rows)
 
     def publish_packed_cohort(self,group,rows,scratch,target_count,changed):
-        """Native copy and release for fully mapped, early-authorized cohorts."""
-        from bees_native_observation_pack import available,publish_packed_actions
-        if (not target_count or not available() or rows.dtype!=np.float32
+        """Copy all mapped rows; release only explicitly authorized arenas."""
+        from bees_native_observation_pack import publish_mapped_actions
+        if (not target_count or rows.dtype!=np.float32
                 or rows.ndim!=2 or rows.shape[1]!=PACKED_WIDTH
                 or not rows.flags.c_contiguous or not rows.flags.aligned):
-            return False
-        # The native path is only for exact, complete early authorization.
-        # Mixed/legacy ranges retain the existing per-request path.
+            raise ValueError("Invalid packed action cohort.")
         jobs=scratch.get("delivery_jobs")
-        if jobs is None or len(jobs)<target_count:
+        if jobs is None or len(jobs)<target_count or jobs.shape[1]!=7:
             jobs=scratch["delivery_jobs"]=np.empty(
-                (1<<(target_count-1).bit_length(),6),dtype=np.uint64)
+                (1<<(target_count-1).bit_length(),7),dtype=np.uint64)
         memories={}
+        notify=set()
         cursor=index=0
         for steps,_,_ in group:
             targets=getattr(steps,"_bees_shared_action_targets",())
-            early=getattr(steps,"_bees_early_action_targets",())
-            if not targets or len(targets)!=len(early):
-                return False
+            markers=iter(getattr(steps,"_bees_early_action_targets",()))
+            marker=next(markers,None)
             local=0
-            for target,marker in zip(targets,early):
-                if target!=marker[:5]:
-                    return False
+            for target in targets:
                 name,arena,first,start,end=target
                 if (start!=local or not start<end<=len(steps)
                         or type(first) is not int or not 0<=first<first+end-start<=CAPACITY
                         or index>=target_count):
-                    return False
+                    raise ValueError("Invalid mapped action coverage.")
                 memory=memories.get(name)
                 if memory is None:
                     memory=self.get(name,protected=memories.values())
@@ -1099,22 +996,27 @@ class ActionMappings:
                 offset=_offset(arena)
                 if arena>=struct.unpack_from("<I",memory.mapping,4)[0]:
                     raise ValueError("Invalid shared action arena.")
+                if marker is not None and target==marker[:5]:
+                    epoch,sequence=marker[5:]
+                    marker=next(markers,None)
+                    early=1
+                    notify.add(memory)
+                else:
+                    epoch=sequence=early=0
                 jobs[index]=(memory._base_address+offset,first,cursor+start,
-                             end-start,marker[5],marker[6])
+                             end-start,epoch,sequence,early)
                 local=end
                 index+=1
-            if local!=len(steps):
-                return False
+            if local!=len(steps) or marker is not None:
+                raise ValueError("Incomplete mapped action coverage or invalid release grant.")
             cursor+=local
         if index!=target_count or cursor!=len(rows):
-            return False
-        # Native release stores use the same Linux atomic/futex ABI.
-        # Initialize the existing wake primitive before any marker is visible.
-        _release_store()
-        if not publish_packed_actions(rows,jobs[:index],CAPACITY,SLOT_HEADER,3*WIDTH):
-            return False
-        changed.update(memories.values())
-        return True
+            raise ValueError("Incomplete packed action cohort.")
+        if notify:
+            # Only Linux early grants require the existing futex primitive.
+            _release_store()
+        publish_mapped_actions(rows,jobs[:index],CAPACITY,SLOT_HEADER,3*WIDTH)
+        changed.update(notify)
 
     def publish_early(self, steps, *, packed, changed=None, validated=False):
         targets = getattr(steps, "_bees_early_action_targets", ())
@@ -1133,204 +1035,9 @@ class ActionMappings:
                     memory.notify()
 
     def close(self):
-        if self.dma is not None:
-            self.dma.close()
         for memory in self.mappings.values():
             if self.borrow_pool is None:
                 memory.close()
             else:
                 self.borrow_pool.release(memory)
         self.mappings.clear()
-
-
-def _loaded_hip_runtime():
-    """Bind the HIP runtime that owns PyTorch's device pointers and streams.
-
-    ROCm wheels can ship a versioned library in a private package directory
-    without installing an unversioned linker name on the system search path.
-    Never load another ROCm runtime merely to resolve the C API.
-    """
-    paths = set()
-    with open("/proc/self/maps", encoding="utf-8") as mappings:
-        for line in mappings:
-            fields = line.rstrip("\n").split(None, 5)
-            if len(fields) != 6 or not fields[5].startswith("/"):
-                continue
-            path = fields[5]
-            if re.fullmatch(r"libamdhip64(?:-[A-Za-z0-9_]+)?\.so(?:\.\d+)*",
-                            os.path.basename(path)):
-                paths.add(os.path.realpath(path))
-    if len(paths) != 1:
-        raise RuntimeError("Expected exactly one loaded HIP runtime; found "
-                           + (", ".join(sorted(paths)) or "none"))
-    path, = paths
-    # NOLOAD proves the selected object already belongs to this process.
-    # Inference has selected its PyTorch CUDA/HIP stream before this call.
-    return ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_NOW)
-
-
-class _HipActionDMA:
-    """Register the existing action pages once, not the observation slab.
-
-    A failed registration selects the existing staging path for that
-    mapping. Only the inference owner loads HIP or submits device copies.
-    """
-    MAX_PINNED = 512 * 1024 * 1024
-    # A local cohort can span several independent players. Permit a
-    # bounded number of extra asynchronous copies instead of forcing an
-    # entire moderately fragmented batch through host staging.
-    MAX_COPY_SUBMISSIONS = 8
-
-    def __init__(self):
-        self.available = False
-        self.copy_2d = None
-        self.registered = OrderedDict()
-        self.inflight = {}
-        self.rejected = set()
-        self.pinned_bytes = 0
-        try:
-            self.lib = _loaded_hip_runtime()
-            ptr, size, integer = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
-            self.lib.hipHostRegister.argtypes = (ptr, size, ctypes.c_uint)
-            self.lib.hipHostRegister.restype = integer
-            self.lib.hipHostUnregister.argtypes = (ptr,)
-            self.lib.hipHostUnregister.restype = integer
-            self.lib.hipMemcpyAsync.argtypes = (ptr, ptr, size, integer, ptr)
-            self.lib.hipMemcpyAsync.restype = integer
-            self.copy_2d = getattr(self.lib, "hipMemcpy2DAsync", None)
-            if self.copy_2d is not None:
-                self.copy_2d.argtypes = (ptr, size, ptr, size, size, size, integer, ptr)
-                self.copy_2d.restype = integer
-            self.lib.hipGetErrorString.argtypes = (integer,)
-            self.lib.hipGetErrorString.restype = ctypes.c_char_p
-            self.available = True
-            print(f"[Bees local inference] HIP direct action DMA bound to {self.lib._name}.",
-                  flush=True)
-        except (OSError, AttributeError, RuntimeError) as exc:
-            print(f"[Bees local inference] HIP direct action DMA unavailable: {exc}; "
-                  "using pinned staging.", flush=True)
-
-    def error(self, status):
-        detail = self.lib.hipGetErrorString(status)
-        return f"{status}: {detail.decode('utf-8', errors='replace') if detail else 'unknown HIP error'}"
-
-    def busy(self, memory):
-        return bool(self.inflight.get(memory))
-
-    def unregister(self, memory):
-        if self.busy(memory):
-            raise RuntimeError("Cannot unmap an outstanding shared action DMA.")
-        record = self.registered.get(memory)
-        if record is not None:
-            base, size = record
-            status = self.lib.hipHostUnregister(base)
-            if status:
-                raise RuntimeError(f"HIP shared action unregister failed ({status}).")
-            del self.registered[memory]
-            self.pinned_bytes -= size
-        self.rejected.discard(memory.path.name)
-
-    def _register(self, memory):
-        record = self.registered.get(memory)
-        if record is not None:
-            self.registered.move_to_end(memory)
-            return record[0]
-        if memory.path.name in self.rejected:
-            return None
-        arena_count = struct.unpack_from("<I", memory.mapping, 4)[0]
-        if not 1 <= arena_count <= MAX_ARENAS:
-            raise ValueError("Invalid mapped player population.")
-        page = mmap.PAGESIZE
-        size = (HEADER + arena_count*SLOT_BYTES + page-1)//page*page
-        while self.pinned_bytes+size > self.MAX_PINNED:
-            candidate = next((item for item in self.registered if not self.busy(item)), None)
-            if candidate is None:
-                return None
-            self.unregister(candidate)
-        base = ctypes.addressof(ctypes.c_char.from_buffer(memory.mapping))
-        status = self.lib.hipHostRegister(base, size, 0)
-        if status:
-            self.rejected.add(memory.path.name)
-            print(f"[Bees local inference] Shared action registration failed "
-                  f"({self.error(status)}); "
-                  "using pinned staging for this player.", flush=True)
-            return None
-        self.registered[memory] = (base, size)
-        self.pinned_bytes += size
-        return base
-
-    def prepare(self, destinations, count):
-        held, planned = set(), []
-        try:
-            for memory, offset, start, width, height, pitch,source_pitch in destinations:
-                base = self._register(memory)
-                if base is None:
-                    return None
-                if memory not in held:
-                    self.inflight[memory] = self.inflight.get(memory, 0)+1
-                    held.add(memory)
-                planned.append((base+offset, start, width, height, pitch,source_pitch))
-            result = _HipActionTransfer(self, planned, held, count)
-            held = set()
-            return result
-        finally:
-            self.release(held)
-
-    def release(self, held):
-        for memory in held:
-            remaining = self.inflight[memory]-1
-            if remaining:
-                self.inflight[memory] = remaining
-            else:
-                del self.inflight[memory]
-
-    def close(self):
-        if self.inflight:
-            raise RuntimeError("Shared action DMA closed with outstanding transfers.")
-        for memory in tuple(self.registered):
-            self.unregister(memory)
-
-
-class HipActionCopyError(RuntimeError):
-    pass
-
-
-class _HipActionTransfer:
-    def __init__(self, owner, destinations, held, count):
-        self.owner, self.destinations, self.held, self.count = owner, destinations, held, count
-        self.submitted = False
-        self.failed_strided = False
-
-    def copy(self, output, stream):
-        if (self.submitted or output.ndim != 2 or output.shape[0] < self.count
-                or output.shape[1] != PACKED_WIDTH or output.element_size() != 4
-                or not output.is_cuda or not output.is_contiguous()):
-            raise RuntimeError("Invalid packed GPU output for direct shared action DMA.")
-        source = output.data_ptr()
-        self.submitted = True
-        for address, start, width, height, pitch,source_pitch in self.destinations:
-            origin = source+start*ROW_BYTES
-            if height == 1:
-                status = self.owner.lib.hipMemcpyAsync(address, origin, width,
-                                                       2, stream.cuda_stream)
-            else:
-                status = self.owner.copy_2d(address, pitch, origin, source_pitch, width,
-                                            height, 2, stream.cuda_stream)
-            if status:
-                self.failed_strided = height > 1
-                # The owner must synchronize before releasing destinations
-                # after any partially submitted set of copies.
-                raise HipActionCopyError(f"HIP shared action copy failed ({self.owner.error(status)}).")
-
-    def disable(self):
-        # A runtime can export 2D copy but reject this registered host pitch.
-        # Preserve ordinary direct copies if only the strided path failed.
-        if self.failed_strided:
-            self.owner.copy_2d = None
-        else:
-            self.owner.available = False
-        self.release()
-
-    def release(self):
-        self.owner.release(self.held)
-        self.held.clear()

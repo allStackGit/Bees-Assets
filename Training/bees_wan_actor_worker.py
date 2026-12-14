@@ -1770,7 +1770,7 @@ def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_
 
 def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
                                    allow_cpu=False, prepared=None, independent_output=False,
-                                   raw_rows=False, borrow_output=False, direct_transfer=None):
+                                   raw_rows=False, borrow_output=False):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1815,7 +1815,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                 policy, count, output, host, defer=defer,
                 independent_output=independent_output, graph_cache=graph_cache,
                 raw_rows=raw_rows, borrow_output=borrow_output,
-                direct_transfer=direct_transfer,sample_submission=sample_submission)
+                sample_submission=sample_submission)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1849,8 +1849,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         return _finish_structured_inference(policy, count, output, host,
                                             defer=defer, independent_output=independent_output,
                                             graph_cache=graph_cache,raw_rows=raw_rows,
-                                            borrow_output=borrow_output,
-                                            direct_transfer=direct_transfer)
+                                            borrow_output=borrow_output)
 
 
 def _decode_structured_action_rows(array,c,d):
@@ -1867,7 +1866,7 @@ def _decode_structured_action_rows(array,c,d):
 
 def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
                                  graph_cache=None,raw_rows=False,borrow_output=False,
-                                 direct_transfer=None,sample_submission=False):
+                                 sample_submission=False):
     from mlagents.torch_utils import torch
 
     if borrow_output and not (defer and raw_rows and independent_output):
@@ -1879,78 +1878,6 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
         # The local scheduler can split contiguous rows before constructing
         # vendor objects. No custom object crosses the existing IPC ABI.
         return ("action-rows",c,d,array) if raw_rows else _decode_structured_action_rows(array,c,d)
-    if direct_transfer is not None:
-        if not (defer and independent_output and raw_rows and c == 11 and d == 11):
-            raise ValueError("Direct shared DMA requires the packed Bees action ABI.")
-        stream = torch.cuda.current_stream(output.device)
-        from bees_arena_shared_actions import HipActionCopyError
-        started=time.thread_time() if sample_submission else 0.0
-        try:
-            direct_transfer.copy(output, stream)
-        except HipActionCopyError as exc:
-            if sample_submission:
-                graph_cache.d2h_cpu_seconds+=time.thread_time()-started
-            # If this driver rejects the registered destination, preserve
-            # the exact sampled decisions. Finish any issued copies, then
-            # use the ordinary pinned staging path without resampling.
-            stream.synchronize()
-            direct_transfer.disable()
-            print(f"[Bees local inference] {exc}; failed DMA path disabled; using pinned staging.", flush=True)
-        else:
-            if sample_submission:
-                graph_cache.d2h_cpu_seconds+=time.thread_time()-started
-            # Direct DMA needs a completion event, not a new HIP event on
-            # every replay. Borrow the same bounded completion-slot pool
-            # as staged output; return the slot only after delivery.
-            slot = None
-            if graph_cache is not None:
-                try:
-                    slot = graph_cache.output_slots.get_nowait()
-                except queue.Empty:
-                    pass
-            try:
-                event = slot.get("event") if slot is not None else None
-                if event is None:
-                    event = torch.cuda.Event(blocking=True)
-                    if slot is not None:
-                        slot["event"] = event
-                started=time.thread_time() if sample_submission else 0.0
-                event.record(stream)
-                if sample_submission:
-                    graph_cache.event_record_cpu_seconds+=time.thread_time()-started
-            except Exception:
-                # Never recycle an event whose recording may have partially
-                # succeeded until all work on its stream has completed.
-                if slot is not None:
-                    stream.synchronize()
-                    graph_cache.output_slots.put(slot)
-                raise
-
-            completed=False
-            def direct_ready():
-                nonlocal completed
-                if not completed:
-                    completed=event.query()
-                return completed
-
-            def complete_direct():
-                if not completed:
-                    _wait_inference_event(event)
-                # Retain eager source storage until the event completes.
-                if output.shape[0] < count:
-                    raise RuntimeError("Incomplete direct inference output.")
-                return ("direct-shared-action-rows", c, d)
-
-            def release_direct():
-                nonlocal slot
-                direct_transfer.release()
-                if slot is not None:
-                    graph_cache.output_slots.put(slot)
-                    slot = None
-
-            complete_direct.ready = direct_ready
-            complete_direct.release = release_direct
-            return complete_direct
     if defer or host is not None:
         slot = None
         if independent_output and graph_cache is not None:
@@ -2221,6 +2148,14 @@ def run_local_inference_owner(directory: Path) -> int:
         del stage_local.shard
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
+    from bees_native_observation_pack import mapped_actions_available
+    native_actions=mapped_actions_available()
+    # Managed Linux uses the native data path. Standalone tools and
+    # Windows runtimes without a provisioned compiler retain their
+    # explicit ordinary copy contract.
+    require_native=bool(metrics_job) and not legacy_group and os.name!="nt"
+    if require_native and not native_actions:
+        raise RuntimeError("Managed Bees inference requires the current native observation/action library.")
     last_metric_at = 0.0
     last_memory_signature = None
     shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
@@ -2638,9 +2573,10 @@ def run_local_inference_owner(directory: Path) -> int:
             "fused_fp32_inference": os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1",
             "graph_candidate_entries": len(graph_cache.candidates),
             "graph_memory_skips": graph_cache.memory_skips,
-            "dma_plan_rejections": action_mappings.dma_plan_rejections,
-            "dma_unmapped_rejections": action_mappings.dma_unmapped_rejections,
-            "dma_registration_rejections": action_mappings.dma_registration_rejections,
+            # Retain historical export fields; direct scatter DMA is retired.
+            "dma_plan_rejections": 0,
+            "dma_unmapped_rejections": 0,
+            "dma_registration_rejections": 0,
             "graph_admission_skips": graph_cache.admission_skips,
             "graph_capture_busy_skips": graph_cache.capture_busy_skips,
             "graph_capture_seconds": graph_cache.capture_seconds,
@@ -2687,7 +2623,7 @@ def run_local_inference_owner(directory: Path) -> int:
     # Bounded CPU preparation lanes can assemble the next cohorts while
     # existing execution streams finish. Keep a separate ready-plan credit
     # so completed plans do not unnecessarily idle the preparation lanes.
-    # Each input slot belongs to exactly one preparation, ready plan or DMA.
+    # Each input slot belongs to one preparation, ready plan or delivery.
     from concurrent.futures import ThreadPoolExecutor
     active = {}
     active_depths=collections.Counter()
@@ -2716,8 +2652,8 @@ def run_local_inference_owner(directory: Path) -> int:
         return item
 
     # Device submissions and CPU output delivery have separate credits.
-    # Only the dispatcher owns GPU events, graph/model state and HIP
-    # registration leases. CPU lanes handle completed contiguous D2H
+    # Only the dispatcher owns GPU events and graph/model state.
+    # CPU lanes handle completed contiguous D2H
     # buffers and publish disjoint arena rows through their own mappings.
     parallel_delivery = (os.name != "nt" and not remote_group
                          and not overflow and not shared_primary)
@@ -2741,7 +2677,7 @@ def run_local_inference_owner(directory: Path) -> int:
     free_slots=set(range(len(input_slots)))
     # Windows cannot unlink mapped files. Keep a single shared cache per
     # live player, with slot-owned borrows and an explicit retirement fence.
-    # Linux keeps its preparation LRU and persistent HIP registrations.
+    # Linux keeps its independent preparation mapping caches.
     windows_slot_mappings = [None for _ in input_slots] if os.name=="nt" else None
     if windows_slot_mappings is not None:
         from bees_arena_shared_actions import WindowsActionMappingPool
@@ -2816,13 +2752,13 @@ def run_local_inference_owner(directory: Path) -> int:
             stage_cpu=time.thread_time()
             offset=0
             replies=[]
-            dma_rows=staged_rows=native_published_rows=0
-            native_packed=(on_cpu_lane and isinstance(output,tuple)
-                           and output[:3]==("action-rows",11,11)
-                           and output[3].dtype==np.float32)
-            if native_packed and mappings.publish_packed_cohort(
-                    group,output[3][:count],input_slots[input_slot],
-                    input_slots[input_slot]["action_target_count"],changed_mappings):
+            staged_rows=native_published_rows=0
+            packed_output=isinstance(output,tuple) and output[0]=="action-rows"
+            if packed_output and input_slots[input_slot]["fully_mapped_actions"] and native_actions:
+                if output[:3]!=("action-rows",11,11):
+                    raise ValueError("Shared arena action ABI differs.")
+                mappings.publish_packed_cohort(group,output[3][:count],input_slots[input_slot],
+                    input_slots[input_slot]["action_target_count"],changed_mappings)
                 shared_value=("shared-action-rows",11,11)
                 replies=[(result,shared_value) for _,_,result in group]
                 staged_rows=native_published_rows=count
@@ -2830,16 +2766,12 @@ def run_local_inference_owner(directory: Path) -> int:
                 # Validate the contiguous output once, before publishing any
                 # early marker. Per-arena publication still checks boundary
                 # ownership; it need not re-scan the same numerical rows.
-                validated = native_packed
+                validated = packed_output and output[:3]==("action-rows",11,11)
                 if validated and not np.isfinite(output[3][:count,:33]).all():
                     raise RuntimeError("Nonfinite packed arena actions.")
                 for steps,_,result in group:
                     end=offset+len(steps)
-                    if isinstance(output,tuple) and output[0]=="direct-shared-action-rows":
-                        _,c,d=output
-                        value=("shared-action-rows",c,d)
-                        dma_rows+=len(steps)
-                    elif isinstance(output,tuple) and output[0]=="action-rows":
+                    if packed_output:
                         _,c,d,array=output
                         rows=array[offset:end]
                         shared = False
@@ -2869,8 +2801,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     # All numeric rows are visible before publishing the
                     # per-behavior release marker. The collector's completion
                     # socket is now only needed for training ownership.
-                    packed = isinstance(output,tuple) and output[0] in (
-                        "action-rows","direct-shared-action-rows")
+                    packed = packed_output
                     if not packed and getattr(steps,"_bees_early_action_targets",()):
                         action = value["action"]
                         if not (np.isfinite(action.continuous).all() and np.isfinite(action.discrete).all()):
@@ -2890,8 +2821,6 @@ def run_local_inference_owner(directory: Path) -> int:
             close_slot_mappings(input_slot)
             respond_completed(replies)
             add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu,
-                      direct_action_dma_rows=dma_rows,
-                      direct_action_dma_bytes=dma_rows*56*4,
                       staged_shared_action_rows=staged_rows,
                       native_action_publication_rows=native_published_rows,
                       native_action_publication_batches=int(native_published_rows>0))
@@ -2992,7 +2921,6 @@ def run_local_inference_owner(directory: Path) -> int:
     def launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,input_slot,lane):
         nonlocal streams_need_weight_fence
         lease_started=time.perf_counter()
-        transfer = None
         try:
             with primary_lease.slot() as admitted:
                 lease_entered=time.perf_counter()
@@ -3021,32 +2949,19 @@ def run_local_inference_owner(directory: Path) -> int:
                     else:
                         stream=graph_cache.select_stream({lane})
                         with torch.cuda.stream(stream):
-                            if _structured_graph_eligible(policy):
-                                # A large, fragmented cohort is only a few
-                                # KiB of actions. One contiguous D2H and
-                                # parallel CPU scatter avoids serial HIP
-                                # submissions, registration and plan scans.
-                                if (not parallel_delivery
-                                        or input_slots[input_slot]["action_target_count"]==1):
-                                    transfer = action_mappings.direct_transfer(torch,group)
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
                                 prepared=host_plan,independent_output=True,raw_rows=True,
-                                borrow_output=input_slots[input_slot]["fully_mapped_actions"],
-                                direct_transfer=transfer)
-                            if transfer is not None and not transfer.submitted:
-                                transfer.release()
-                                transfer = None
+                                borrow_output=input_slots[input_slot]["fully_mapped_actions"])
                 add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                 submitted=time.perf_counter()
                 add_stage(device_launch_wall_seconds=submitted-lease_entered,
                           device_launch_count=1,
                           maximum=("device_launch_max_seconds",submitted-lease_entered))
                 if callable(output) and hasattr(output,"ready"):
-                    # Direct HIP completion releases registration leases
-                    # on the dispatcher. Only staged mapped outputs are
-                    # handed to the independent CPU delivery lanes.
-                    output.cpu_delivery = (parallel_delivery and transfer is None
+                    # Completed mapped output uses the same publication
+                    # routine whether delivered inline or by a CPU lane.
+                    output.cpu_delivery = (parallel_delivery
                         and input_slots[input_slot]["fully_mapped_actions"])
                     graph_key=graph_cache.prepared_key(policy,host_plan)
                     if graph_key not in graph_cache.entries:
@@ -3055,8 +2970,6 @@ def run_local_inference_owner(directory: Path) -> int:
                                         assembly_started,submitted,host_plan,input_slot,graph_key,lane))
                 else:
                     deliver(group,len(combined),output,assembly_started,submitted,input_slot)
-                # Active completion (or deliver) owns the registration now.
-                transfer = None
                 release_started=time.perf_counter()
             add_stage(device_lease_release_wall_seconds=time.perf_counter()-release_started,
                       device_lease_release_count=1)
@@ -3064,8 +2977,6 @@ def run_local_inference_owner(directory: Path) -> int:
             # Do not release an input/output address while a partial GPU
             # operation may still be using it.
             graph_cache.synchronize()
-            if transfer is not None:
-                transfer.release()
             # If lease cleanup failed after registering a completion, that
             # cohort must not be delivered twice or retain its slot forever.
             for ticket,item in tuple(active.items()):
@@ -3090,7 +3001,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     respond(result,error=exc)
 
     # Preparation lanes borrow the existing player mappings. Keep their
-    # read-side LRU separate from the execution owner's HIP registrations.
+    # read-side LRU separate from the action delivery mapping cache.
     observation_local = threading.local()
     observation_caches = []
     observation_cache_lock = threading.Lock()
@@ -3100,17 +3011,23 @@ def run_local_inference_owner(directory: Path) -> int:
             # Compute destination coverage once on the preparation lane,
             # not during GPU submission. The original request order and
             # disjoint row ranges are unchanged.
+            from bees_arena_shared_actions import MappedLocalDecisions
             target_count=0
             fully_mapped=True
             for steps,_,_ in group:
                 targets=getattr(steps,"_bees_shared_action_targets",())
                 target_count+=len(targets)
                 cursor=0
+                complete=True
                 for _,_,_,start,end in targets:
                     if start!=cursor or not start<end<=len(steps):
-                        fully_mapped=False
+                        complete=False
                     cursor=end
-                fully_mapped=fully_mapped and cursor==len(steps)
+                complete=complete and cursor==len(steps)
+                if (not complete and require_native and isinstance(steps,MappedLocalDecisions)
+                        and _structured_graph_eligible(policies[key])):
+                    raise RuntimeError("Mapped Bees inference requires complete action destinations.")
+                fully_mapped=fully_mapped and complete
             input_slots[input_slot]["action_target_count"]=target_count
             input_slots[input_slot]["fully_mapped_actions"]=fully_mapped
             return prepare_cohort_inputs(key,group,input_slot)
@@ -3201,8 +3118,9 @@ def run_local_inference_owner(directory: Path) -> int:
                     # and masks, never vendor agent IDs. The fallback below
                     # retains the original IDs and complete decision metadata.
                     return combined,(),host_plan,assembly_started,time.perf_counter()
-                # Unavailable native compiler/unsupported layout: retain
-                # the existing lossless compact preparation path.
+                if require_native:
+                    raise RuntimeError("Native mapped Bees observation preparation rejected a graph batch.")
+                # Standalone/non-native clients retain the original path.
                 stage_cpu=time.thread_time()
             resolved = []
             mapped_rows = 0
@@ -3571,7 +3489,7 @@ def run_local_inference_owner(directory: Path) -> int:
             # Prepared host plans own their packed storage, not observation
             # mmap views. Reap idle preparation lanes whenever no preparation
             # is in flight, even while GPU work is active. Keep the stricter
-            # idle fence for action mappings and their DMA registrations.
+            # idle fence for action mappings.
             if not preparing and time.monotonic() >= next_mapping_reap:
                 for mappings in observation_caches:
                     mappings.reap_retired()
