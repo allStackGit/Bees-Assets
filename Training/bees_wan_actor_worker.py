@@ -2587,7 +2587,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "queue_depth": pending.qsize()+len(pending_cohorts)
                 +sum(len(group) for _,group in work)
                 +sum(len(group) for _,group,_ in preparing.values())
-                +sum(len(group) for _,group,_,_ in ready)
+                +sum(len(item[1]) for item in ready)
                 +sum(len(item[0]) for item in active.values()),
             "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
             "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
