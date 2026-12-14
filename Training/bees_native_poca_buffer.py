@@ -473,6 +473,50 @@ class NativePocaFieldView:
         )
         return self._field[source_index]
 
+    def __array__(self, dtype=None, copy=None):
+        import numpy as np
+
+        source = self._field if isinstance(self._field, np.ndarray) else None
+        numeric_view = getattr(self._field, "_numeric_array_view", None)
+        if callable(numeric_view):
+            source = numeric_view()
+        if source is not None and source.dtype.kind in "biuf":
+            if self._indices is None:
+                rows = source[self._start:self._stop]
+                zero_copy = True
+            else:
+                rows = source[self._indices]
+                zero_copy = False
+            if copy is False and not zero_copy:
+                raise ValueError("native POCA indexed views cannot expose a zero-copy array")
+            if copy is False and dtype is not None and np.dtype(dtype) != source.dtype:
+                raise ValueError("native POCA view dtype conversion requires a copy")
+            result = np.asarray(rows, dtype=dtype)
+            if copy is True:
+                return result.copy()
+            return result
+
+        if copy is False:
+            raise ValueError("native POCA field views cannot expose a zero-copy array")
+        if not len(self):
+            return np.asarray([], dtype=dtype)
+
+        first = self[0]
+        first_array = np.asarray(first)
+        if first_array.dtype.kind not in "biuf":
+            return np.asarray(list(self), dtype=dtype)
+        result_dtype = first_array.dtype if dtype is None else np.dtype(dtype)
+        if result_dtype.kind not in "biuf":
+            return np.asarray(list(self), dtype=dtype)
+        row_shape = first_array.shape
+        result = np.empty((len(self), *row_shape), dtype=result_dtype)
+        try:
+            for row_index in range(len(self)):
+                result[row_index] = self[row_index]
+        except (TypeError, ValueError):
+            return np.asarray(list(self), dtype=dtype)
+        return result
+
     @property
     def padding_value(self):
         return self._field.padding_value
@@ -619,6 +663,17 @@ class NativePocaSegmentedField:
         field_index = bisect.bisect_right(self._ends, index)
         field_start = self._ends[field_index - 1] if field_index else 0
         return self._fields[field_index][index - field_start]
+
+    def _numeric_array_view(self):
+        """Borrow the packed rows when this field has one dense numeric segment."""
+        import numpy as np
+
+        if len(self._fields) != 1 or not isinstance(self._fields[0], np.ndarray):
+            return None
+        rows = self._fields[0]
+        if rows.ndim == 0 or rows.dtype.kind not in "biuf":
+            return None
+        return rows[:self._length]
 
     def __array__(self, dtype=None, copy=None):
         import numpy as np
