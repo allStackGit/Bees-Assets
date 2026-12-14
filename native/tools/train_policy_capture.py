@@ -2299,6 +2299,22 @@ def main(argv=None):
         )
     processing_wall_seconds = time.perf_counter() - processing_started
     processing_cpu_seconds = time.process_time() - processing_cpu_started
+    controller_returns = np.asarray(
+        trainer.cumulative_returns_since_policy_update,
+        dtype=np.float64,
+    )
+    if not np.isfinite(controller_returns).all():
+        raise ValueError("native learner produced a non-finite environment return")
+    controller_return_count = int(controller_returns.size)
+    controller_return_mean = (
+        float(controller_returns.mean()) if controller_return_count else None
+    )
+    controller_return_min = (
+        float(controller_returns.min()) if controller_return_count else None
+    )
+    controller_return_max = (
+        float(controller_returns.max()) if controller_return_count else None
+    )
     with OptimizerResourceSampler(torch, device) as resources:
         update_started = time.perf_counter()
         update_cpu_started = time.process_time()
@@ -2643,6 +2659,10 @@ def main(argv=None):
         "total_cpu_seconds": time.process_time() - process_cpu_started_at,
         "terminal_steps": terminal_steps,
         "episodes": len(episode_keys),
+        "learner_controller_episode_returns": controller_return_count,
+        "learner_controller_environment_return_mean": controller_return_mean,
+        "learner_controller_environment_return_min": controller_return_min,
+        "learner_controller_environment_return_max": controller_return_max,
         "opponent_steps": opponent_steps,
         "capture_policy_decisions_by_slot": capture_stats.get("policy_decisions_by_slot", {}),
         "capture_peak_inflight_decisions": capture_stats.get("peak_inflight_decisions", 0),
