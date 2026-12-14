@@ -273,6 +273,12 @@ internal sealed class OwnedJob : IDisposable
         foreach(var key in new[]{"CUDA_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES",
             "ROCR_VISIBLE_DEVICES","GPU_DEVICE_ORDINAL"})
             env[key]="";
+        // Expose the verified Job Object identity and enforced aggregate RAM
+        // budget so the learner can keep optional packed caches within headroom.
+        env["EXPERIMENT_HUB_JOB_ID"]=spec.JobId;
+        env["EXPERIMENT_HUB_JOB_MEMORY_LIMIT_BYTES"]=
+            checked((long)spec.RamMb*1048576L).ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
         if(spec.GpuUuid.Length>0)env["CUDA_VISIBLE_DEVICES"]=spec.GpuUuid;
         var block=new StringBuilder();
         foreach(var pair in env)block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');

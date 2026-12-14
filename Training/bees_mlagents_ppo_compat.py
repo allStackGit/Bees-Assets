@@ -130,7 +130,7 @@ def _poca_cgroup_memory_remaining_bytes():
 
 
 def _poca_available_ram_bytes():
-    """Use the tighter host or process memory-cgroup headroom when available."""
+    """Use the tightest host, cgroup, or Hub Job Object memory headroom."""
 
     available = None
     try:
@@ -145,6 +145,53 @@ def _poca_available_ram_bytes():
             cgroup_headroom if available is None
             else min(available, cgroup_headroom)
         )
+    job_id = os.environ.get("EXPERIMENT_HUB_JOB_ID")
+    if job_id:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class MemoryUsage(ctypes.Structure):
+                _fields_ = [("JobMemory", ctypes.c_ulonglong),
+                            ("PeakJobMemoryUsed", ctypes.c_ulonglong)]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenJobObjectW.argtypes = (
+                wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR,
+            )
+            kernel32.OpenJobObjectW.restype = wintypes.HANDLE
+            kernel32.QueryInformationJobObject.argtypes = (
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            )
+            kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenJobObjectW(
+                0x0004, False,
+                "Local\\experiment-hub-" + job_id.replace("-", ""),
+            )
+            if not handle:
+                return 0
+            try:
+                usage = MemoryUsage()
+                if not kernel32.QueryInformationJobObject(
+                    handle, 28, ctypes.byref(usage),
+                    ctypes.sizeof(usage), None,
+                ):
+                    return 0
+                limit = int(os.environ["EXPERIMENT_HUB_JOB_MEMORY_LIMIT_BYTES"])
+                job_headroom = max(0, limit - int(usage.JobMemory))
+            finally:
+                kernel32.CloseHandle(handle)
+            available = (
+                job_headroom if available is None
+                else min(available, job_headroom)
+            )
+        except (ImportError, AttributeError, OSError, ValueError, KeyError):
+            # A managed child must choose the safe minibatch path if its
+            # aggregate Job Object budget cannot be read.
+            return 0
     return available
 
 
