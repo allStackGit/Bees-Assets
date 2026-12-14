@@ -37,6 +37,20 @@ class NativeAgentStatus(NamedTuple):
     done: bool
 
 
+class NativePolicyAction(NamedTuple):
+    """Captured policy action used to build native centralized-critic rows."""
+
+    continuous: Any
+    discrete: Any
+
+
+class NativeActionLogProbs(NamedTuple):
+    """Captured action likelihoods retained for the native PPO update."""
+
+    continuous: Any
+    discrete: Any
+
+
 class NativeAgentExperience(NamedTuple):
     obs: Any
     reward: float

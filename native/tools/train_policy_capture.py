@@ -1281,14 +1281,14 @@ def _dynamic_trajectories(
     path for episodes with no late admissions.
     """
     from native_poca_trajectory import (
+        NativeActionLogProbs,
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
         NativeGroupObservationView,
         NativeGroupStatusView,
+        NativePolicyAction,
         NativePocaTrajectory as Trajectory,
     )
-    from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
-    from mlagents_envs.base_env import ActionTuple
 
     key, teams, frames, closing, boundaries, rewards, learning_agents, starts = rollout
     terminal_tick = max(boundaries)
@@ -1317,7 +1317,7 @@ def _dynamic_trajectories(
     latest_actions = {}
     initial_action = np.zeros(6, dtype=np.int32)
     initial_continuous = np.zeros(16, dtype=np.float32)
-    initial_action_tuple = ActionTuple(initial_continuous, initial_action)
+    initial_action_tuple = NativePolicyAction(initial_continuous, initial_action)
     # Maintain only *living* learning teammates in source group-ID order.
     # A Queen can create thousands of sequential minions without thousands
     # of concurrent ships: rescanning every historical member at each
@@ -1360,7 +1360,7 @@ def _dynamic_trajectories(
             left += 1
         latest.update(frame)
         actions = {
-            agent: ActionTuple(
+            agent: NativePolicyAction(
                 row["sampled_continuous"], row["discrete"].astype(np.int32),
             )
             for agent, row in frame.items() if agent in learning_agents
@@ -1438,7 +1438,7 @@ def _dynamic_trajectories(
             steps = experiences[agent]
             steps.append(AgentExperience(
                 row["observations"], 0.0, done, action,
-                LogProbsTuple(
+                NativeActionLogProbs(
                     row["continuous_log_probs"], row["discrete_log_probs"],
                 ), masks, previous.get(agent, initial_action), False, None,
                 group_status, reward,
@@ -1568,13 +1568,13 @@ def _dynamic_trajectories(
 def trajectories(rollouts, horizon, behavior_id, measurements=None,
                 action_mask_cache=None):
     from native_poca_trajectory import (
+        NativeActionLogProbs,
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
         NativeGroupStatusView,
+        NativePolicyAction,
         NativePocaTrajectory as Trajectory,
     )
-    from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
-    from mlagents_envs.base_env import ActionTuple
 
     if action_mask_cache is None:
         action_mask_cache = {}
@@ -1602,7 +1602,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
             for agent, row in frame.items():
                 _record_training_row(agent, row, learning_agents, measurements)
                 if agent in learning_agents:
-                    actions[agent] = ActionTuple(
+                    actions[agent] = NativePolicyAction(
                         row["sampled_continuous"], row["discrete"].astype(np.int32),
                     )
             # Keep the tiny 1v1 path allocation-free. For large mixed-team
@@ -1669,7 +1669,9 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                 steps = experiences[agent]
                 steps.append(AgentExperience(
                     row["observations"], 0.0, done, actions[agent],
-                    LogProbsTuple(row["continuous_log_probs"], row["discrete_log_probs"]),
+                    NativeActionLogProbs(
+                        row["continuous_log_probs"], row["discrete_log_probs"],
+                    ),
                     mask, previous.get(agent, initial_action),
                     False, None, group_status,
                     reward,
