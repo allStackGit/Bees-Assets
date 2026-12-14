@@ -482,6 +482,24 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         stats["reward_journal_payload_bytes"] = (
             stats.get("reward_journal_payload_bytes", 0) + reward_payload_bytes
         )
+    # Validation is complete for every journal episode. Opponent-only reward
+    # series and lifecycle indexes cannot contribute to this learner's PPO
+    # buffer, so release them before capture frames are decoded.
+    for reward_key in tuple(rewards):
+        if reward_key[0] not in terminals:
+            del rewards[reward_key]
+    for episode_records in (
+        ended_teams,
+        retirements,
+        admissions,
+        admission_periods,
+        rebindings,
+        admitted_bindings,
+        combat_by_episode,
+    ):
+        for key in tuple(episode_records):
+            if key not in terminals:
+                del episode_records[key]
     # Opponent-only episodes still need generation, terminal tick, team IDs,
     # and team-to-model validation while reading the capture. Their other
     # terminal payload is irrelevant to this learner and may be sizable.
