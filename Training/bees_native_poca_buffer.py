@@ -202,6 +202,12 @@ class NativePocaPreallocatedField:
             return np.asarray(rows, dtype=dtype).copy()
         return np.asarray(rows.tolist(), dtype=dtype)
 
+    def _numeric_array_view(self):
+        """Borrow contiguous scalar storage for an ownership-transferring consumer."""
+        if self._rows.dtype.kind not in "biuf":
+            return None
+        return self._rows[:self._length]
+
     @property
     def contains_lists(self):
         return bool(self) and isinstance(self[0], list)

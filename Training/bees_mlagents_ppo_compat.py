@@ -3410,7 +3410,21 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     def field_tensor(key, dtype):
         # Read the field directly: get_batch() makes a full shallow list copy
         # immediately before NumPy materializes the dense tensor array.
-        tensor = _poca_cpu_tensor(buffer[key], dtype)
+        field = buffer[key]
+        numeric_view = getattr(field, "_numeric_array_view", None)
+        array = numeric_view() if callable(numeric_view) else None
+        if array is None:
+            tensor = _poca_cpu_tensor(field, dtype)
+        else:
+            # The cache owns these fields from this point onward and deletes
+            # them immediately below. Let Torch retain the backing ndarray
+            # instead of making a same-dtype copy for contiguous scalars.
+            with learner_stage("ppo.tensor.torch_cpu_borrowed"):
+                tensor = torch.as_tensor(
+                    array,
+                    dtype=dtype,
+                    device=torch.device("cpu"),
+                )
         release_source_field(key)
         return tensor
 
