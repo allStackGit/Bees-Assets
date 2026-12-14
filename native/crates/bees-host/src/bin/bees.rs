@@ -2,6 +2,8 @@
 
 #[path = "../launch.rs"]
 mod launch;
+#[path = "../private_file.rs"]
+mod private_file;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     launch::run()

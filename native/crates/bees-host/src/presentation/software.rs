@@ -6040,6 +6040,7 @@ impl NativeSoftwareRenderer {
                 else { "Weapons: Attack on sight" })
             .unwrap_or("Weapons: Current orders unavailable");
         let carrier = view.combat.game_striker_carrier(ship_id)
+            .map(|carrier| carrier.carrier_id)
             .or_else(|| view.combat.policy_striker_carrier(ship_id))
             .or_else(|| view.combat.drone_carrier(ship_id));
         let formation = match carrier {

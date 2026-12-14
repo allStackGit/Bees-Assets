@@ -387,7 +387,7 @@ pub(super) fn choose_custom_freeplay() -> Result<Option<FreeplaySetup>, Box<dyn 
     }
 }
 
-enum Terrain<'a> { None, ScaledBoxes, Random, Named(&'a str) }
+enum Terrain { None, ScaledBoxes, Random, Named(String) }
 
 #[derive(Deserialize)]
 struct LegacyEnvironment {
@@ -636,7 +636,7 @@ impl SourceMap {
 }
 
 impl SourceLevel {
-    fn terrain(&self) -> io::Result<Terrain<'_>> {
+    fn terrain(&self) -> io::Result<Terrain> {
         let name = match self.obstacles.as_deref() {
             Some(name) => name,
             None => match self.obstacle_map_index {
@@ -651,7 +651,7 @@ impl SourceLevel {
         if name == "No" { return Ok(Terrain::None); }
         if !self.obstacle_list.is_empty() { return Ok(Terrain::ScaledBoxes); }
         if name.is_empty() { return Ok(Terrain::Random); }
-        Ok(Terrain::Named(name))
+        Ok(Terrain::Named(name.to_owned()))
     }
 
     fn map(&self, random: &mut RandomStream) -> Result<SourceMap, Box<dyn Error>> {
@@ -797,7 +797,7 @@ fn apply_saved_squad_settings(document: &mut Value, squads: &[SquadMatch<'_>]) -
                 if !x.is_finite() || !y.is_finite() {
                     return Err(invalid("Unity squad slot must be finite"));
                 }
-                let adjustment = |[x, y]| authored_placement_offset(kind, entry.ships.len(), Vec2::new(x, y));
+                let adjustment = |[x, y]: [f32; 2]| authored_placement_offset(kind, entry.ships.len(), Vec2::new(x, y));
                 let movement = adjustment([x, y]) - adjustment(old);
                 let delta = [f64::from(movement.x), f64::from(movement.y)];
                 translate_ship(ship, delta)?;
@@ -4651,6 +4651,8 @@ fn prepare_generated_freeplay_run(
         obstacles: Some(settings.terrain.into()), obstacle_map_index: None, obstacle_list: Vec::new(),
         asteroid_option: settings.asteroid_option, fog_of_war: settings.fog_of_war,
         mining: settings.mining, supply_capacity: 1,
+        enemy_reinforcements_option: 0, enemy_reinforcement_delay: 0,
+        enemy_reinforcements: Vec::new(),
         has_squad_action_box: None,
         enemy_squads: Vec::new(), enemy_existing_squads: Vec::new(),
         user_starting_position: Point::default(), ai_starting_position: Point::default(),
@@ -4776,7 +4778,7 @@ pub(super) fn import(
             level.map_index = canonical_map_index;
         }
         let name = level.name.clone();
-        let (variant, report) = prepare_freeplay(
+        let (variant, mut report) = prepare_freeplay(
             level, template, keep_template_obstacles, external, player, &sources,
             originals.starting_settings, None,
         )?;
@@ -4986,10 +4988,11 @@ fn prepare_freeplay(
     }).transpose()?;
     let mut layout = physical.native_layout.clone().unwrap_or_default();
     let mut environment = stock_environment()?;
+    let scaled_boxes = matches!(level.terrain()?, Terrain::ScaledBoxes);
     let terrain = level.terrain()?;
-    let named = if let Terrain::Named(name) = terrain {
+    let named = if let Terrain::Named(name) = &terrain {
         if keep_template_obstacles { None } else {
-            Some(find_named_layout(name, &mut environment.layouts)?)
+            Some(find_named_layout(&name, &mut environment.layouts)?)
         }
     } else { None };
     let named_obstacle_count = named.as_ref().map_or(0, |terrain| terrain.walls.len());
@@ -5189,7 +5192,7 @@ fn prepare_freeplay(
     let mut id = highest_scene_identity(&scene, &scene_json);
     if let Some(obstacles) = named {
         add_named_terrain(&mut layout, obstacles, &mut id)?;
-    } else if matches!(terrain, Terrain::ScaledBoxes) {
+    } else if scaled_boxes {
         let prefab = stage.box_catalog().by_name("_Obstacle Prefab")
             .ok_or_else(|| invalid("native Stage lacks Unity's pooled obstacle prefab"))?;
         for obstacle in &level.obstacle_list {

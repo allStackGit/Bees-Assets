@@ -520,6 +520,10 @@ pub struct NativePolicySourceLedgerPrepared {
 }
 
 impl NativePolicyOnlyMetadata {
+    pub fn reinforcement_wakeup_measurements(&self) -> (u64, u64) {
+        (self.reinforcement_idle_ticks_skipped, self.reinforcement_wakeup_scans)
+    }
+
     pub(crate) fn stored_formation_offset(&self, ship_id: i64) -> Option<Vec2> {
         self.player.ships.get(&ship_id).map(|data| data.offset)
     }

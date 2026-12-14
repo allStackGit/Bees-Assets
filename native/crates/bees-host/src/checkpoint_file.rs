@@ -36,6 +36,14 @@ pub enum CheckpointFileError {
     Entropy(getrandom::Error),
 }
 
+impl std::fmt::Display for CheckpointFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for CheckpointFileError {}
+
 impl From<io::Error> for CheckpointFileError {
     fn from(error: io::Error) -> Self { Self::Io(error) }
 }

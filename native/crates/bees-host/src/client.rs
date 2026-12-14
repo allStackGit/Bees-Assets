@@ -848,7 +848,7 @@ impl NativeClient {
     }
 
     pub fn set_freeplay_results(&mut self, game: [u64; 3], total: [u64; 3]) {
-        let label = |title, [bees, humans, draws]| format!(
+        let label = |title: &str, [bees, humans, draws]: [u64; 3]| format!(
             "{title}: Bees {bees}  Humans {humans}  Draws {draws}"
         );
         self.freeplay_results = Some([label("This game", game), label("All FreePlay", total)]);
@@ -1637,7 +1637,8 @@ impl NativeClient {
             }
             if fleet_practice_input.is_none() && !self.playback &&
                 accepts_dialogue_keys && view.terminal_result.is_none() &&
-                cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoPushbackBriefing &&
+                matches!(cue,
+                    bees_gameplay::campaign_dialogue::CampaignCue::PlutoPushbackBriefing { .. }) &&
                 prior_line < count && self.dialogue_line >= count
             {
                 if let Some(side) = view.campaign_dialogue_side {
@@ -1698,7 +1699,7 @@ impl NativeClient {
             return Ok(NativeClientAction::input(action, false));
         }
         if let (Some((sequence, _)), Some(_)) = (
-            view.campaign_dialogue.filter(|_| dialogue_for_viewer), dialogue,
+            view.campaign_dialogue.filter(|_| dialogue_for_viewer), dialogue.as_ref(),
         ) {
             if self.dialogue_reveal.as_ref().is_none_or(|(prior, index, _)|
                 *prior != sequence || *index != self.dialogue_line)
@@ -1723,16 +1724,16 @@ impl NativeClient {
             }
             self.ambient_dialogue.visible_line(now)
         } else { None };
-        self.renderer.hide_terminal_banner = dialogue.is_some_and(|(cue, _, _)|
-            cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyVictory);
+        self.renderer.hide_terminal_banner = dialogue.as_ref().is_some_and(|(cue, _, _)|
+            *cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyVictory);
         self.renderer.pluto_finale_reveal = finale_focus.is_some() &&
             self.dialogue_line >= crate::presentation::campaign_dialogue::PLUTO_FINALE_REVEAL_LINE;
         let finale_camera_before_input = (self.renderer.pluto_finale_reveal && self.dialogue_visible)
             .then_some(self.renderer.camera);
         self.audio.set_level_intro_ambience(
-            dialogue.is_some_and(|(cue, _, _)| cue.is_level_intro() &&
+            dialogue.as_ref().is_some_and(|(cue, _, _)| cue.is_level_intro() &&
                 (crate::presentation::campaign_dialogue::CampaignPages {
-                    cue, carrier_tutorial: self.dialogue_carrier_tutorial,
+                    cue: *cue, carrier_tutorial: self.dialogue_carrier_tutorial,
                 }).tooltip_end(self.dialogue_line).is_none()),
         );
         // Hiding the owner's story from the opposite hot-seat must not
@@ -2312,7 +2313,7 @@ impl NativeClient {
             let selected = self.controls.battle_keys_pressed(&self.window).into_iter()
                 .find_map(|key| self.controls.squad_number_for_key(key))
                 .and_then(|number|
-                self.renderer.selection.select_source_number(&view, number)
+                self.renderer.selection.select_source_number(&view, u32::from(number))
             );
             let was_numbered = selected.is_some();
             let selected = selected.or_else(|| {
@@ -2837,8 +2838,8 @@ impl NativeClient {
             self.pacing_lag_clamps,
         );
         let render_started = Instant::now();
-        self.renderer.pluto_control_tip_focus = dialogue.and_then(|(cue, _, _)|
-            crate::presentation::campaign_dialogue::pluto_control_tip_focus(cue, self.dialogue_line));
+        self.renderer.pluto_control_tip_focus = dialogue.as_ref().and_then(|(cue, _, _)|
+            crate::presentation::campaign_dialogue::pluto_control_tip_focus(*cue, self.dialogue_line));
         let counts = self.renderer.render(&view, self.bounds);
         if let Some(button) = retreat_button.filter(|_| !self.renderer.show_shooting_menu) {
             self.renderer.draw_campaign_retreat_button(button, retreat_hovered);
@@ -2930,7 +2931,7 @@ impl NativeClient {
             } else { "Measuring native gameplay throughput...".to_owned() };
             self.renderer.draw_live_performance(&label);
         }
-        if let Some((cue, speaker, line)) = dialogue {
+        if let Some((cue, speaker, line)) = dialogue.as_ref() {
             let elapsed = if self.dialogue_reveal_forced {
                 1_000_000.0
             } else {
@@ -2939,12 +2940,12 @@ impl NativeClient {
                         now.saturating_duration_since(began).as_secs_f32())
             };
             let pages = crate::presentation::campaign_dialogue::CampaignPages {
-                cue, carrier_tutorial: self.dialogue_carrier_tutorial,
+                cue: *cue, carrier_tutorial: self.dialogue_carrier_tutorial,
             };
             if let Some(end) = pages.tooltip_end(self.dialogue_line) {
-                self.renderer.draw_campaign_tooltip(&line, self.dialogue_line, end);
+                self.renderer.draw_campaign_tooltip(line.as_ref(), self.dialogue_line, end);
             } else {
-                self.renderer.draw_campaign_dialogue(speaker, &line, elapsed);
+                self.renderer.draw_campaign_dialogue(*speaker, line.as_ref(), elapsed);
             }
         } else if let Some((speaker, line, elapsed)) = ambient {
             self.renderer.draw_campaign_dialogue(speaker, line, elapsed);
@@ -3060,7 +3061,7 @@ impl NativeClient {
                         .map(|paused| if paused { "CEASE FIRE" } else { "ATTACK ON SIGHT" })
                         .unwrap_or("FIRING STATUS UNKNOWN"))
             }).unwrap_or_default();
-        let title = if let Some((_, speaker, _)) = dialogue {
+        let title = if let Some((_, speaker, _)) = dialogue.as_ref() {
             format!("Bees native | World {} | Tick {} | {speaker} speaking | L continue, K dismiss, Esc close",
                 view.world_id.0, view.tick)
         } else if let Some(result) = view.terminal_result {

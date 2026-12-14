@@ -267,19 +267,19 @@ pub enum CampaignModeUnlock {
     FishTank,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CampaignEvacuationReward {
-    ship_type: u8,
-    count: u32,
+pub(super) struct CampaignEvacuationReward {
+    pub(super) ship_type: u8,
+    pub(super) count: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CampaignEvacuationRewardTier {
-    minimum_evacuated: u32,
-    maximum_evacuated: u32,
-    ships: Vec<CampaignEvacuationReward>,
+pub(super) struct CampaignEvacuationRewardTier {
+    pub(super) minimum_evacuated: u32,
+    pub(super) maximum_evacuated: u32,
+    pub(super) ships: Vec<CampaignEvacuationReward>,
 }
 
 #[derive(Deserialize)]
@@ -348,7 +348,7 @@ impl OutcomePrerequisite {
     }
 }
 
-fn evacuation_reward_count(mission: &Mission, ship_type: u8, evacuated: u32) -> u32 {
+pub(super) fn evacuation_reward_count(mission: &Mission, ship_type: u8, evacuated: u32) -> u32 {
     mission.evacuation_reward_tiers.iter()
         .find(|tier| tier.minimum_evacuated <= evacuated &&
             evacuated <= tier.maximum_evacuated)
@@ -368,6 +368,10 @@ pub(super) fn surviving_fleet_minerals(
 }
 
 impl Mission {
+    pub(super) fn evacuation_reward_tiers(&self) -> &[CampaignEvacuationRewardTier] {
+        &self.evacuation_reward_tiers
+    }
+
     pub fn grants_mode_unlock(&self, unlock: CampaignModeUnlock) -> bool {
         self.mode_unlocks.contains(&unlock)
     }
@@ -880,7 +884,7 @@ struct SquadProgress {
     kills: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MissionProgress {
     completed: bool,
     attempted: bool,
@@ -955,7 +959,9 @@ impl CampaignProgress<'_> {
         history
     }
 
-    pub(super) fn seed_unity_fleet(&mut self, baseline: &super::unity_fleet_progress::FleetBaseline) {
+    pub(super) fn seed_unity_fleet(&mut self, baseline: &super::unity_fleet_progress::FleetBaseline)
+        -> io::Result<()>
+    {
         if let Some(opening) = &baseline.opening {
             self.banked_minerals = opening.balance;
             self.campaign_score = opening.score;
@@ -1029,6 +1035,7 @@ impl CampaignProgress<'_> {
                 self.tactics.push(tactics.clone());
             }
         }
+        Ok(())
     }
 
 
@@ -3290,9 +3297,9 @@ impl BattleCatalog {
             {
                 return Err(invalid("imported Unity fleet history conflicts with the authored campaign"));
             }
-            progress.seed_unity_fleet(&baseline);
+            progress.seed_unity_fleet(&baseline)?;
         }
-        if matches!(campaign, "original-human-challenge" | "original-bee-challenge") ||
+        if matches!(campaign.as_str(), "original-human-challenge" | "original-bee-challenge") ||
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.preparation.is_some())
         {
@@ -3308,7 +3315,7 @@ impl BattleCatalog {
                 .unwrap_or_default();
             // Unity's Challenge squad editor uses faction-visible ships;
             // only Campaign uses the separate UnlockedCampaignShips set.
-            progress.imported_unlocked_ships = if matches!(campaign,
+            progress.imported_unlocked_ships = if matches!(campaign.as_str(),
                 "original-human-challenge" | "original-bee-challenge")
             {
                 let index = if campaign == "original-human-challenge" { 1 } else { 0 };
@@ -3416,7 +3423,8 @@ impl BattleCatalog {
                     *total = total.checked_add(1)
                         .ok_or_else(|| invalid("career faction win count overflow"))?;
                 }
-                let state = progress.missions.entry(&mission.id).or_default();
+                let mut state = progress.missions.get(mission.id.as_str())
+                    .cloned().unwrap_or_default();
                 state.attempted = true;
                 state.imported_ending = false;
                 state.imported_outcome_unknown = false;
@@ -3820,6 +3828,7 @@ impl BattleCatalog {
                         fleet.loss_history_complete = true;
                     }
                 }
+                progress.missions.insert(&mission.id, state);
             }
             Ok(())
         };

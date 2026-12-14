@@ -2657,7 +2657,7 @@ fn fill_remote_polygon(pixels: &mut [u32], vertices: &[Vec2],
         let scan_y = y as f32 + 0.5;
         let mut count = 0;
         let mut previous = *screen_vertices.last().expect("validated polygon");
-        for &current in &screen_vertices {
+        for &current in screen_vertices {
             if (previous.y <= scan_y && current.y > scan_y) ||
                 (current.y <= scan_y && previous.y > scan_y)
             {
@@ -3452,6 +3452,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
     show_minimap: bool, spectator: bool,
     combat_hud_draws: &mut [u64; 14], obstacle_hull_draws: &mut u64,
+    terrain_sprite_draws: &mut u64,
     map_object_health_bars: &mut u64,
     minimap_ship_markers: &mut u64, minimap_terrain_markers: &mut u64,
     minimap_objective_markers: &mut u64,
@@ -3548,7 +3549,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                         Some(true) => {
                             *obstacle_hull_draws += 1;
                             if source_tint.is_some() || has_source_visual {
-                                stats.terrain_sprite_draws += 1;
+                                *terrain_sprite_draws += 1;
                             }
                         }
                         Some(false) => {},
@@ -5354,7 +5355,7 @@ pub fn connect_remote_with_trust(
                     dialogue_line = pages.skip(dialogue_line);
                 } else if practice_target.is_none() && advance {
                     let incomplete = tooltip_end.is_none() && !dialogue_reveal_forced &&
-                        pages.line(dialogue_line, commander_name)
+                        pages.line(dialogue_line, commander_name.as_deref())
                             .is_some_and(|(_,message)|
                                 now.saturating_duration_since(dialogue_reveal_started)
                                     .as_secs_f32() * 50.0 <
@@ -5768,7 +5769,7 @@ pub fn connect_remote_with_trust(
                 if numbered.is_some() || cycle {
                     if held_fire_active { continue; }
                     if let Some(state)=peer.state.as_ref() {
-                        let next=numbered.and_then(|number|numbered_squad(state,number))
+                        let next=numbered.and_then(|number|numbered_squad(state,u64::from(number)))
                             .or_else(|| cycle.then(|| cycle_numbered_squad(
                                 state, &selected, key != Key::PageUp,
                             )).flatten());
@@ -6455,6 +6456,7 @@ pub fn connect_remote_with_trust(
         peer.metrics.artwork_seconds+=artwork_seconds;
         peer.metrics.artwork_max_seconds=peer.metrics.artwork_max_seconds.max(artwork_seconds);
         let mut hulls = 0_u64;
+        let mut terrain_sprites = 0_u64;
         let mut map_object_health_bars = 0_u64;
         let mut map_ships = 0_u64;
         let mut map_terrain = 0_u64;
@@ -6474,7 +6476,8 @@ pub fn connect_remote_with_trust(
             controls.show_campaign_tooltips(), carrier_tutorial,
             commander_name.as_deref(), &artwork,show_art,range_overlay_active,
             minimap_visible, peer.spectator,
-            &mut combat_hud_draws, &mut hulls, &mut map_object_health_bars,
+            &mut combat_hud_draws, &mut hulls, &mut terrain_sprites,
+            &mut map_object_health_bars,
             &mut map_ships, &mut map_terrain, &mut map_objectives,
             &mut fog_masked, &mut fog_textured);
         let minimap_toggle = if minimap_toggle_available && !shooting_menu {
@@ -6753,6 +6756,7 @@ pub fn connect_remote_with_trust(
         peer.metrics.fog_masked_pixels += fog_masked;
         peer.metrics.fog_source_texture_pixels += fog_textured;
         peer.metrics.obstacle_hull_draws += hulls;
+        peer.metrics.terrain_sprite_draws += terrain_sprites;
         peer.metrics.minimap_ship_markers += map_ships;
         peer.metrics.minimap_terrain_markers += map_terrain;
         peer.metrics.minimap_objective_markers += map_objectives;

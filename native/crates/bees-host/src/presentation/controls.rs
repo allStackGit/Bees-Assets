@@ -160,7 +160,7 @@ struct UnityHotkeys {
     window_was_inactive: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum UnityInput {
     Key(Key),
     EitherShift,
@@ -653,7 +653,7 @@ enum EditMode {
     ConfirmReset,
 }
 
-pub(crate) struct NativeControls {
+pub struct NativeControls {
     path: PathBuf,
     view_preferences_path: PathBuf,
     camera: BattleViewPreferences,
@@ -677,7 +677,7 @@ fn inherited_settings_path<'a>(profile: &'a Path, legacy: Option<&'a Path>) -> &
 }
 
 impl NativeControls {
-    pub(crate) fn load_for_profile(profile_root: Option<&Path>) -> io::Result<Self> {
+    pub fn load_for_profile(profile_root: Option<&Path>) -> io::Result<Self> {
         let controls_override = std::env::var_os("BEES_NATIVE_CONTROLS");
         let legacy_path = controls_override.as_ref().map(PathBuf::from).or_else(|| {
             let config_root = if cfg!(windows) {
@@ -909,15 +909,15 @@ impl NativeControls {
         CAMERA_ACTIONS.iter().any(|action| self.unity.binding(action).is_some())
     }
 
-    pub(crate) fn show_campaign_tooltips(&self) -> bool {
+    pub fn show_campaign_tooltips(&self) -> bool {
         self.camera.campaign_tooltips.or(self.imported_view.campaign_tooltips).unwrap_or(true)
     }
 
-    pub(crate) fn has_played_before(&self) -> bool {
+    pub fn has_played_before(&self) -> bool {
         self.camera.has_played_before || self.imported_view.has_played_before
     }
 
-    pub(crate) fn mark_played_before(&mut self) {
+    pub fn mark_played_before(&mut self) {
         if self.has_played_before() { return; }
         self.camera.has_played_before = true;
         if let Err(error) = self.save_view_preferences() {
@@ -926,7 +926,7 @@ impl NativeControls {
         }
     }
 
-    pub(crate) fn disable_campaign_tooltips(&mut self) -> io::Result<()> {
+    pub fn disable_campaign_tooltips(&mut self) -> io::Result<()> {
         let previous = self.camera.campaign_tooltips;
         self.camera.campaign_tooltips = Some(false);
         if let Err(error) = self.save_view_preferences() {
@@ -940,23 +940,23 @@ impl NativeControls {
         self.camera.has_seen_carrier_intro || self.imported_view.has_seen_carrier_intro
     }
 
-    pub(crate) fn has_seen_build_interface(&self) -> bool {
+    pub fn has_seen_build_interface(&self) -> bool {
         self.camera.build_interface_intro_override.unwrap_or(
             self.camera.has_seen_build_interface || self.imported_view.has_seen_build_interface,
         )
     }
 
-    pub(crate) fn has_started_human_campaign(&self) -> bool {
+    pub fn has_started_human_campaign(&self) -> bool {
         self.camera.human_campaign_started_override.unwrap_or_else(||
             self.imported_view.has_started_human_campaign.unwrap_or(false))
     }
 
-    pub(crate) fn mark_human_campaign_started(&mut self) {
+    pub fn mark_human_campaign_started(&mut self) {
         if self.has_started_human_campaign() { return; }
         self.set_human_campaign_started(Some(true));
     }
 
-    pub(crate) fn reset_human_campaign_started(&mut self) {
+    pub fn reset_human_campaign_started(&mut self) {
         self.set_human_campaign_started(Some(false));
     }
 
@@ -969,7 +969,7 @@ impl NativeControls {
         }
     }
 
-    pub(crate) fn complete_build_interface_intro(&mut self) {
+    pub fn complete_build_interface_intro(&mut self) {
         if self.has_seen_build_interface() { return; }
         let previous_override = self.camera.build_interface_intro_override;
         self.camera.has_seen_build_interface = true;
@@ -981,7 +981,7 @@ impl NativeControls {
         }
     }
 
-    pub(crate) fn reset_build_interface_intro(&mut self) {
+    pub fn reset_build_interface_intro(&mut self) {
         let previous_seen = self.camera.has_seen_build_interface;
         let previous_override = self.camera.build_interface_intro_override;
         self.camera.has_seen_build_interface = false;

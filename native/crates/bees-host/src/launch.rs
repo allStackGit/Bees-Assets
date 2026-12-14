@@ -89,6 +89,80 @@ struct OriginalGameSources {
     stock_carrier_squads: Option<Vec<StockCarrierSquad>>,
 }
 
+/// Frozen native HiveMind opponent selection for a campaign battle.
+/// Authentication credentials remain owned by the environment.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeHiveMindFleet {
+    network: Value,
+    opponent_id: u64,
+    second_opponent_id: Option<u64>,
+    initial_delay_seconds: i32,
+    controlled_side: i32,
+}
+
+impl NativeHiveMindFleet {
+    fn controls(&self, side: i32) -> bool {
+        self.controlled_side == 0 || self.controlled_side == side
+    }
+
+    fn opponent_for_side(&self, side: i32) -> u64 {
+        if self.controlled_side == 0 && side == 2 {
+            self.second_opponent_id.expect("two-faction HiveMind profile was validated")
+        } else {
+            self.opponent_id
+        }
+    }
+}
+
+fn configured_hivemind_fleet(save_root: &Path)
+    -> Result<Option<NativeHiveMindFleet>, Box<dyn Error>>
+{
+    let override_path = env::var_os("BEES_NATIVE_HIVEMIND_FLEET_CONFIG");
+    let path = override_path.as_ref().map_or_else(
+        || save_root.join("hivemind-fleet.json"),
+        |path| PathBuf::from(path.as_os_str()));
+    if !path.exists() && override_path.is_none() { return Ok(None); }
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() ||
+        metadata.len() == 0 || metadata.len() > 32_768
+    {
+        return Err(invalid("HiveMind fleet settings must be a regular JSON file under 32 KiB").into());
+    }
+    let config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let opponent_id = config["opponent_id"].as_u64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| invalid("HiveMind fleet needs a source opponent_id"))?;
+    let second_opponent_id = config.get("second_opponent_id")
+        .map(|value| value.as_u64().filter(|&id| id > 0 && id != opponent_id)
+            .ok_or_else(|| invalid("second HiveMind opponent must be positive and distinct")))
+        .transpose()?;
+    let initial_delay_seconds = config.get("initial_command_delay_seconds")
+        .map(|value| value.as_i64().and_then(|n| i32::try_from(n).ok()))
+        .unwrap_or(Some(0)).filter(|&seconds| seconds >= 0)
+        .ok_or_else(|| invalid("HiveMind initial command delay must be a nonnegative int32"))?;
+    let mut network = config.get("hivemind").cloned()
+        .ok_or_else(|| invalid("HiveMind fleet config needs an existing HiveMind run configuration"))?;
+    if !config.as_object().is_some_and(|obj| obj.keys().all(|key| matches!(key.as_str(),
+        "hivemind" | "opponent_id" | "second_opponent_id" | "initial_command_delay_seconds")))
+    {
+        return Err(invalid("HiveMind fleet has unknown configuration fields").into());
+    }
+    network.as_object_mut()
+        .ok_or_else(|| invalid("HiveMind network settings must be an object"))?
+        .insert("issue_source_commands".to_owned(), json!(true));
+    let validated: HiveMindConfig = serde_json::from_value(network.clone())?;
+    if validated.endpoint.trim().is_empty() || validated.user_id == 0 ||
+        !validated.version.is_finite() || validated.version <= 0.0 ||
+        validated.reconnect_game_id.is_some()
+    {
+        return Err(invalid("new HiveMind fleet needs a valid endpoint, user and fresh server Game").into());
+    }
+    Ok(Some(NativeHiveMindFleet {
+        network, opponent_id, second_opponent_id, initial_delay_seconds, controlled_side: 0,
+    }))
+}
+
 #[derive(Clone, Copy)]
 struct StockFreeplayPhysics {
     collision_rows: [u32; 32],
@@ -348,6 +422,8 @@ struct ReinforcementConfig {
     /// continues to announce waves after the saved enemy roster is exhausted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repeat_after_seconds: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_squad_ids: Vec<i64>,
     squad_item_ids: Vec<i64>,
     /// Explicit physical starting center (may be outside scene bounds).
     /// Omitted for older captured waves whose ships are already positioned.
@@ -1408,6 +1484,7 @@ fn make_setup(
             Ok(bees_host::NativeReinforcementPlan {
                 activation,
                 repeat_after_seconds: wave.repeat_after_seconds,
+                saved_squad_ids: wave.saved_squad_ids.clone(),
                 squad_item_ids: wave.squad_item_ids.iter()
                     .map(|id| remapped_squads.get(id).copied().unwrap_or(*id)).collect(),
                 spawn: wave.spawn.map(vec2),
@@ -3055,7 +3132,7 @@ struct CampaignMission<'a> {
     campaign_id: &'a str,
     mission_id: &'a str,
     campaign_objective: Option<bees_gameplay::campaign_dialogue::CampaignObjectiveKind>,
-    campaign_hivemind: Option<&'a fleet_builder::NativeHiveMindFleet>,
+    campaign_hivemind: Option<&'a NativeHiveMindFleet>,
     carrier_reward_suppression: bool,
     player_side: i32,
     deployed_squads: Option<&'a [i64]>,
@@ -3080,6 +3157,8 @@ struct CampaignMission<'a> {
     retire_on_defeat_types: &'a [u8],
     grants_on_finished: bool,
     evacuation_rewards: bool,
+    advances_on_finished: bool,
+    evacuation_reward_tiers: &'a [battle_catalog::CampaignEvacuationRewardTier],
     created_squads: Option<&'a [NativeCreatedSquad]>,
     tactics: Option<&'a [NativeSavedSquadTactics]>,
     authored_roster: Option<&'a [(i64, i64, i64)]>,
@@ -3121,7 +3200,7 @@ struct CampaignReplaySetup {
     /// The source campaign's runtime HiveMind profile, frozen with the
     /// battle so offline playback can reproduce its original ownership.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    campaign_hivemind: Option<fleet_builder::NativeHiveMindFleet>,
+    campaign_hivemind: Option<NativeHiveMindFleet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deployed_squads: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3152,6 +3231,10 @@ struct CampaignReplaySetup {
     grants_on_finished: bool,
     #[serde(default)]
     evacuation_rewards: bool,
+    #[serde(default)]
+    advances_on_finished: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    evacuation_reward_tiers: Vec<battle_catalog::CampaignEvacuationRewardTier>,
     created_squads: Option<Vec<NativeCreatedSquad>>,
     tactics: Option<Vec<NativeSavedSquadTactics>>,
     authored_roster: Option<Vec<(i64, i64, i64)>>,
@@ -3204,6 +3287,8 @@ impl CampaignReplaySetup {
             retire_on_defeat_types: mission.retire_on_defeat_types.to_vec(),
             grants_on_finished: mission.grants_on_finished,
             evacuation_rewards: mission.evacuation_rewards,
+            advances_on_finished: mission.advances_on_finished,
+            evacuation_reward_tiers: mission.evacuation_reward_tiers.to_vec(),
             created_squads: mission.created_squads.map(|squads| squads.to_vec()),
             tactics: mission.tactics.map(|tactics| tactics.to_vec()),
             authored_roster: mission.authored_roster.map(|roster| roster.to_vec()),
@@ -3294,6 +3379,8 @@ impl CampaignReplaySetup {
             retire_on_defeat_types: &self.retire_on_defeat_types,
             grants_on_finished: self.grants_on_finished,
             evacuation_rewards: self.evacuation_rewards,
+            advances_on_finished: self.advances_on_finished,
+            evacuation_reward_tiers: &self.evacuation_reward_tiers,
             created_squads: self.created_squads.as_deref(),
             tactics: self.tactics.as_deref(),
             authored_roster: self.authored_roster.as_deref(),
@@ -4897,7 +4984,7 @@ fn run_session_with_freeplay_access(
             let fleets = available.iter().collect::<Vec<_>>();
             let selection = choose_saved_freeplay_deployment(
                 &config_path, &level, &fleets, freeplay, unlocked_factions, restart.preferred_player_side,
-                None, None,
+                None,
             )?;
             let (source, output) = match selection {
                 SavedFreeplaySelection::Cancelled => break,
@@ -5687,7 +5774,7 @@ fn launch_catalog_battle(
         .is_some_and(|run| run.campaign_hivemind_profile)
     {
         let mission = entry.mission.as_ref().expect("profile flag belongs to mission");
-        let mut profile = fleet_builder::configured_hivemind_fleet(output_root)?
+        let mut profile = configured_hivemind_fleet(output_root)?
             .ok_or_else(|| invalid(
                 "this original campaign mission needs a HiveMind profile in the player's native save",
             ))?;
@@ -6018,6 +6105,8 @@ fn launch_catalog_battle(
             retire_on_defeat_types: &mission.retire_on_defeat_types,
             grants_on_finished: mission.grants_on_finished(),
             evacuation_rewards: mission.evacuation_rewards,
+            advances_on_finished: mission.advances_on_finished(),
+            evacuation_reward_tiers: mission.evacuation_reward_tiers(),
             created_squads: created.as_deref(),
             tactics: tactics.as_deref(),
             authored_roster: authored.as_deref(),
@@ -7012,7 +7101,7 @@ fn run_import_unity_fleet_history(
         return Err(invalid("this campaign already has a different Unity fleet baseline").into());
     }
     let mut projected = catalog.load_progress(output)?;
-    projected.seed_unity_fleet(&baseline);
+    projected.seed_unity_fleet(&baseline)?;
     catalog.seed_unity_resume(&mut projected, side, baseline.opening.as_ref())?;
     preflight_native_fleet_edit(&catalog, root, &projected, side,
         &projected.purchases_for_side(side), &projected.authored_roster_for_side(side), 0)?;
@@ -16112,7 +16201,7 @@ fn run_battle(
             if zone.retreat_on_exit && (level.groups.is_some() ||
                 effective_survival.is_some() || effective_demolition.is_some() ||
                 effective_escort.is_some() ||
-                mission.is_some_and(|mission| !mission.advances_on_finished()))
+                mission.is_some_and(|mission| !mission.advances_on_finished))
             {
                 return Err(invalid("Campaign withdrawal requires a finish-advancing non-policy extraction mission").into());
             }
@@ -16649,6 +16738,7 @@ fn run_battle(
     let mut environment_randoms = config.levels.iter().enumerate()
         .map(|(index, level)| rl_environment_random(level.episode_seed(0), index))
         .collect::<io::Result<Vec<_>>>()?;
+    let initial_activate_audio = source_levels[0].activate_audio;
     let mut launches = Vec::with_capacity(source_levels.len());
     for (index, (source, level)) in source_levels.into_iter()
         .zip(&config.levels).enumerate()
@@ -17026,7 +17116,7 @@ fn run_battle(
                 "kind": "player_input_trace",
                 "schema_version": 6,
                 "hivemind_start_checkpoint_sha256": hivemind_start_checkpoint_sha256,
-                "source_timer_rendered": view && network.as_ref()
+                "source_timer_rendered": view && config.hivemind.as_ref()
                     .is_some_and(|network| network.issue_source_commands),
                 "run_id": config.run_id,
                 "run_config_sha256": config_digest,
@@ -17176,7 +17266,7 @@ fn run_battle(
     }
     if let Some(server) = &mut remote {
         server.set_music_location(remote_music_location);
-        server.set_game_audio_enabled(source_levels[0].activate_audio);
+        server.set_game_audio_enabled(initial_activate_audio);
         server.set_map_background(remote_map_background);
         server.set_camera_zoom_limits(remote_camera_zoom);
         server.set_camera_motion(remote_camera_motion);
@@ -18004,7 +18094,7 @@ fn run_battle(
                     bees_host::client::NativeClientAction::WorldChanged |
                     bees_host::client::NativeClientAction::SideChanged |
                     bees_host::client::NativeClientAction::Result(_)) => {
-                    if let Err(error) = finish_rendered_worlds(&mut host) {
+                    if let Err(error) = finish_rendered_worlds(&mut host, None) {
                         failed_window = Some(format!("native rendered frame completion: {error}"));
                         break 'battle;
                     }
@@ -18076,7 +18166,7 @@ fn run_battle(
                         }
                     }
                     if !step {
-                        if let Err(error) = finish_rendered_worlds(&mut host) {
+                        if let Err(error) = finish_rendered_worlds(&mut host, None) {
                             failed_window = Some(format!("native rendered frame completion: {error}"));
                             break 'battle;
                         }
@@ -18095,7 +18185,7 @@ fn run_battle(
                 },
                 Ok(bees_host::client::NativeClientAction::SaveLevel { name, supply_capacity }) => {
                     save_freeplay_from_client(client, output, &freeplay_save_source, &name, supply_capacity);
-                    if let Err(error) = finish_rendered_worlds(&mut host) {
+                    if let Err(error) = finish_rendered_worlds(&mut host, None) {
                         failed_window = Some(format!("native rendered frame completion: {error}"));
                         break 'battle;
                     }
@@ -18657,8 +18747,8 @@ fn run_battle(
                 let old_world = host.simulation().world(index)
                     .ok_or_else(|| invalid("recycled world disappeared"))?;
                 let prior_reinforcements = old_world.state.events.reinforcement_arrivals();
-                let prior_idle_ticks = old_world.state.metadata.reinforcement_idle_ticks_skipped;
-                let prior_wakeup_scans = old_world.state.metadata.reinforcement_wakeup_scans;
+                let (prior_idle_ticks, prior_wakeup_scans) =
+                    old_world.state.metadata.reinforcement_wakeup_measurements();
                 let prior_queens = old_world.state.metadata.queen_controller_measurements;
                 let mut replacement = assets.build_level_with_stage_pools(
                     authored, &old_world.state.combat,
@@ -19087,9 +19177,13 @@ fn run_battle(
                 let mut awarded = HashMap::<u8, u32>::new();
                 mission.victory_grants.iter().copied().filter(|ship| {
                     let count = awarded.entry(ship.ship_type).or_default();
-                    if *count >= battle_catalog::pluto_evacuation_reward_count(
-                        ship.ship_type, evacuated,
-                    ) { return false; }
+                    let reward_count = mission.evacuation_reward_tiers.iter()
+                        .find(|tier| tier.minimum_evacuated <= evacuated &&
+                            evacuated <= tier.maximum_evacuated)
+                        .and_then(|tier| tier.ships.iter()
+                            .find(|reward| reward.ship_type == ship.ship_type))
+                        .map_or(0, |reward| reward.count);
+                    if *count >= reward_count { return false; }
                     *count += 1;
                     true
                 }).collect()
@@ -19347,9 +19441,10 @@ fn run_battle(
     for index in 0..host.simulation().world_count() {
         if let Some(world) = host.simulation().world(index) {
             reinforcement_arrivals.merge(world.state.events.reinforcement_arrivals());
-            reinforcement_idle_ticks_skipped +=
-                world.state.metadata.reinforcement_idle_ticks_skipped;
-            reinforcement_wakeup_scans += world.state.metadata.reinforcement_wakeup_scans;
+            let (idle_ticks_skipped, wakeup_scans) =
+                world.state.metadata.reinforcement_wakeup_measurements();
+            reinforcement_idle_ticks_skipped += idle_ticks_skipped;
+            reinforcement_wakeup_scans += wakeup_scans;
             queen_controllers.merge(world.state.metadata.queen_controller_measurements);
         }
     }

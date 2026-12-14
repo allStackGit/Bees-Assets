@@ -161,7 +161,7 @@ pub(super) fn original_campaign_hulls(
         if let Some(path) = stage["config"].as_str() {
             configs.push(path);
         }
-        for outcome in ("on_victory", "on_defeat") {
+        for outcome in ["on_victory", "on_defeat"] {
             if let Some(path) = stage["mission"][outcome]["config"].as_str() {
                 configs.push(path);
             }
@@ -800,31 +800,7 @@ impl Objective {
 /// Existing durable network source configuration, supplied by the
 /// operator as BEES_NATIVE_HIVEMIND_FLEET_CONFIG. Authentication secrets
 /// remain environment-owned and are never included in the battle archive.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct NativeHiveMindFleet {
-    pub(super) network: Value,
-    pub(super) opponent_id: u64,
-    /// A distinct original BeesServer opponent for the second spectator
-    /// faction. Both share the ONE authenticated Game and command socket.
-    pub(super) second_opponent_id: Option<u64>,
-    pub(super) initial_delay_seconds: i32,
-    pub(super) controlled_side: i32,
-}
-
-impl NativeHiveMindFleet {
-    pub(super) fn controls(&self, side: i32) -> bool {
-        self.controlled_side == 0 || self.controlled_side == side
-    }
-
-    pub(super) fn opponent_for_side(&self, side: i32) -> u64 {
-        if self.controlled_side == 0 && side == 2 {
-            self.second_opponent_id.expect("two-faction HiveMind profile was validated")
-        } else {
-            self.opponent_id
-        }
-    }
-}
+use super::NativeHiveMindFleet;
 
 fn has_hivemind_profile(save_root: &Path) -> bool {
     std::env::var_os("BEES_NATIVE_HIVEMIND_FLEET_CONFIG").is_some() ||
@@ -2150,7 +2126,7 @@ fn mixed_fleet_offsets(
         .ok_or_else(|| invalid("source fighter has no sprite extents"))?;
     let home = if side == 0 { -75.0 } else { 75.0 };
     let mut offsets = vec![[0.0, 0.0]; total];
-    let mut occupied = vec![(home, 0.0, fighter_size.x * 0.5, fighter_size.y * 0.5)];
+    let mut occupied = vec![(home, 0.0_f32, fighter_size.x * 0.5, fighter_size.y * 0.5)];
     // Preserve every old 320x200 placement. On a larger authored native
     // arena, expand only AFTER the established placement cells run out.
     // This allows original Dreadnoughts and Flagships to form substantial
@@ -3291,7 +3267,7 @@ pub(super) fn archive(
         let archetype = selected.mix[side].support_type(side);
         let template = available.iter().find(|ship|
             ship["side"].as_i64() == Some(side_id) &&
-            ship["ship_type"].as_u64() == Some(archetype)
+            ship["ship_type"].as_u64() == Some(u64::from(archetype))
         ).ok_or_else(|| invalid("native mixed fleet is missing its source support archetype"))?;
         let ship_id = 13 + side as i64;
         let squad_id = 103 + side as i64;
@@ -3341,7 +3317,7 @@ pub(super) fn archive(
         let specialist_type = selected.mix[side].specialist_type(side);
         let template = available.iter().find(|ship|
             ship["side"].as_i64() == Some(side_id) &&
-            ship["ship_type"].as_u64() == Some(specialist_type)
+            ship["ship_type"].as_u64() == Some(u64::from(specialist_type))
         ).ok_or_else(|| invalid("native specialist hull has no authentic source archetype"))?;
         let ship_id = 15 + side as i64;
         let squad_id = 105 + side as i64;
@@ -4183,7 +4159,7 @@ pub(super) fn archive(
             invalid("fleet source scene must be a JSON object"))?
             .entry("map_objects").or_insert_with(|| json!([]));
         let mut target = if original_game {
-            let mut source = environment.original_map_object.clone()
+            let mut source = selected.original_map_object.clone()
                 .ok_or_else(|| invalid(
                     "original demolition game has no authored physical MapObject",
                 ))?;
@@ -4473,7 +4449,7 @@ pub(super) fn archive(
             .ok_or_else(|| invalid("Fish Tank physical budget overflows"))?;
         let series_budget = per_battle_budget
             .checked_mul(selected.spectator_episodes as u64)
-            .ok_or_else(|| invalid("Fish Tank series round budget overflows"))?
+            .ok_or_else(|| invalid("Fish Tank series round budget overflows"))?;
         run["max_rounds"] = json!(series_budget);
         run["episodes_per_world"] = json!(selected.spectator_episodes);
         if selected.spectator_episodes > 1 {

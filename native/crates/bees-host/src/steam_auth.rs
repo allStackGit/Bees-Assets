@@ -176,7 +176,7 @@ impl SteamApi {
 
     fn has_played_before(&self) -> Option<bool> {
         if thread::current().id() != self.owner { return None; }
-        let (Some(stats), Some(get_stat)) =
+        let Some((stats, get_stat)) =
             (!self.steam_user_stats.is_null()).then_some(self.steam_user_stats)
                 .zip(self.get_stat_int32)
         else { return None; };
@@ -332,7 +332,7 @@ impl DynamicLibrary {
         ));
         for path in candidates {
             if path.is_file() {
-                if let Ok(library) = Self::open_path(&path) { return Ok(library); }
+                if let Ok(library) = Self::open_path(path.as_os_str()) { return Ok(library); }
             }
         }
         // Also permit normal platform loader paths for packaged installations.
