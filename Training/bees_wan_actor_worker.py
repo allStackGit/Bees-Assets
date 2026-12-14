@@ -190,14 +190,37 @@ class _FrozenInferenceLane:
                             self._profiler.observe_inference_batch(len(combined))
                         offset = 0
                         replies = []
-                        for wave, index, _, steps in group:
-                            end = offset + len(steps)
-                            action = _slice_local_inference(info.action, offset, end)
-                            env_action = (action if info.env_action is info.action else
-                                          _slice_local_inference(info.env_action, offset, end))
-                            replies.append((wave, index, True,
-                                            {"action": action, "env_action": env_action}))
-                            offset = end
+                        changed_mappings = set()
+                        # Historical actions never enter PPO. For mapped
+                        # inference-only roles, publish environment rows
+                        # directly and return just the completion record.
+                        # The collector still owns trajectory accounting.
+                        try:
+                            for wave, index, _, steps in group:
+                                end = offset + len(steps)
+                                targets = getattr(steps,"_bees_shared_action_targets",())
+                                if targets:
+                                    continuous = info.env_action.continuous[offset:end]
+                                    discrete = info.env_action.discrete[offset:end]
+                                    if not (np.isfinite(continuous).all()
+                                            and np.isfinite(discrete).all()):
+                                        raise RuntimeError("Nonfinite frozen arena actions.")
+                                    mappings.write(steps,continuous,discrete)
+                                    mappings.publish_early(steps,packed=False,changed=changed_mappings)
+                                complete = bool(targets) and sum(
+                                    target[4]-target[3] for target in targets)==len(steps)
+                                if complete:
+                                    value = ("shared-frozen-action-rows",11,11)
+                                else:
+                                    action = _slice_local_inference(info.action, offset, end)
+                                    env_action = (action if info.env_action is info.action else
+                                                  _slice_local_inference(info.env_action, offset, end))
+                                    value = {"action":action,"env_action":env_action}
+                                replies.append((wave,index,True,value))
+                                offset=end
+                        finally:
+                            for memory in changed_mappings:
+                                memory.notify()
                     except Exception as exc:
                         # Never publish a partial successful group followed
                         # by duplicate failure replies for those same keys.
@@ -3836,6 +3859,7 @@ class _RolloutStageProfiler:
         "action_prepare_dispatch_worker", "upload_only_collector_wait",
         "sampled_upload_blocked_ready_worker_wait", "sampled_inference_pending_worker_wait",
         "trajectory_processing", "trajectory_collection",
+        "rollout_early_submission", "rollout_step_remap",
         "upload_queue_wait", "upload_encode", "upload_http",
         "upload_broker_body_read", "upload_broker_decode",
         "upload_broker_submit", "upload_broker_queue", "upload_http_remainder",
@@ -8341,15 +8365,19 @@ class ActorSession:
                         raise TimeoutError("WAN rollout made no Unity progress with "
                                            "admitted workers: "+self._unity_worker_diagnostics())
                 continue
+            remap_started = time.perf_counter()
+            mapped_steps = _remap_completed_steps(self.manager,local_steps,self.worker_offset)
+            self._rollout_profiler.observe("rollout_step_remap",time.perf_counter()-remap_started)
+            # Launch independent inference while the rollout thread
+            # consumes the previous transition. Do not charge this work
+            # to trajectory processing as well as inference preparation.
+            if self._local_inference is not None:
+                submit_started = time.perf_counter()
+                self.manager._queue_steps(submit_before_processing=True)
+                self._rollout_profiler.observe("rollout_early_submission",
+                                               time.perf_counter()-submit_started)
             process_started = time.perf_counter()
             try:
-                mapped_steps = _remap_completed_steps(self.manager, local_steps, self.worker_offset)
-                # Launch the independent forward pass while the rollout
-                # thread consumes previous actions and builds trajectories.
-                # The manager does not deliver these replies until the
-                # ordinary dispatch phase below, after experience admission.
-                if self._local_inference is not None:
-                    self.manager._queue_steps(submit_before_processing=True)
                 self.manager.process_steps(mapped_steps)
                 with self._throughput_lock:
                     self._completed_unity_steps_total += len(mapped_steps)

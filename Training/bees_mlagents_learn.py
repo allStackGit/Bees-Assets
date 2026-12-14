@@ -1058,7 +1058,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             manager = self.agent_managers.get(name)
             inference_only = (getattr(manager,"_direct_prepared",False)
                               and not manager._retain_training)
-            mapped = isinstance(run_out, tuple) and run_out[0] == "shared-action-rows"
+            frozen_mapped = isinstance(run_out,tuple) and run_out[0]=="shared-frozen-action-rows"
+            mapped = frozen_mapped or (isinstance(run_out,tuple) and run_out[0]=="shared-action-rows")
+            if frozen_mapped and not (frozen and inference_only):
+                raise RuntimeError("Frozen mapped completion requires an inference-only historical role.")
             direct = getattr(shared_steps, "_bees_shared_action_targets", ())
             direct_ranges = {(target[3], target[4]): target[:3] for target in direct}
             if mapped:
@@ -1080,7 +1083,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         if memory.path.name != filename or worker.arena != arena:
                             raise RuntimeError("Shared inference completion changed arena ownership.")
                         if inference_only:
-                            if not worker.early_pending:
+                            # The CPU lane validates its exact environment
+                            # columns before writing; it does not populate
+                            # the packed Torch sampling/log-prob columns.
+                            if not frozen_mapped and not worker.early_pending:
                                 memory.check_packed_actions(arena,first,end-start)
                             # The arena already owns the environment actions.
                             # A frozen collector only counts genuine decisions.
@@ -1141,18 +1147,33 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 ids = []
                 ranges = []
                 start = 0
+                local_frozen = getattr(policy,"_bees_local_frozen",False)
                 for worker,decisions in entries:
                     end = start+len(decisions)
                     ranges.append((worker,decisions,start,end))
-                    ids.extend(get_global_agent_id(worker.worker_id,int(agent))
-                               for agent in decisions.agent_id)
+                    if not local_frozen:
+                        ids.extend(get_global_agent_id(worker.worker_id,int(agent))
+                                   for agent in decisions.agent_id)
                     start = end
+                if local_frozen:
+                    # The frozen lane is feed-forward, validates only the
+                    # row count and never reads global agent identities.
+                    ids = steps.agent_id
                 targets = []
-                for worker,decisions,start,end in ranges:
-                    destination = getattr(worker, "action_destination", None)
-                    target = destination(behavior_name, decisions) if destination else None
-                    if target is not None and not getattr(policy, "_bees_local_frozen", False):
-                        targets.append((*target, start, end))
+                local_frozen = getattr(policy,"_bees_local_frozen",False)
+                manager = self.agent_managers.get(behavior_name)
+                # Windows retains its explicit shared-file retirement
+                # owner. On Linux the immutable CPU lane can publish
+                # historical environment actions into disjoint arena rows.
+                direct_allowed = not local_frozen or (
+                    os.name!="nt" and getattr(manager,"_direct_prepared",False)
+                    and not manager._retain_training)
+                if direct_allowed:
+                    for worker,decisions,start,end in ranges:
+                        destination = getattr(worker,"action_destination",None)
+                        target = destination(behavior_name,decisions) if destination else None
+                        if target is not None:
+                            targets.append((*target,start,end))
                 if targets:
                     steps._bees_shared_action_targets = tuple(targets)
                 elif hasattr(steps, "_bees_shared_action_targets"):

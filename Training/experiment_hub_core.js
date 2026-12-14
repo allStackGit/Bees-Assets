@@ -669,11 +669,17 @@ function measuredBeesInference(parameters,resources,history,machineId=null) {
 function resolveBeesResources(parameters,resources,history=[],machineId=null) {
     const result={...parameters};
     if(result.local_collectors===-1) {
-        // Initial topology is deliberately conservative; the live scaler
-        // measures whether more environments actually improve PPO throughput.
+        // A separate inference GPU leaves collection CPU-bound well
+        // before the host CPU lease is saturated. Each independent rollout
+        // process has a serial trajectory loop and a frozen inference lane.
+        // Allocate automatic dual-GPU jobs enough owners to use the CPU;
+        // explicit collector counts and single-GPU placements stay intact.
         const maxActors=Math.min(8,resources.cpus);
+        const separate=result.device==='cuda'&&resources.gpu_count===2&&
+            ['auto','separate'].includes(result.inference_device);
+        const cpusPerActor=separate?4:8;
         result.local_collectors=Math.max(1,Math.min(maxActors,
-            Math.max(Math.ceil(resources.cpus/8),Math.ceil(result.envs/64)),
+            Math.max(Math.ceil(resources.cpus/cpusPerActor),Math.ceil(result.envs/64)),
             result.envs||maxActors));
     }
     if(result.envs===0) {
