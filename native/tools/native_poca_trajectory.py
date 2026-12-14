@@ -2,6 +2,20 @@
 
 from typing import Any, NamedTuple
 
+_DEFAULT_ACTION_MASKS = {}
+
+
+def _default_action_mask(shape):
+    import numpy as np
+
+    key = tuple(int(dimension) for dimension in shape)
+    mask = _DEFAULT_ACTION_MASKS.get(key)
+    if mask is None:
+        mask = np.ones(key, dtype=np.float32)
+        mask.setflags(write=False)
+        _DEFAULT_ACTION_MASKS[key] = mask
+    return mask
+
 
 class NativeAgentStatus(NamedTuple):
     obs: Any
@@ -262,7 +276,7 @@ class NativePocaTrajectory:
             else:
                 action_shape = experience.action.discrete.shape
                 action_mask_field.append(
-                    np.ones(action_shape, dtype=np.float32), padding_value=1
+                    _default_action_mask(action_shape), padding_value=1
                 )
             previous_action_field.append(experience.prev_action)
             environment_rewards_field.append(experience.reward)
