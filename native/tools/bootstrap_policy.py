@@ -227,7 +227,6 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     import torch
     import yaml
     from mlagents.trainers.settings import TorchSettings
-    from mlagents.trainers.policy.torch_policy import TorchPolicy
     from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
 
@@ -238,7 +237,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     torch.set_default_device(None)
     document = yaml.safe_load(trainer_config.read_text(encoding="utf-8"))
     from bees_mlagents_ppo_compat import native_poca_optimizer_type
-    from native_poca_round import NativePocaSettings
+    from native_poca_round import NativePocaPolicy, NativePocaSettings
 
     native_settings = NativePocaSettings.from_document(document)
     network = native_settings.network_settings
@@ -324,12 +323,13 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         )
     sync_directory(output)
 
-    policy = TorchPolicy(
+    policy = NativePocaPolicy(
         100,
         mlagents_behavior_spec(),
         network,
         SimpleActor,
         {"conditional_sigma": False, "tanh_squash": False},
+        "cpu",
     )
     optimizer = native_poca_optimizer_type()(
         policy, native_settings.optimizer_config,

@@ -1898,7 +1898,6 @@ def main(argv=None):
     elif _TORCH_THREAD_COUNT != args.torch_threads:
         raise ValueError("resident learner cannot change Torch thread counts")
     import yaml
-    from mlagents.trainers.policy.torch_policy import TorchPolicy
     from mlagents.trainers.settings import TorchSettings
     from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
@@ -1906,6 +1905,7 @@ def main(argv=None):
         native_poca_optimizer_type, native_poca_update_policy,
     )
     from native_poca_round import (
+        NativePocaPolicy,
         NativePocaRound,
         NativePocaSettings,
     )
@@ -2065,12 +2065,13 @@ def main(argv=None):
     if learner_workers > 1:
         torch.distributed.barrier()
     def policy_factory(seed, behavior_spec):
-        return TorchPolicy(
+        return NativePocaPolicy(
             seed,
             behavior_spec,
             native_settings.network_settings,
             SimpleActor,
             {"conditional_sigma": False, "tanh_squash": False},
+            device,
         )
 
     optimizer_type = native_poca_optimizer_type()

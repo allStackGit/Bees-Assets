@@ -161,6 +161,68 @@ class NativePocaSettings:
         )
 
 
+class NativePocaPolicy:
+    """Native owner of the actor contract required by the POCA optimizer."""
+
+    def __init__(
+        self, seed, behavior_spec, network_settings, actor_type, actor_kwargs,
+        device,
+    ):
+        import torch
+
+        self.seed = seed
+        self.behavior_spec = behavior_spec
+        self.network_settings = network_settings
+        self.normalize = network_settings.normalize
+        self.use_recurrent = network_settings.memory is not None
+        if self.use_recurrent:
+            raise ValueError("native POCA policy currently requires feed-forward settings")
+        self.sequence_length = 1
+        self.actor = actor_type(
+            observation_specs=behavior_spec.observation_specs,
+            network_settings=network_settings,
+            action_spec=behavior_spec.action_spec,
+            **actor_kwargs,
+        ).to(device)
+        self.m_size = self.actor.memory_size
+
+        class GlobalStepState(torch.nn.Module):
+            """Retain the checkpoint key used by the original POCA actor."""
+
+            def __init__(self):
+                super().__init__()
+                value = torch.Tensor([0]).to(torch.int64)
+                self.register_parameter(
+                    "_GlobalSteps__global_step",
+                    torch.nn.Parameter(value, requires_grad=False),
+                )
+
+            @property
+            def current_step(self):
+                return int(self._GlobalSteps__global_step.item())
+
+            @current_step.setter
+            def current_step(self, value):
+                with torch.no_grad():
+                    self._GlobalSteps__global_step.fill_(value)
+
+            def increment(self, value):
+                with torch.no_grad():
+                    self._GlobalSteps__global_step.add_(value)
+
+        self.global_step = GlobalStepState()
+
+    def get_current_step(self):
+        return self.global_step.current_step
+
+    def increment_step(self, steps):
+        self.global_step.increment(steps)
+        return self.get_current_step()
+
+    def get_modules(self):
+        return {"Policy": self.actor, "global_step": self.global_step}
+
+
 class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""
 
