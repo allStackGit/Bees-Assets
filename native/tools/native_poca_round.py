@@ -116,6 +116,18 @@ class NativePocaRound:
         self._step = policy.get_current_step()
 
     @property
+    def reward_signals(self):
+        """Reward-signal implementations used by trajectory bookkeeping."""
+        if self.optimizer is None:
+            raise RuntimeError("native POCA round has no initialized optimizer")
+        return self.optimizer.reward_signals
+
+    @property
+    def lambd(self):
+        """POCA return parameter without exposing trainer hyperparameters."""
+        return self.hyperparameters.lambd
+
+    @property
     def should_accept_trajectory(self):
         return self.is_training and self._step <= self.max_steps
 

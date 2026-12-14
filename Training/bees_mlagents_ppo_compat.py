@@ -2296,6 +2296,12 @@ def _complete_poca_trajectory(
     from mlagents.trainers.trainer.trainer_utils import lambda_return
 
     agent_id = trajectory.agent_id
+    reward_signals = getattr(trainer, "reward_signals", None)
+    if reward_signals is None:
+        reward_signals = trainer.optimizer.reward_signals
+    lambd = getattr(trainer, "lambd", None)
+    if lambd is None:
+        lambd = trainer.hyperparameters.lambd
 
     for name, values in value_estimates.items():
         agent_buffer_trajectory[
@@ -2307,14 +2313,14 @@ def _complete_poca_trajectory(
         _add_optional_poca_stat(
             trainer,
             "_stats_reporter",
-            f"Policy/{trainer.optimizer.reward_signals[name].name.capitalize()} "
+            f"Policy/{reward_signals[name].name.capitalize()} "
             "Baseline Estimate",
             np.mean(baseline_estimates[name]),
         )
         _add_optional_poca_stat(
             trainer,
             "_stats_reporter",
-            f"Policy/{trainer.optimizer.reward_signals[name].name.capitalize()} "
+            f"Policy/{reward_signals[name].name.capitalize()} "
             "Value Estimate",
             np.mean(value_estimates[name]),
         )
@@ -2326,7 +2332,7 @@ def _complete_poca_trajectory(
         agent_buffer_trajectory[BufferKey.GROUP_REWARD]
     )
 
-    for name, reward_signal in trainer.optimizer.reward_signals.items():
+    for name, reward_signal in reward_signals.items():
         evaluate_result = (
             reward_signal.evaluate(agent_buffer_trajectory)
             * reward_signal.strength
@@ -2340,7 +2346,7 @@ def _complete_poca_trajectory(
     # one full trajectory-sized array per signal.
     global_advantages = None
     advantage_count = 0
-    for name in trainer.optimizer.reward_signals:
+    for name in reward_signals:
         local_rewards = np.asarray(
             agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)],
             dtype=np.float32,
@@ -2361,8 +2367,8 @@ def _complete_poca_trajectory(
         lambd_returns = lambda_return(
             r=local_rewards,
             value_estimates=v_estimates,
-            gamma=trainer.optimizer.reward_signals[name].gamma,
-            lambd=trainer.hyperparameters.lambd,
+            gamma=reward_signals[name].gamma,
+            lambd=lambd,
             value_next=value_next[name],
         )
         local_advantage = (
