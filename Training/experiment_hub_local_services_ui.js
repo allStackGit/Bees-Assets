@@ -581,11 +581,18 @@
             await update();
         }
     }
+    let statusRequests=0,statusSequence=0,statusAppliedSequence=0;
     async function update() {
+        statusRequests++;
+        const sequence=++statusSequence;
         try {
-            const response=await fetch('/api/hub/local-services',{cache:'no-store'});
+            const response=await fetch('/api/hub/local-services',{
+                cache:'no-store',signal:AbortSignal.timeout(60000),
+            });
             const data=await response.json();
             if(!response.ok)throw Error(data.error||'Service status unavailable.');
+            if(sequence<statusAppliedSequence)return;
+            statusAppliedSequence=sequence;
             state=data;
             renderEvaluators(data.evaluators);
             renderRemoteEvaluators(data.remote_evaluators);
@@ -626,6 +633,7 @@
                     :(blocked?' Local agent restart also requires all jobs to be idle because its machine identity was not verified.':''))+
                 (unavailable.length?' Evaluator readiness — '+unavailable.join('; ')+'.':'');
         }catch(error){
+            if(sequence<statusAppliedSequence)return;
             state=null;
             if(evaluatorSetup)evaluatorSetup.disabled=true;
             if(courierSetup)courierSetup.disabled=true;
@@ -633,7 +641,7 @@
             agent.disabled=true;
             if(tinyConnect)tinyConnect.disabled=true;
             message.textContent='Could not reach coordinator: '+error.message;
-        }
+        }finally{statusRequests--;}
     }
     async function restart(service) {
         if(!state||busy||!state[service]?.managed)return;
@@ -695,7 +703,7 @@
     // The coordinator may accept its first agent capability heartbeat after
     // this panel renders (or after the 3s/9s restart checks). Reconcile the
     // observed readiness without requiring a manual browser refresh.
-    setInterval(()=>{if(!busy&&document.visibilityState!=='hidden')update();},15000);
+    setInterval(()=>{if(!busy&&!statusRequests&&document.visibilityState!=='hidden')update();},15000);
     coordinator.addEventListener('click',()=>restart('coordinator'));
     agent.addEventListener('click',()=>restart('agent'));
     update();

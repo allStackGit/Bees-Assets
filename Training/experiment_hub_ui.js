@@ -250,7 +250,11 @@ function hubEvaluationMetricSummary(runs,metricKey,identity) {
         (samples.length===0?' No recorded results for this metric yet.':
             ' Dashed guides connect recorded checkpoints only; intermediate model performance was not evaluated.');
 }
+// A render uses immutable run snapshots. Reuse the same evaluated points
+// across the metric catalog, charts, summaries and exports.
+const hubComparisonPointCache=new WeakMap();
 function hubComparisonPoints(run) {
+    if(hubComparisonPointCache.has(run))return hubComparisonPointCache.get(run);
     const training=run.points.length?run.points:
         [run.job.live_execution?.progress||run.job.final_progress].filter(Boolean);
     // Native chart payloads retain one verified definition per immutable
@@ -319,8 +323,10 @@ function hubComparisonPoints(run) {
             };
         });
     // Independent evaluations never synthesize trainer timing metrics.
-    return evaluated.length?[...training,...evaluated].sort((a,b)=>
+    const points=evaluated.length?[...training,...evaluated].sort((a,b)=>
         (a.steps_completed??0)-(b.steps_completed??0)):training;
+    hubComparisonPointCache.set(run,points);
+    return points;
 }
 // Use observed scheduled stages, not replayed arena stages or inferred
 // wall-clock boundaries. Sparse histories mark the first retained sample
@@ -2194,9 +2200,14 @@ function approvedTinyBrainsProfiles(machines) {
         'Pull and rebuild the Halifax Unity worker? Close the Bees Unity Editor first. Training will not be stopped; the new worker release will be selected for safe idle adoption.');
     desktopControls.append(desktopMessage);
     versionControls.after(desktopControls);
+    let versionChecking=false;
     async function checkVersion() {
+        if(versionChecking)return;
+        versionChecking=true;
         try {
-            const response=await fetch('/api/hub/software/version',{cache:'no-store'});
+            const response=await fetch('/api/hub/software/version',{
+                cache:'no-store',signal:AbortSignal.timeout(60000),
+            });
             if(!response.ok)
                 throw Error('HTTP '+response.status);
             const data=await response.json();
@@ -2254,7 +2265,7 @@ function approvedTinyBrainsProfiles(machines) {
             status.textContent=initial+' · Update check unavailable: '+
                 String(error.message||error);
             showUpdate('yellow','Hub source check unavailable');
-        }
+        }finally{versionChecking=false;}
     }
     checkVersion();
     setInterval(checkVersion,10000);
@@ -11308,16 +11319,22 @@ document.addEventListener('DOMContentLoaded', () => {
             $('hub-lease-rows').append(tr);
         }
     }
+    let stateRequests=0,stateRequestSequence=0,stateAppliedSequence=0;
     async function reload() {
+        stateRequests++;
+        const sequence=++stateRequestSequence;
         try {
+            const options={cache:'no-store',signal:AbortSignal.timeout(60000)};
             const [r,catalog]=await Promise.all([
-                fetch('/api/hub/state',{cache:'no-store'}),
-                fetch('/api/hub/software/releases',{cache:'no-store'})
+                fetch('/api/hub/state',options),
+                fetch('/api/hub/software/releases',options)
                     .then(response=>response.ok?response.json():null)
                     .catch(()=>null),
             ]);
             const data=await r.json();
             if(!r.ok)throw Error(data.error||'Hub state unavailable');
+            if(sequence<stateAppliedSequence)return;
+            stateAppliedSequence=sequence;
             data.software_release_catalog=catalog;
             const apply=()=>{
                 state=data;
@@ -11359,7 +11376,9 @@ document.addEventListener('DOMContentLoaded', () => {
             };
             if(tab==='compare')withCompareViewport(apply);
             else apply();
-        }catch(e){feedback('hub-config-message',e.message);}
+        }catch(e){
+            if(sequence>=stateAppliedSequence)feedback('hub-config-message',e.message);
+        }finally{stateRequests--;}
     }
     function populateBeesForm(p) {
         if(!p || typeof p!=='object' || !p.trainer)throw Error('Not a Bees training definition.');
@@ -13232,9 +13251,11 @@ document.addEventListener('DOMContentLoaded', () => {
     selectTab(tab);
     reload();
     setInterval(()=>{
-        // Chart polling is independent of the larger state/catalog refresh.
+        if(document.visibilityState==='hidden')return;
+        // Chart polling remains independent, but slow requests must not
+        // accumulate another complete state/catalog fetch every ten seconds.
         if(tab==='compare')loadComparison();
-        reload();
+        if(!stateRequests)reload();
         if(tab==='train')loadBeesControl();
         if(tab==='monitor'&&project==='bees')loadMonitorBees();
         if(tab==='machines')loadLiveBeesWorkers();

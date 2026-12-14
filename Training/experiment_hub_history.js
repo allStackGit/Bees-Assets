@@ -67,6 +67,10 @@ function validatedEntry(entry) {
 class ProgressHistory {
     constructor(file=null) {
         this.byJob=new Map();
+        // Cache only the most recently requested Bees chart, not every
+        // archived run. Raw samples remain the sole durable history.
+        this.chartJob=null;
+        this.chartCache=new WeakMap();
         this.file=file;
         this.directory=file?file+'.d':null;
         this.dirtyJobs=new Set();
@@ -338,6 +342,13 @@ class ProgressHistory {
         return entry?[entry.last_received_ms,entry.points.length,
             entry.points.at(-1)?.source_modified_at]:null;
     }
+    chartPoints(jobId,entry) {
+        if(this.chartJob!==jobId) {
+            this.chartJob=jobId;
+            this.chartCache=new WeakMap();
+        }
+        return chartGameplayPoints(entry.points,this.chartCache);
+    }
     snapshot(projectId,knownJobs) {
         const known=new Set(knownJobs.filter(j=>j.project_id===projectId)
             .map(j=>j.id));
@@ -350,7 +361,7 @@ class ProgressHistory {
                 e.project_id===projectId&&known.has(id))
                 .map(([jobId,e])=>({
                     job_id:jobId,points:['bees_native','bees_rollout'].includes(e.project_id)
-                        ?chartGameplayPoints(e.points):e.points.map(p=>({...p})),
+                        ?this.chartPoints(jobId,e):e.points.map(p=>({...p})),
                 })),
         };
     }

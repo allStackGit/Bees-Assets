@@ -171,17 +171,30 @@ function withoutGameplay(metrics) {
         ['training_episode_window','draw_count','timeout_count'].includes(key))delete result[key];
     return result;
 }
-function chartGameplayPoints(points) {
-    let previous=null;
+function chartGameplayPoints(points,cache=null) {
+    let previous=null,previousPoint=null;
     return points.map(point=>{
-        const current=gameplayMetrics(point.metrics);
-        const metrics=withoutGameplay(point.metrics);
-        if(!current.bees_raw_epoch)return {...point,metrics};
-        const result=intervalMetrics(current,previous);
-        previous=current;
-        return {...point,metrics:{...metrics,...result.metrics},
-            metric_weights:result.weights,
-            break_before:point.break_before||Boolean(result.reset)};
+        // Retained points are immutable. A coalesced or decimated point is a
+        // new object; a different predecessor invalidates the interval.
+        let item=cache?.get(point);
+        if(!item||item.previousPoint!==previousPoint) {
+            const current=gameplayMetrics(point.metrics);
+            const metrics=withoutGameplay(point.metrics);
+            let rendered={...point,metrics};
+            if(current.bees_raw_epoch) {
+                const result=intervalMetrics(current,previous);
+                rendered={...point,metrics:{...metrics,...result.metrics},
+                    metric_weights:result.weights,
+                    break_before:point.break_before||Boolean(result.reset)};
+            }
+            item={previousPoint,current,rendered};
+            cache?.set(point,item);
+        }
+        if(item.current.bees_raw_epoch) {
+            previous=item.current;
+            previousPoint=point;
+        }
+        return item.rendered;
     });
 }
 module.exports={GAMEPLAY_METRICS,SHIP_TYPE_METRICS,gameplayLoggingMask,gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};
