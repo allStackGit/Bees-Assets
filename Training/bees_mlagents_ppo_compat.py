@@ -2008,45 +2008,53 @@ def _merge_agent_buffers(buffers):
     return merged
 
 
+_NATIVE_POCA_KEY_ADAPTER = None
+
+
 def _adapt_native_poca_buffer_keys(buffer):
     """Translate native field labels once before the ML-Agents update boundary."""
 
-    from mlagents.trainers.buffer import BufferKey, ObservationKeyPrefix
-    from bees_native_poca_buffer import NativePocaFieldKey as NativeKey
+    global _NATIVE_POCA_KEY_ADAPTER
+    if _NATIVE_POCA_KEY_ADAPTER is None:
+        from mlagents.trainers.buffer import BufferKey, ObservationKeyPrefix
+        from bees_native_poca_buffer import NativePocaFieldKey as NativeKey
 
-    native_keys = {
-        NativeKey.ACTION_MASK: BufferKey.ACTION_MASK,
-        NativeKey.CONTINUOUS_ACTION: BufferKey.CONTINUOUS_ACTION,
-        NativeKey.NEXT_CONT_ACTION: BufferKey.NEXT_CONT_ACTION,
-        NativeKey.CONTINUOUS_LOG_PROBS: BufferKey.CONTINUOUS_LOG_PROBS,
-        NativeKey.DISCRETE_ACTION: BufferKey.DISCRETE_ACTION,
-        NativeKey.NEXT_DISC_ACTION: BufferKey.NEXT_DISC_ACTION,
-        NativeKey.DISCRETE_LOG_PROBS: BufferKey.DISCRETE_LOG_PROBS,
-        NativeKey.DONE: BufferKey.DONE,
-        NativeKey.ENVIRONMENT_REWARDS: BufferKey.ENVIRONMENT_REWARDS,
-        NativeKey.MASKS: BufferKey.MASKS,
-        NativeKey.MEMORY: BufferKey.MEMORY,
-        NativeKey.PREV_ACTION: BufferKey.PREV_ACTION,
-        NativeKey.GROUP_DONES: BufferKey.GROUP_DONES,
-        NativeKey.GROUPMATE_REWARDS: BufferKey.GROUPMATE_REWARDS,
-        NativeKey.GROUP_REWARD: BufferKey.GROUP_REWARD,
-        NativeKey.GROUP_CONTINUOUS_ACTION: BufferKey.GROUP_CONTINUOUS_ACTION,
-        NativeKey.GROUP_DISCRETE_ACTION: BufferKey.GROUP_DISCRETE_ACTION,
-        NativeKey.GROUP_NEXT_CONT_ACTION: BufferKey.GROUP_NEXT_CONT_ACTION,
-        NativeKey.GROUP_NEXT_DISC_ACTION: BufferKey.GROUP_NEXT_DISC_ACTION,
-    }
+        native_keys = {
+            NativeKey.ACTION_MASK: BufferKey.ACTION_MASK,
+            NativeKey.CONTINUOUS_ACTION: BufferKey.CONTINUOUS_ACTION,
+            NativeKey.NEXT_CONT_ACTION: BufferKey.NEXT_CONT_ACTION,
+            NativeKey.CONTINUOUS_LOG_PROBS: BufferKey.CONTINUOUS_LOG_PROBS,
+            NativeKey.DISCRETE_ACTION: BufferKey.DISCRETE_ACTION,
+            NativeKey.NEXT_DISC_ACTION: BufferKey.NEXT_DISC_ACTION,
+            NativeKey.DISCRETE_LOG_PROBS: BufferKey.DISCRETE_LOG_PROBS,
+            NativeKey.DONE: BufferKey.DONE,
+            NativeKey.ENVIRONMENT_REWARDS: BufferKey.ENVIRONMENT_REWARDS,
+            NativeKey.MASKS: BufferKey.MASKS,
+            NativeKey.MEMORY: BufferKey.MEMORY,
+            NativeKey.PREV_ACTION: BufferKey.PREV_ACTION,
+            NativeKey.GROUP_DONES: BufferKey.GROUP_DONES,
+            NativeKey.GROUPMATE_REWARDS: BufferKey.GROUPMATE_REWARDS,
+            NativeKey.GROUP_REWARD: BufferKey.GROUP_REWARD,
+            NativeKey.GROUP_CONTINUOUS_ACTION: BufferKey.GROUP_CONTINUOUS_ACTION,
+            NativeKey.GROUP_DISCRETE_ACTION: BufferKey.GROUP_DISCRETE_ACTION,
+            NativeKey.GROUP_NEXT_CONT_ACTION: BufferKey.GROUP_NEXT_CONT_ACTION,
+            NativeKey.GROUP_NEXT_DISC_ACTION: BufferKey.GROUP_NEXT_DISC_ACTION,
+        }
 
-    def to_mlagents_key(key):
-        if isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str):
-            return ObservationKeyPrefix(key[0]), key[1]
-        if isinstance(key, str):
-            try:
-                return native_keys[key]
-            except KeyError as error:
-                raise ValueError(f"unknown native POCA buffer key: {key}") from error
-        return key
+        def to_mlagents_key(key):
+            if isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str):
+                return ObservationKeyPrefix(key[0]), key[1]
+            if isinstance(key, str):
+                try:
+                    return native_keys[key]
+                except KeyError as error:
+                    raise ValueError(
+                        f"unknown native POCA buffer key: {key}"
+                    ) from error
+            return key
 
-    buffer.remap_keys(to_mlagents_key)
+        _NATIVE_POCA_KEY_ADAPTER = to_mlagents_key
+    buffer.remap_keys(_NATIVE_POCA_KEY_ADAPTER)
 
 
 def _build_poca_next_observation_buffer(trajectories, n_obs):
