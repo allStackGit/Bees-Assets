@@ -662,6 +662,10 @@ class NativePocaSegmentedField:
         field = NativePocaField(values)
         if self._capacity is not None and len(field) > self._capacity:
             raise OverflowError("native POCA segmented field capacity exceeded")
+        if self._compact_large_numeric_rows:
+            compacted = _compact_large_numeric_segment(field)
+            if compacted is not None:
+                field = compacted
         self._fields = [field] if field else []
         self._length = len(field)
         self._ends = [self._length] if field else []
