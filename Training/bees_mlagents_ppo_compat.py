@@ -515,6 +515,7 @@ def _bees_masked_behavioral_cloning_loss(
             action_spec.discrete_branches,
         )
         branch_losses = []
+        branch_is_active = []
         expert_special = expert_actions.discrete_tensor[:, BEES_WEAPON_SLOTS]
         fire_effective = (
             expert_special != BEES_HEALING_SPECIAL_ACTION
@@ -532,12 +533,11 @@ def _bees_masked_behavioral_cloning_loss(
                     activity[:, branch_index] * fire_effective
                 )
                 active_count = branch_activity.sum()
-                if float(active_count.detach().cpu().item()) <= 0.0:
-                    continue
                 branch_losses.append(
                     (per_sample * branch_activity).sum()
                     / torch.clamp(active_count, min=1.0)
                 )
+                branch_is_active.append(active_count > 0.0)
             else:
                 # Ordinary passive demonstrations intentionally write NoSpecialAction.
                 # ML-Agents 1.1.0 demo buffers do not preserve action masks, so the
@@ -547,15 +547,18 @@ def _bees_masked_behavioral_cloning_loss(
                     expert_special != 0
                 ).to(per_sample.dtype)
                 active_count = special.sum()
-                if float(active_count.detach().cpu().item()) <= 0.0:
-                    continue
                 branch_losses.append(
                     (per_sample * special).sum()
                     / torch.clamp(active_count, min=1.0)
                 )
+                branch_is_active.append(active_count > 0.0)
 
         if branch_losses:
-            loss = loss + torch.mean(torch.stack(branch_losses))
+            active_weights = torch.stack(branch_is_active).to(reference.dtype)
+            loss = loss + (
+                torch.sum(torch.stack(branch_losses) * active_weights)
+                / torch.clamp(active_weights.sum(), min=1.0)
+            )
 
     return loss
 
