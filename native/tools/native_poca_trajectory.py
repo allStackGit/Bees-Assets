@@ -141,6 +141,7 @@ class NativePocaTrajectory:
         obs = self.steps[0].obs
         next_continuous = None
         next_discrete = None
+        next_group_observations = None
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
             next_obs = (
@@ -151,8 +152,8 @@ class NativePocaTrajectory:
             next_observation_field.append(next_obs)
 
             # The previous row already materialized these same next-step
-            # actions. Reuse those completed lists for this row's teammate
-            # action fields instead of allocating and filling them twice.
+            # actions and observations. Reuse those completed lists for this
+            # row instead of allocating and filling them twice.
             teammate_continuous = next_continuous
             teammate_discrete = next_discrete
             if teammate_continuous is None:
@@ -160,14 +161,16 @@ class NativePocaTrajectory:
                 teammate_discrete = []
             teammate_rewards = []
             group_dones = []
-            group_observations = []
+            group_observations = next_group_observations
+            if group_observations is None:
+                group_observations = []
             for status in experience.group_status:
                 teammate_rewards.append(status.reward)
                 if step_index == 0:
                     teammate_continuous.append(status.action.continuous)
                     teammate_discrete.append(status.action.discrete)
+                    group_observations.append(status.obs)
                 group_dones.append(status.done)
-                group_observations.append(status.obs)
             group_continuous_field.append(teammate_continuous)
             group_discrete_field.append(teammate_discrete)
             groupmate_rewards_field.append(teammate_rewards)
