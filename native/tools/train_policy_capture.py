@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import tempfile
 from pathlib import Path
 import sys
@@ -103,6 +104,7 @@ class _CaptureFrameView:
 # occasional batch compaction also releases the otherwise-growing list slots.
 DYNAMIC_OBSERVATION_COMPACT_INTERVAL = 4096
 OBSERVATION_VALIDATION_CHUNK_ROWS = 256
+_CAPTURE_DECISION_INDEX = struct.Struct("<QQIIQQBB")
 
 
 def _validate_finite_observations(rows):
@@ -540,14 +542,14 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     # observation frame for each completed world before recycling it.
     # Preserve the original first-decision episode order for optimizer input.
     # In-flight decisions retain one compact unsigned-index record per row:
-    # (tick, agent, source-frame slot, source-row, ship, binding, team, compact-opponent).
+    # (tick, agent, frame slot, source row, ship, binding, team, compact-opponent).
     # The previous nested dict held a Python row wrapper and dict entry for
     # every decision, several times larger than this fixed-width record.
     frames = {}
     capture_frame_rows = []
     capture_frame_references = []
     reusable_capture_frame_slots = []
-    decision_record_width = 8
+    decision_record_width = _CAPTURE_DECISION_INDEX.size
     boundaries = defaultdict(dict)
     first_seen = deque()
     ready = set()
@@ -574,7 +576,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         decoded_frames = {}
         for offset in range(0, len(records), decision_record_width):
             (tick, agent, source_slot, source_row, ship, binding, team,
-             compact_opponent) = records[offset:offset + decision_record_width]
+             compact_opponent) = _CAPTURE_DECISION_INDEX.unpack_from(records, offset)
             if compact_opponent:
                 row = {
                     "ship": ship,
@@ -908,7 +910,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 if agent not in context["group_agents_by_team"][str(team)]:
                     raise ValueError("decision references an unregistered MA-POCA group agent")
                 if key not in frames:
-                    frames[key] = array("Q")
+                    frames[key] = bytearray()
                     first_seen.append(key)
                 is_learner = int(row["model_slot"]) in learner_slots
                 if is_learner:
@@ -928,7 +930,9 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         stats["compact_opponent_decisions"] = (
                             stats.get("compact_opponent_decisions", 0) + 1
                         )
-                frames[key].extend((
+                if source_slot > 0xffffffff or source_row > 0xffffffff:
+                    raise ValueError("capture decision frame index exceeds its compact field")
+                frames[key].extend(_CAPTURE_DECISION_INDEX.pack(
                     tick, agent, source_slot, source_row,
                     int(row["ship"]), int(row["binding_revision"]), team,
                     compact_opponent,
@@ -957,7 +961,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     for key, terminal in terminals.items():
         if key in completed or key in frames:
             continue
-        frames[key] = array("Q")
+        frames[key] = bytearray()
         context = terminal["evaluation_context"]
         learner_agents_by_episode[key] = {
             int(agent)
@@ -986,8 +990,9 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         if len(records) % decision_record_width:
             raise ValueError("truncated in-flight policy decision index")
         for offset in range(0, len(records), decision_record_width):
-            agent = records[offset + 1]
-            binding = records[offset + 4], records[offset + 5]
+            (_tick, agent, _slot, _row, ship, revision, _team,
+             _opponent) = _CAPTURE_DECISION_INDEX.unpack_from(records, offset)
+            binding = ship, revision
             if agent in observed and observed[agent] != binding:
                 raise ValueError("policy identity changed before the empty terminal")
             observed[agent] = binding
