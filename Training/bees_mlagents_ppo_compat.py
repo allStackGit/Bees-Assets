@@ -42,7 +42,7 @@ POCA_TRAJECTORY_TIMING_REPORT_SECONDS = 30.0
 # means its mutable CUDA/optimizer state cannot safely be checkpointed or cancelled.
 POCA_ASYNC_UPDATE_DEADLINE_SECONDS = 600.0
 POCA_PACKED_GROUP_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024
-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES = 6 * 1024 * 1024 * 1024
+POCA_CACHE_MIN_RAM_RESERVE_BYTES = 6 * 1024 * 1024 * 1024
 POCA_GROUP_COMPACT_PROJECT_CHUNK_ROWS = 512
 POCA_GPU_CACHE_MIN_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
 POCA_GPU_CACHE_RESERVE_FRACTION = 0.30
@@ -127,6 +127,25 @@ def _poca_cgroup_memory_remaining_bytes():
         return min(headrooms) if headrooms else None
     except (OSError, ValueError):
         return None
+
+
+def _poca_available_ram_bytes():
+    """Use the tighter host or process memory-cgroup headroom when available."""
+
+    available = None
+    try:
+        import psutil
+
+        available = int(psutil.virtual_memory().available)
+    except (ImportError, AttributeError, OSError):
+        pass
+    cgroup_headroom = _poca_cgroup_memory_remaining_bytes()
+    if cgroup_headroom is not None:
+        available = (
+            cgroup_headroom if available is None
+            else min(available, cgroup_headroom)
+        )
+    return available
 
 
 @dataclass(frozen=True)
@@ -2672,23 +2691,11 @@ def _build_poca_group_obs_cache(
         )
 
     packed_limit = POCA_PACKED_GROUP_CACHE_MAX_BYTES
-    available_ram = None
-    try:
-        import psutil
-
-        available_ram = int(psutil.virtual_memory().available)
-    except (ImportError, AttributeError, OSError):
-        pass
-    cgroup_headroom = _poca_cgroup_memory_remaining_bytes()
-    if cgroup_headroom is not None:
-        available_ram = (
-            cgroup_headroom if available_ram is None
-            else min(available_ram, cgroup_headroom)
-        )
+    available_ram = _poca_available_ram_bytes()
     if available_ram is not None:
         ram_headroom = max(
             0,
-            available_ram - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES,
+            available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
         )
         packed_limit = min(packed_limit, ram_headroom)
 
@@ -3187,6 +3194,41 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
 
     size = buffer.num_experiences
     if size <= 0:
+        return None
+    available_ram = _poca_available_ram_bytes()
+    if available_ram is not None:
+        observation_bytes = size * sum(
+            int(np.prod(spec.shape, dtype=np.int64))
+            for spec in policy.behavior_spec.observation_specs
+        ) * np.dtype(np.float32).itemsize
+        ram_headroom = max(
+            0,
+            available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
+        )
+        cache_fits = observation_bytes < ram_headroom
+    else:
+        cache_fits = True
+    if (torch.distributed.is_available() and
+            torch.distributed.is_initialized()):
+        # Every distributed rank must choose the same optimizer path. One
+        # rank falling back while another enters the cached path would make
+        # their gradient collectives diverge.
+        backend = torch.distributed.get_backend()
+        collective_device = (
+            torch.device("cpu") if backend == "gloo" else
+            torch.device("cuda", torch.cuda.current_device())
+        )
+        cache_fit_flag = torch.tensor(
+            [int(cache_fits)], dtype=torch.int32, device=collective_device,
+        )
+        torch.distributed.all_reduce(
+            cache_fit_flag, op=torch.distributed.ReduceOp.MIN,
+        )
+        cache_fits = bool(cache_fit_flag.item())
+    if not cache_fits:
+        # The fallback tensorizes only one minibatch at a time. Keep the
+        # source rows intact instead of allocating a full update-sized focal
+        # observation tensor that would consume the reserved RAM.
         return None
     groupmate_counts = _poca_groupmate_counts(policy, buffer, size)
     if groupmate_counts is None:
