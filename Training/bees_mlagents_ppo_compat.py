@@ -7913,8 +7913,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         for stat, stat_list in batch_update_stats.items():
             if (
-                _POCA_OPTIMIZATIONS.effective_sync_cleanup
-                and stat_list
+                stat_list
                 and hasattr(stat_list[0], "detach")
             ):
                 from mlagents.torch_utils import torch
@@ -8664,16 +8663,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.parallel_streams = ()
 
         started = time.perf_counter()
-        if _POCA_OPTIMIZATIONS.effective_sync_cleanup:
-            # Do not synchronize CUDA merely to report minibatch statistics. Detached
-            # scalars are reduced after the update's one deliberate CUDA synchronization.
-            policy_stat = torch.abs(policy_loss).detach()
-            value_stat = value_loss.detach()
-            baseline_stat = baseline_loss.detach()
-        else:
-            policy_stat = torch.abs(policy_loss).item()
-            value_stat = value_loss.item()
-            baseline_stat = baseline_loss.item()
+        # These values are only reported after the PPO update. Keep the
+        # detached scalars on-device so metric collection cannot synchronize
+        # once per minibatch.
+        policy_stat = torch.abs(policy_loss).detach()
+        value_stat = value_loss.detach()
+        baseline_stat = baseline_loss.detach()
         update_stats = {
             "Losses/Value Loss": value_stat,
             "Losses/Baseline Loss": baseline_stat,
