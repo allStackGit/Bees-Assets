@@ -2572,6 +2572,9 @@ def main():
         **cuda_metrics,
         "optimizer_update_resource_measurements": resource_metrics,
         "optimizer_input_steps": steps,
+        "optimizer_buffer_size": trainer.hyperparameters.buffer_size,
+        "optimizer_buffer_capacity_steps": trainer.update_buffer_capacity,
+        "optimizer_buffer_used_steps": steps,
         "native_mission_learner_decisions": mission_learner_decisions,
         "native_mission_learner_decision_rows_validated":
             capture_stats.get("native_mission_learner_decision_rows_validated", 0),

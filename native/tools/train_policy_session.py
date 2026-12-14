@@ -611,7 +611,19 @@ def verify_round(directory, manifest_sha, checkpoint_sha, learner_slot,
             )) or
             metrics.get("input_manifest_sha256") != manifest_sha or
             type(metrics.get("optimizer_input_steps")) is not int or
-            metrics["optimizer_input_steps"] <= 0):
+            metrics["optimizer_input_steps"] <= 0 or
+            ("optimizer_buffer_capacity_steps" in metrics and (
+                type(metrics.get("optimizer_buffer_size")) is not int or
+                metrics.get("optimizer_buffer_size") < 1 or
+                type(metrics.get("optimizer_buffer_capacity_steps")) is not int or
+                metrics.get("optimizer_buffer_capacity_steps") <
+                    metrics["optimizer_buffer_size"] or
+                type(metrics.get("optimizer_buffer_used_steps")) is not int or
+                metrics.get("optimizer_buffer_used_steps") !=
+                    metrics["optimizer_input_steps"] or
+                metrics.get("optimizer_buffer_used_steps") >
+                    metrics["optimizer_buffer_capacity_steps"]
+            ))):
         raise ValueError(f"optimizer metrics do not identify these artifacts: {receipt_path}")
     check_learner(manifest, checkpoint, learner_slot)
     if refresh_opponent_slot is not None:

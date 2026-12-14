@@ -147,19 +147,23 @@ class NativePocaRound:
         )
 
     def _check_update_buffer_capacity(self, incoming_experiences):
-        # PPO collection stops after the threshold is crossed, so the last
-        # accepted trajectory may take the buffer up to one horizon beyond
-        # buffer_size. Recurrent rows can add at most one partial sequence.
-        buffer_size = self.hyperparameters.buffer_size + self.trajectory_chunk_size
-        if self.sequence_length is not None:
-            buffer_size += self.sequence_length - 1
         retained = self.update_buffer.num_experiences
-        if incoming_experiences > buffer_size - retained:
+        if incoming_experiences > self.update_buffer_capacity - retained:
             raise ValueError(
                 "native POCA capture exceeds configured buffer capacity "
                 f"({retained} retained + {incoming_experiences} incoming > "
-                f"{buffer_size}); increase buffer_size for the complete input"
+                f"{self.update_buffer_capacity}); increase buffer_size for the complete input"
             )
+
+    @property
+    def update_buffer_capacity(self):
+        # PPO collection stops after the threshold is crossed, so the last
+        # accepted trajectory may take the buffer up to one horizon beyond
+        # buffer_size. Recurrent rows can add at most one partial sequence.
+        capacity = self.hyperparameters.buffer_size + self.trajectory_chunk_size
+        if self.sequence_length is not None:
+            capacity += self.sequence_length - 1
+        return capacity
 
     def _update_end_episode_stats(self, agent_id, optimizer):
         for name, rewards in self.collected_rewards.items():

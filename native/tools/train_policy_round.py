@@ -1434,6 +1434,18 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
             metrics.get("refreshed_opponent_slot") != args.refresh_opponent_slot or
             type(metrics.get("optimizer_input_steps")) is not int or
             metrics["optimizer_input_steps"] < 1 or
+            ("optimizer_buffer_capacity_steps" in metrics and (
+                type(metrics.get("optimizer_buffer_size")) is not int or
+                metrics.get("optimizer_buffer_size") < 1 or
+                type(metrics.get("optimizer_buffer_capacity_steps")) is not int or
+                metrics.get("optimizer_buffer_capacity_steps") <
+                    metrics["optimizer_buffer_size"] or
+                type(metrics.get("optimizer_buffer_used_steps")) is not int or
+                metrics.get("optimizer_buffer_used_steps") !=
+                    metrics["optimizer_input_steps"] or
+                metrics.get("optimizer_buffer_used_steps") >
+                    metrics["optimizer_buffer_capacity_steps"]
+            )) or
             type(metrics.get("episodes")) is not int or metrics["episodes"] < 1 or
             metrics.get("optimizer_gpu_workers") != (
                 args.learner_gpus * args.learner_nodes if args.device.startswith("cuda") else 0
