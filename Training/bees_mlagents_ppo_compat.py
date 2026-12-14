@@ -1883,11 +1883,11 @@ class _ConcatenatedAgentBufferField:
         return [np.asanyarray(row, dtype=dtype or np.float32) for row in rows]
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
-        from mlagents.trainers.buffer import AgentBufferField
+        from bees_native_poca_buffer import NativePocaField
 
         # This compatibility path is not used by the fused evaluator, but
-        # retain the pinned ML-Agents field semantics for utility callers.
-        return AgentBufferField(self).get_batch(
+        # retain the same row and padding semantics for utility callers.
+        return NativePocaField(self).get_batch(
             batch_size=batch_size,
             training_length=training_length,
             sequential=sequential,
