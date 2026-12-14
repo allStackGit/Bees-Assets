@@ -1458,11 +1458,11 @@ class _InferenceGraphCache:
               f"stage={self.curriculum_stage} discarded={removed} "
               f"retained={len(self.entries)} seconds={elapsed:.3f}",flush=True)
 
-    def select_stream(self, available):
-        order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
-        self.lane = next(i for i in order if i in available)
-        self.next_lane = (self.lane+1)%len(self.streams)
-        self.stream = self.streams[self.lane]
+    def select_stream(self, lane):
+        # The dispatcher has already selected the eligible lane.
+        self.lane = lane
+        self.next_lane = (lane+1)%len(self.streams)
+        self.stream = self.streams[lane]
         return self.stream
 
     def prepared_key(self, policy, prepared):
@@ -1496,41 +1496,62 @@ class _InferenceGraphCache:
         for stream in self.streams:
             stream.synchronize()
 
-    def stage(self, policy, layout, indices, features, device):
-        torch = self.torch
-        key = (id(policy),layout)
-        entry = self.entries.get(key)
-        sample=entry is not None and self.replays%128==0
+    def _copy_inputs(self, indices, features, targets, host_packet, device_packet, *, sample):
         started=time.thread_time() if sample else 0.0
-        targets = (entry[1] if entry is not None else
-                   (torch.empty(indices.shape,dtype=torch.int64,device=device),
-                    torch.empty(features.shape,dtype=torch.float32,device=device)))
-        for name,host,target in zip(("indices","features"),(indices,features),targets):
-            if host.shape!=target.shape or host.dtype!=target.dtype or host.device.type!="cpu":
-                raise RuntimeError(f"Invalid inference graph {name}: "
-                                   f"host={host.shape}/{host.dtype}/{host.device}, "
-                                   f"target={target.shape}/{target.dtype}/{target.device}.")
-            # All entity families can be empty. A zero-element index tensor
-            # has no allocation to pin and no bytes to transfer; its empty
-            # device views are nevertheless valid inputs to the sparse graph.
-            if host.numel()==0:
-                continue
-            if not host.is_pinned():
-                raise RuntimeError(f"Nonempty inference graph {name} is not pinned: "
-                                   f"shape={host.shape}, dtype={host.dtype}.")
-            target.copy_(host,non_blocking=True)
+        if host_packet is not None:
+            # The native planner produced the index and feature views
+            # directly in this exact byte extent. The captured input
+            # addresses are views of an identically laid-out device packet.
+            if (host_packet.shape!=device_packet.shape or host_packet.dtype!=self.torch.uint8
+                    or indices.shape!=targets[0].shape or features.shape!=targets[1].shape
+                    or not host_packet.is_pinned()):
+                raise RuntimeError("Invalid packed inference graph input.")
+            device_packet.copy_(host_packet,non_blocking=True)
+        else:
+            # Non-native/direct-actor plans retain their existing separate
+            # staging tensors and transfer directly into the same views.
+            for name,host,target in zip(("indices","features"),(indices,features),targets):
+                if host.shape!=target.shape or host.dtype!=target.dtype or host.device.type!="cpu":
+                    raise RuntimeError(f"Invalid inference graph {name}: "
+                                       f"host={host.shape}/{host.dtype}/{host.device}, "
+                                       f"target={target.shape}/{target.dtype}/{target.device}.")
+                if host.numel()==0:
+                    continue
+                if not host.is_pinned():
+                    raise RuntimeError(f"Nonempty inference graph {name} is not pinned: "
+                                       f"shape={host.shape}, dtype={host.dtype}.")
+                target.copy_(host,non_blocking=True)
         if sample:
             self.h2d_cpu_seconds+=time.thread_time()-started
-        return targets[0],targets[1],key
+
+    def stage(self, policy, layout, indices, features, device, *, host_packet=None):
+        from bees_mlagents_structured_policy import _graph_packet_views
+
+        key=(id(policy),layout)
+        entry=self.entries.get(key)
+        if entry is None:
+            if indices.ndim!=1 or features.ndim!=1 or indices.dtype!=self.torch.int64 or features.dtype!=self.torch.float32:
+                raise RuntimeError("Invalid inference graph input layout.")
+            packet=self.torch.empty(indices.numel()*8+features.numel()*4,
+                                    dtype=self.torch.uint8,device=device)
+            targets=_graph_packet_views(packet,indices.numel())
+        else:
+            targets,packet=entry[1],entry[4]
+        self._copy_inputs(indices,features,targets,host_packet,packet,
+                          sample=entry is not None and self.replays%128==0)
+        return targets[0],targets[1],key,packet
 
     def _replay_entry(self, key, entry):
-        graph,static,output,host = entry
+        graph,static,output,host,_ = entry
         if self.dedicated:
             # Recency is used only for the single stage-boundary renewal,
             # not as an ordinary replacement/admission policy.
             self.entries.move_to_end(key)
         # Input copies and replay are ordered on the same stream.
         if self.replays%128==0:
+            # Timing events are sparse diagnostics. Retire the previous
+            # samples here, not on every dispatch iteration.
+            self.finish_timings()
             begin,end = (self.torch.cuda.Event(enable_timing=True),
                          self.torch.cuda.Event(enable_timing=True))
             begin.record(self.stream)
@@ -1546,24 +1567,26 @@ class _InferenceGraphCache:
         return output,host
 
     def replay_prepared(self, policy, host_plan):
-        # A graph hit requires only two input copies and a replay. Do not
+        # A native graph hit requires one input copy and a replay. Do not
         # reconstruct device tensor views, entity dictionaries, contextvars
         # and Python forward closures whose values are already captured.
         if not self.enabled or host_plan is None:
             return None
         if hasattr(host_plan,"layout"):
-            device,indices,features,layout=(host_plan.device,host_plan.indices,
-                                           host_plan.flat,host_plan.layout)
+            indices,features,layout=(host_plan.indices,host_plan.flat,host_plan.layout)
+            packet=host_plan.packet
             graph_buckets=True
         else:
-            (device, _, _, _, _, graph_buckets, _, indices, features, layout) = host_plan
+            (_, _, _, _, _, graph_buckets, _, indices, features, layout) = host_plan
+            packet=None
         if not graph_buckets or layout is None:
             return None
         key = (id(policy), layout)
         entry = self.entries.get(key)
         if entry is None:
             return None
-        self.stage(policy, layout, indices, features, device)
+        self._copy_inputs(indices,features,entry[1],packet,entry[4],
+                          sample=self.replays%128==0)
         return self._replay_entry(key, entry)
 
     def execute(self, policy, packed, masks, forward, *, independent_output=False):
@@ -1649,7 +1672,7 @@ class _InferenceGraphCache:
         # slots. Do not allocate an unused pinned output for each capture.
         host = (None if independent_output else
                 torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True))
-        self.entries[key] = (graph,inputs,output,host)
+        self.entries[key] = (graph,inputs,output,host,plan["graph_packet"])
         self.remember_layout(key[0],key[1])
         self.candidates.pop(key,None)
         return output,host
@@ -1953,7 +1976,8 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
         if sample_submission:
             graph_cache.d2h_cpu_seconds+=time.thread_time()-started
             started=time.thread_time()
-        event.record(torch.cuda.current_stream(output.device))
+        event.record(graph_cache.stream if independent_output and graph_cache is not None
+                     else torch.cuda.current_stream(output.device))
         if sample_submission:
             graph_cache.event_record_cpu_seconds+=time.thread_time()-started
         def release():
@@ -2556,6 +2580,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 destination.put(chunk[0] if len(chunk)==1 else ("reply-batch",chunk))
 
     def statistics(now):
+        graph_cache.finish_timings()
         gpu_capacity = {}
         if remote_group:
             free, total = torch.cuda.mem_get_info(0)
@@ -2915,7 +2940,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         info=policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
                         output={**info.outputs,"action":info.action,"env_action":info.env_action}
                     else:
-                        stream=graph_cache.select_stream({lane})
+                        stream=graph_cache.select_stream(lane)
                         with torch.cuda.stream(stream):
                             output=_evaluate_structured_inference(
                                 policy,combined,ids,graph_cache,defer=True,
@@ -3230,7 +3255,6 @@ def run_local_inference_owner(directory: Path) -> int:
     def dispatch_once(*, prepare=True):
         nonlocal next_forced_capture,work_requests,work_agents
         retire_wave()
-        graph_cache.finish_timings()
         if prepare and work and preparation_available():
             slot=min(free_slots)
             free_slots.remove(slot)

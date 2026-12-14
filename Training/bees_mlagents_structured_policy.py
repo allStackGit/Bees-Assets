@@ -1572,12 +1572,20 @@ def _native_graph_layout(batch_size,capacities,singleton,segment_specs,fixed_sha
     return tuple(scope),tuple(arrays),tuple(segments),tuple(features)
 
 
-class _NativeCompactGraphPlan:
-    """Graph hits need only two pinned tensors and an immutable layout key."""
-    __slots__=("device","indices","flat","layout")
+def _graph_packet_views(packet, index_count):
+    # Index data starts at an eight-byte aligned base; the feature
+    # offset is also eight-byte aligned. Both views own the same storage.
+    offset=index_count*8
+    return packet[:offset].view(torch.int64),packet[offset:].view(torch.float32)
 
-    def __init__(self,device,indices,flat,layout):
+
+class _NativeCompactGraphPlan:
+    """Graph hits need only one pinned packet and an immutable layout key."""
+    __slots__=("device","indices","flat","layout","packet")
+
+    def __init__(self,device,indices,flat,layout,packet=None):
         self.device,self.indices,self.flat,self.layout=device,indices,flat,layout
+        self.packet=packet
 
     def materialize(self):
         # A new capture or eager miss needs the vendor's shaped views.
@@ -1617,12 +1625,28 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
                  self_weapon_start=SELF_WEAPON_START,self_weapon_slots=BEES_WEAPON_SLOTS,
                  self_weapon_width=SELF_WEAPON_SIZE,faction_start=FACTION_INDEX)
             if dense else {})
+    packet=None
+
+    def allocate_inputs(ni,nf):
+        nonlocal packet
+        if cpu:
+            return pinned("indices",ni,torch.int64),pinned("features",nf,torch.float32)
+        # The native packer writes both numerical regions directly into
+        # one reusable pinned allocation. No concatenation or extra copy.
+        size=ni*8+nf*4
+        storage=host_buffers.get("graph_packet")
+        if storage is None or storage.numel()<size:
+            capacity=1<<max(0,(size-1).bit_length())
+            storage=torch.empty(capacity,dtype=torch.uint8,device="cpu",pin_memory=True)
+            host_buffers["graph_packet"]=storage
+        packet=storage[:size]
+        return _graph_packet_views(packet,ni)
+
     result=pack(parts,families=_INFERENCE_ENTITY_FAMILIES,
         batch=batch_size,quantum=max(4,batch_size+1),attention=_PACKED_ATTENTION_TRITON and not cpu,
         weapon_start=ENTITY_BASE_SIZE,weapon_end=ENEMY_SIZE,weapon_stride=OBSERVED_WEAPON_SIZE,
         action_mask=action_mask,
-        pinned=lambda ni,nf:(pinned("indices",ni,torch.int64),
-                             pinned("features",nf,torch.float32)),
+        pinned=allocate_inputs,
         scratch=host_buffers.setdefault("native_plan",{}),
         layout_selector=layout_selector,**kwargs)
     if result is None:
@@ -1630,7 +1654,7 @@ def _native_compact_graph_plan(device,parts,batch_size,action_mask,host_buffers,
     indices,flat,capacities,singleton,segment_specs,fixed_shapes=result
     layout=_native_graph_layout(batch_size,capacities,singleton,segment_specs,
                                 fixed_shapes,None if action_mask is None else action_mask.shape)
-    return _NativeCompactGraphPlan(device,indices,flat,layout)
+    return _NativeCompactGraphPlan(device,indices,flat,layout,packet)
 
 
 def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
@@ -1916,11 +1940,14 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     if prepared is None:
         yield
         return
+    host_packet=None
     if isinstance(prepared,_NativeCompactGraphPlan):
+        host_packet=prepared.packet
         prepared=prepared.materialize()
     (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
      index_values, flat_values, layout) = prepared
     graph_key = None
+    graph_packet = None
     if cpu_direct:
         for name, array in arrays:
             scope[name]["active"] = torch.from_numpy(np.ascontiguousarray(array))
@@ -1936,7 +1963,8 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     elif graph_buckets and graph_staging is not None:
         # Scalar metadata and all view shapes determine the captured code
         # paths, offsets and launch dimensions. Never key by tensor values.
-        indices,flat,graph_key = graph_staging(policy,layout,index_values,flat_values,device)
+        indices,flat,graph_key,graph_packet = graph_staging(
+            policy,layout,index_values,flat_values,device,host_packet=host_packet)
     else:
         indices = (index_values if isinstance(index_values,torch.Tensor)
                    else torch.from_numpy(index_values)).to(device=device,non_blocking=True)
@@ -1962,6 +1990,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     plan = {"full":scope,"gpu_inference":device.type == "cuda", "cpu_inference":cpu_direct}
     if graph_buckets:
         plan["graph_inputs"] = (indices,flat)
+        plan["graph_packet"] = graph_packet
         if graph_key is not None:
             plan["graph_key"] = graph_key
     token = set_training_packed_entity_plan(plan,observation=packed_input)
