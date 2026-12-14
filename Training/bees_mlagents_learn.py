@@ -798,20 +798,25 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     or index in wave["received"]):
                 raise RuntimeError("Invalid collector inference wave response.")
             wave["received"].add(index)
-            # Authorized early waves cannot be discarded at a policy
-            # boundary: Unity may already have executed those actions.
-            committed = dispatch or wave.get("early", False)
-            if committed:
-                wave["finish"](wave["cohorts"][index][0],output)
+            # At a control boundary only arenas that already received
+            # early authorization must retain their old-policy actions.
+            # Other arenas in the same GPU cohort may remain parked.
+            early_workers = wave["early_workers"]
+            if dispatch or early_workers:
+                wave["finish"](wave["cohorts"][index][0],output,
+                               only=None if dispatch else early_workers)
             if len(wave["received"])==len(wave["cohorts"]):
-                if committed:
+                if dispatch:
                     # A mixed wave may complete its GPU cohorts before
                     # the rollout thread finishes the local policies.
-                    # Only a fully ready worker may receive STEP.
                     wave["send"](force=wave["local_complete"])
                 else:
-                    # Only unsent workers still belong to this wave. A
-                    # previously dispatched worker may already own a newer one.
+                    if early_workers:
+                        wave["send"](only=early_workers)
+                        if not early_workers.issubset(wave["sent"]):
+                            raise RuntimeError("Early arena action record is incomplete.")
+                    # Do not disturb a previously dispatched arena that
+                    # may now belong to a newer wave.
                     self._bees_inference_workers.difference_update(
                         wave["workers"]-wave["sent"])
                 profiler = batched_queue_steps._bees_stage_profiler
@@ -957,16 +962,20 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             if count == 0:
                 ready_workers.append(worker)
 
-        def send_ready(force=False):
+        def send_ready(force=False, only=None):
             if not force and not streaming:
                 return
             # A wave can contain hundreds of independent arena slots.
             # Retire only the slots made runnable by this completion,
             # rather than scanning every original slot on every reply.
-            ready = ready_workers[:]
-            if force and len(sent)+len(ready)!=len(idle_workers):
-                raise RuntimeError("Incomplete actions for a ready Unity worker.")
-            ready_workers.clear()
+            if only is None:
+                ready = ready_workers[:]
+                if force and len(sent)+len(ready)!=len(idle_workers):
+                    raise RuntimeError("Incomplete actions for a ready Unity worker.")
+                ready_workers.clear()
+            else:
+                ready = [worker for worker in ready_workers if slot_key(worker) in only]
+                ready_workers[:] = [worker for worker in ready_workers if slot_key(worker) not in only]
             if not ready:
                 return
             sent.update(slot_key(worker) for worker in ready)
@@ -1044,7 +1053,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         )
 
 
-        def finish_shared(name, run_out):
+        def finish_shared(name, run_out, *, only=None):
             policy = self.policies[name]
             shared_steps,global_agent_ids,ranges = shared_batches[name]
             frozen = not isinstance(policy,TorchPolicy)
@@ -1065,6 +1074,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 policy.save_memories(global_agent_ids,None if mapped else run_out.get("memory_out"))
             with hierarchical_timer("BeesBatch.split"):
                 for worker,decisions,start,end in ranges:
+                    if only is not None and slot_key(worker) not in only:
+                        continue
                     if mapped:
                         filename, arena, first = direct_ranges[start,end]
                         memory = worker.worker.action_memory
@@ -1105,7 +1116,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     if (start,end) in direct_ranges:
                         worker.direct_behaviors.add(name)
                     complete_worker(worker)
-            send_ready()
+            send_ready(only=only)
 
         # Shared GPU Torch policies have immutable per-behavior keys.
         # Prepare each ready cohort once and submit all of them before the
@@ -1178,37 +1189,40 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     poll_inference(self) if self._bees_async_inference_allowed() else None)
             if client is not self._bees_inference_client:
                 raise RuntimeError("Collector inference owner changed without a session boundary.")
-            # Fully mapped waves may authorize Unity before the forward
-            # pass completes. Keep the old path for mixed/local policies
-            # and terminal-only frames; those still need collector actions.
+            # Early action authorization belongs to an arena, not the
+            # entire submission wave. A CPU historical opponent in one
+            # arena must not disable mapped release for independent
+            # GPU-only arenas sharing that collector.
             from bees_arena_shared_actions import early_release_available
-            unsent = [slot for slot in idle_workers if slot_key(slot) not in sent]
-            early = (slots is not None and bool(unsent)
-                     and all(remaining[slot_key(slot)] for slot in unsent)
-                     and len(shared_batches)==len(behavior_entries)
-                     and early_release_available()
-                     and all(getattr(slot.worker, "action_memory", None) is not None
-                             and sum(bool(len(pair[0])) for pair in
-                                     slot.previous_step.current_all_step_result.values()) ==
-                                 remaining[slot_key(slot)]
-                             for slot in unsent)
-                     and all(sum(target[4]-target[3] for target in getattr(
-                                 steps,"_bees_shared_action_targets",()))==len(steps)
-                             for _,_,steps,_ in cohorts))
+            early_slots = []
+            if (slots is not None and early_release_available()
+                    and all(sum(target[4]-target[3] for target in getattr(
+                                steps,"_bees_shared_action_targets",()))==len(steps)
+                            for _,_,steps,_ in cohorts)):
+                shared_counts = {}
+                for _,_,ranges in shared_batches.values():
+                    for slot,_,_,_ in ranges:
+                        key = slot_key(slot)
+                        shared_counts[key] = shared_counts.get(key,0)+1
+                for slot in idle_workers:
+                    key = slot_key(slot)
+                    count = remaining[key]
+                    if (key not in sent and count and shared_counts.get(key)==count
+                            and getattr(slot.worker,"action_memory",None) is not None
+                            and sum(bool(len(pair[0])) for pair in
+                                    slot.previous_step.current_all_step_result.values())==count):
+                        early_slots.append(slot)
+            early_workers = {slot_key(slot) for slot in early_slots}
             grants = {}
-            if early:
-                boundaries = {(slot.worker.action_memory.path.name,slot.arena):slot.boundary
-                              for slot in unsent}
-                for slot in unsent:
-                    grants.setdefault(slot.worker, []).append((slot,slot.arm_actions()))
-                for _,_,steps,_ in cohorts:
-                    steps._bees_early_action_targets = tuple(
-                        (*target,boundaries[target[:2]].epoch,boundaries[target[:2]].sequence)
-                        for target in steps._bees_shared_action_targets)
-            else:
-                for _,_,steps,_ in cohorts:
-                    if hasattr(steps, "_bees_early_action_targets"):
-                        del steps._bees_early_action_targets
+            boundaries = {(slot.worker.action_memory.path.name,slot.arena):slot.boundary
+                          for slot in early_slots}
+            for slot in early_slots:
+                grants.setdefault(slot.worker, []).append((slot,slot.arm_actions()))
+            for _,_,steps,_ in cohorts:
+                steps._bees_early_action_targets = tuple(
+                    (*target,boundaries[target[:2]].epoch,boundaries[target[:2]].sequence)
+                    for target in getattr(steps,"_bees_shared_action_targets",())
+                    if target[:2] in boundaries)
             requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
             started = time.perf_counter()
             wave_id = client.submit_async(requests)
@@ -1217,8 +1231,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             waves[wave_id] = {"cohorts":cohorts,"received":set(),"finish":finish_shared,
                               "send":send_ready,"workers":workers,"sent":sent,"started":started,
                               "local_complete":len(shared_batches)==len(behavior_entries),
-                              "early":early}
-            if early:
+                              "early_workers":early_workers}
+            if early_workers:
                 for player,members in grants.items():
                     for slot,_ in members:
                         slot.early_pending = True
