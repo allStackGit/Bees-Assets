@@ -136,6 +136,10 @@ class NativePocaRound:
         """
         if self.policy is None or self.optimizer is None:
             raise RuntimeError("native POCA round has no initialized learner")
+        if any(len(field) for field in self.update_buffer.values()):
+            raise RuntimeError(
+                "cannot load a successor checkpoint with unconsumed experiences"
+            )
         modules = self.checkpoint_modules()
         missing = modules.keys() - checkpoint.keys()
         if missing:
