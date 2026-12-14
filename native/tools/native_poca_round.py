@@ -191,7 +191,10 @@ class NativePocaPolicy:
 
             def __init__(self):
                 super().__init__()
-                value = torch.Tensor([0]).to(torch.int64)
+                # Schedule reads happen on every optimizer minibatch. Keep
+                # this scalar on CPU so get_current_step() never synchronizes
+                # the policy device, while retaining its checkpoint key.
+                value = torch.tensor([0], dtype=torch.int64, device="cpu")
                 self.register_parameter(
                     "_GlobalSteps__global_step",
                     torch.nn.Parameter(value, requires_grad=False),
