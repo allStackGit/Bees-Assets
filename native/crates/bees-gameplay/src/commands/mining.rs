@@ -194,11 +194,10 @@ impl MiningRun {
                     self.currently_mining.push(id);
                     self.animation_started.insert(id, self.animation_clock);
                     if self.mining_timer.is_none() {
-                        // Unity FoundAsteroid starts the recurring Mine
-                        // timer with StartImmediate=true: its first payout
-                        // happens on the next timer update.
+                        // Unity FoundAsteroid starts a recurring timer whose
+                        // first payout is after a full five-second interval.
                         self.mining_timer = Some(ScaledTimer::new(
-                            MINING_RATE_SECONDS, true, true,
+                            MINING_RATE_SECONDS, true, false,
                         ));
                     }
                 }
@@ -262,6 +261,8 @@ impl MiningRun {
         }
 
         if let Some(timer) = self.mining_timer.as_mut() {
+            // Keep restored timers on the source's full-interval schedule.
+            timer.start_immediate = false;
             if let Some(due) = timer.begin_update(dt) {
                 // Source Mine drops dead miners but keeps miners that
                 // drift outside the asteroid after first touch.
