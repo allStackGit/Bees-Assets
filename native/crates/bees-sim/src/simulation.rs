@@ -545,7 +545,7 @@ pub struct SimulationCheckpoint<S> {
 /// A single world scheduler defaults to the cheapest serial path. Long
 /// independent rollout windows and model-batched physics reuse one bounded,
 /// lazily initialized CPU pool across rounds. One-world dispatch stays inline.
-pub struct Simulation<S, R> {
+pub struct Simulation<S, R: GameRules<S>> {
     rules: R,
     worlds: Vec<World<S>>,
     dt_seconds: f32,
@@ -561,6 +561,10 @@ pub struct Simulation<S, R> {
     // Temporary merge rows are reused across model-batched fixed ticks.
     // Nothing from this aggregation belongs to a gameplay checkpoint.
     physics_worker_aggregates: Vec<(Measurements, usize, Duration)>,
+    // Rayon fold outcomes retain their collection allocation across ticks.
+    physics_worker_outcomes: Vec<(
+        Option<usize>, Measurements, usize, Vec<(usize, R::Error)>, Duration,
+    )>,
 }
 
 impl<S, R: GameRules<S>> Simulation<S, R> {
@@ -579,6 +583,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             physics_pool: None,
             window_action_buffers: Vec::new(),
             physics_worker_aggregates: Vec::new(),
+            physics_worker_outcomes: Vec::new(),
         })
     }
 
@@ -665,6 +670,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         self.physics_pool = None;
         self.window_action_buffers.clear();
         self.physics_worker_aggregates.clear();
+        self.physics_worker_outcomes.clear();
         Ok(())
     }
 
@@ -742,6 +748,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         self.physics_pool = None;
         self.window_action_buffers.clear();
         self.physics_worker_aggregates.clear();
+        self.physics_worker_outcomes.clear();
     }
 
     pub fn step_world(
@@ -1037,7 +1044,8 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         // claims, so the common successful step does not allocate or lock.
         // This stays exclusively on the shared physics path: game and
         // training cannot drift into different collision implementations.
-        let outcomes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let outcome_buffer = &mut self.physics_worker_outcomes;
+        let outcome_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 self.worlds.par_iter_mut().zip(actions.par_iter())
                     .zip(active_worlds.par_iter()).enumerate()
@@ -1065,18 +1073,18 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                     )
                     .map(|(worker, measurements, arenas, failures, started)|
                         (worker, measurements, arenas, failures, started.elapsed()))
-                    .collect::<Vec<_>>()
+                    .collect_into_vec(outcome_buffer)
             })
         }));
-        let outcomes = match outcomes {
-            Ok(outcomes) => outcomes,
+        match outcome_result {
+            Ok(()) => {}
             Err(_) => {
                 // A worker panic may have left arbitrary world scratch and
                 // policy state partly mutated. Retire the complete batch.
                 for world in &mut self.worlds { world.failed = true; }
                 panic!("native model-step physics worker panicked");
             }
-        };
+        }
         // Rayon's fold may split one physical worker into several tasks.
         // Merge by its actual pool thread index after all workers join so
         // measurements remain one entry per contributing CPU worker.
@@ -1084,7 +1092,8 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         per_worker.clear();
         per_worker.resize_with(pool.current_num_threads(),
             || (Measurements::default(), 0_usize, Duration::ZERO));
-        for (worker, measurements, arenas, mut failures, elapsed) in outcomes {
+        for (worker, measurements, arenas, mut failures, elapsed) in
+            self.physics_worker_outcomes.drain(..) {
             if arenas == 0 { continue; }
             let (aggregate, assigned, duration) =
                 &mut per_worker[worker.expect("native physics task ran outside worker pool")];
