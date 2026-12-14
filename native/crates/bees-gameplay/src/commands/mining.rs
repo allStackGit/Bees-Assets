@@ -194,10 +194,11 @@ impl MiningRun {
                     self.currently_mining.push(id);
                     self.animation_started.insert(id, self.animation_clock);
                     if self.mining_timer.is_none() {
-                        // FoundAsteroid starts a recurring timer whose
-                        // first payout is after a full five-second interval.
+                        // Unity FoundAsteroid starts the recurring Mine
+                        // timer with StartImmediate=true: its first payout
+                        // happens on the next timer update.
                         self.mining_timer = Some(ScaledTimer::new(
-                            MINING_RATE_SECONDS, true, false,
+                            MINING_RATE_SECONDS, true, true,
                         ));
                     }
                 }
@@ -261,9 +262,6 @@ impl MiningRun {
         }
 
         if let Some(timer) = self.mining_timer.as_mut() {
-            // A checkpoint made just after enrollment on an earlier
-            // native build may still be waiting for an immediate payout.
-            timer.start_immediate = false;
             if let Some(due) = timer.begin_update(dt) {
                 // Source Mine drops dead miners but keeps miners that
                 // drift outside the asteroid after first touch.
