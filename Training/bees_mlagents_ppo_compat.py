@@ -7053,14 +7053,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         return True
 
     def _start_poca_async_update(trainer):
-        from mlagents.trainers.buffer import AgentBuffer
+        from bees_native_poca_buffer import NativePocaBuffer
 
         _ensure_poca_pipeline_state(trainer)
         if trainer._bees_poca_update_future is not None:
             return False
         frozen_buffer = trainer.update_buffer
         frozen_experiences = int(frozen_buffer.num_experiences)
-        trainer.update_buffer = AgentBuffer()
+        trainer.update_buffer = NativePocaBuffer()
         # Stock POCA clears this at update start. No trajectory completion occurs while
         # the async optimizer owns the model, so clearing here preserves that boundary.
         trainer.cumulative_returns_since_policy_update.clear()
