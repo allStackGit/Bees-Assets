@@ -2182,7 +2182,6 @@ def _complete_poca_trajectory(
         np.float32(advantage_count),
         out=global_advantages,
     )
-    global_advantages = list(global_advantages)
     agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
     trainer._append_to_update_buffer(agent_buffer_trajectory)
 
