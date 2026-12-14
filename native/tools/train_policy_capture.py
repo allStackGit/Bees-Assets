@@ -494,7 +494,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     ready = set()
     completed = set()
     queued_decisions = 0
-    all_episodes_match = len(terminals) == len(all_terminals)
+    selected_terminal_count = len(terminals)
+    all_episodes_match = selected_terminal_count == len(all_terminals)
     def emit_ready():
         nonlocal queued_decisions
         while first_seen and first_seen[0] in ready:
@@ -684,6 +685,11 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 rewards.pop((key, team), None)
             yield rollout
             del rollout
+            # Keep only in-flight terminal records. The membership set is no
+            # longer needed for completed episodes because a later boundary
+            # or decision is rejected as unknown after this release.
+            terminals.pop(key, None)
+            all_terminals.pop(key, None)
 
     for generation, rows in capture_frames(capture, journal_id):
         # Retain full observations only for the selected learner. Opposing
@@ -910,7 +916,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 )
     yield from emit_ready()
 
-    if completed != terminals.keys():
+    if len(completed) != selected_terminal_count:
         raise ValueError("completed episode missing decisions or policy boundary")
 
 
