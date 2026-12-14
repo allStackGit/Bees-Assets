@@ -125,6 +125,14 @@ impl PolicyBatch {
             .ok_or(PolicyBatchError::CapacityOverflow)?;
         let discrete = total.checked_mul(DISCRETE_BRANCHES.len())
             .ok_or(PolicyBatchError::CapacityOverflow)?;
+        if self.keys.capacity() >= total &&
+            self.seen.capacity() >= total &&
+            self.masks.capacity() >= total &&
+            self.observations.capacity() >= observations &&
+            self.continuous.capacity() >= continuous &&
+            self.discrete.capacity() >= discrete {
+            return Ok(());
+        }
         self.keys.try_reserve(total.saturating_sub(self.keys.len()))
             .map_err(|_| PolicyBatchError::AllocationFailed)?;
         self.seen.try_reserve(total.saturating_sub(self.seen.len()))
