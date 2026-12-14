@@ -1280,9 +1280,15 @@ def _normalize_poca_advantages(
     if weight_sum <= 0.0:
         normalized = np.zeros_like(advantages, dtype=np.float32)
     else:
-        mean = float(np.sum(weights * advantages) / weight_sum)
+        scratch = np.empty_like(advantages, dtype=np.float32)
+        np.multiply(weights, advantages, out=scratch)
+        mean = float(np.sum(scratch) / weight_sum)
         centered = advantages - mean
-        variance = float(np.sum(weights * centered * centered) / weight_sum)
+        # Preserve NumPy's left-to-right float32 products while reusing one
+        # scratch row set instead of allocating both variance intermediates.
+        np.multiply(weights, centered, out=scratch)
+        np.multiply(scratch, centered, out=scratch)
+        variance = float(np.sum(scratch) / weight_sum)
         centered /= math.sqrt(max(0.0, variance)) + 1e-10
         normalized = centered
 
