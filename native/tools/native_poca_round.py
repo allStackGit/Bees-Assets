@@ -27,17 +27,15 @@ class NativePocaRound:
     """Own the batch, policy, and optimizer state used by a native training round."""
 
     def __init__(
-        self, behavior_name, *, max_steps, hyperparameters,
-        sequence_length, checkpoint_interval, seed, update_policy,
+        self, *, max_steps, hyperparameters,
+        sequence_length, seed, update_policy,
         optimizer_factory, policy_factory,
     ):
         from bees_native_poca_buffer import NativePocaBuffer
 
-        self.brain_name = behavior_name
         self.max_steps = max_steps
         self.hyperparameters = hyperparameters
         self.sequence_length = sequence_length
-        self.checkpoint_interval = checkpoint_interval
         self.seed = seed
         self.is_training = True
         self.policy = None
@@ -47,7 +45,6 @@ class NativePocaRound:
         self.collected_group_rewards = defaultdict(float)
         self.cumulative_returns_since_policy_update = []
         self.reward_buffer = deque(maxlen=100)
-        self.policies = {}
         self._step = 0
         self._update_policy_impl = update_policy
         self._optimizer_factory = optimizer_factory
@@ -55,15 +52,14 @@ class NativePocaRound:
         self._stats_reporter = _RoundStatistics()
         self.stats_reporter = self._stats_reporter
 
-    def create_policy(self, _parsed_behavior_id, behavior_spec):
+    def create_policy(self, behavior_spec):
         return self._policy_factory(
             self.seed,
             behavior_spec,
         )
 
-    def add_policy(self, parsed_behavior_id, policy):
+    def add_policy(self, policy):
         self.policy = policy
-        self.policies[parsed_behavior_id.behavior_id] = policy
         self.optimizer = self._optimizer_factory(policy)
         for name in self.optimizer.reward_signals:
             self.collected_rewards[name] = defaultdict(float)
@@ -79,9 +75,6 @@ class NativePocaRound:
         if self.policy is not None:
             self.policy.increment_step(steps)
 
-    def _process_trajectory(self, trajectory):
-        self.record_trajectory(trajectory)
-
     def _append_to_update_buffer(self, trajectory_buffer):
         if not self.should_still_train:
             return
@@ -94,9 +87,6 @@ class NativePocaRound:
         trajectory_buffer.resequence_and_append(
             self.update_buffer, training_length=self.sequence_length,
         )
-
-    def _clear_update_buffer(self):
-        self.update_buffer.reset_agent()
 
     def _update_end_episode_stats(self, agent_id, optimizer):
         for name, rewards in self.collected_rewards.items():

@@ -2054,20 +2054,18 @@ def main():
 
     memory = settings.network_settings.memory
     trainer = NativePocaRound(
-        behavior.brain_name,
         max_steps=settings.max_steps,
         hyperparameters=native_hyperparameters,
         sequence_length=None if memory is None else memory.sequence_length,
-        checkpoint_interval=settings.checkpoint_interval,
         seed=learner_seed,
         update_policy=native_poca_update_policy,
         optimizer_factory=optimizer_factory,
         policy_factory=policy_factory,
     )
-    policy = trainer.create_policy(behavior, mlagents_behavior_spec())
+    policy = trainer.create_policy(mlagents_behavior_spec())
     for name, module in policy.get_modules().items():
         module.load_state_dict(checkpoint[name])
-    trainer.add_policy(behavior, policy)
+    trainer.add_policy(policy)
     optimizer_modules = trainer.optimizer.get_modules()
     if any(name in checkpoint for name in optimizer_modules):
         for name, module in optimizer_modules.items():
