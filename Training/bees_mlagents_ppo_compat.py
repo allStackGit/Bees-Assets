@@ -6840,7 +6840,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         for trajectory_queue in trainer.trajectory_queues:
             queue_size = trajectory_queue.qsize()
             for _ in range(queue_size):
-                if staged_experiences >= staging_limit:
+                # Count each trajectory's fixed wrapper/buffer overhead as
+                # one staging unit so zero-step bookkeeping records cannot
+                # bypass the experience-based memory bound.
+                if staged_experiences + len(staged) >= staging_limit:
                     break
                 try:
                     trajectory = trajectory_queue.get_nowait()
