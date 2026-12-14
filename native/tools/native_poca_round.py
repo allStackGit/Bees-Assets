@@ -166,14 +166,14 @@ class NativePocaSettings:
 class NativeEpisodeReturnSummary:
     """Bounded statistics for completed episode returns in one capture."""
 
-    __slots__ = ("count", "total", "minimum", "maximum", "all_finite")
+    __slots__ = ("count", "mean", "minimum", "maximum", "all_finite")
 
     def __init__(self):
         self.clear()
 
     def clear(self):
         self.count = 0
-        self.total = 0.0
+        self.mean = None
         self.minimum = None
         self.maximum = None
         self.all_finite = True
@@ -184,13 +184,18 @@ class NativeEpisodeReturnSummary:
         if not isfinite(value):
             self.all_finite = False
             return
-        self.total += value
+        if self.mean is None:
+            self.mean = value
+        else:
+            weight = 1.0 / self.count
+            if (self.mean < 0.0 < value) or (value < 0.0 < self.mean):
+                self.mean = self.mean * (1.0 - weight) + value * weight
+            else:
+                self.mean += (value - self.mean) * weight
+            if not isfinite(self.mean):
+                self.all_finite = False
         self.minimum = value if self.minimum is None else min(self.minimum, value)
         self.maximum = value if self.maximum is None else max(self.maximum, value)
-
-    @property
-    def mean(self):
-        return self.total / self.count if self.count else None
 
 
 class NativePocaPolicy:
