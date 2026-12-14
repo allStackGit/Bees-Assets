@@ -79,7 +79,8 @@ class _FrozenInferenceLane:
         self.reply_ready, self._signal = Pipe(duplex=False)
         self.policies = {}
         self._jobs = queue.Queue()
-        self._replies = queue.SimpleQueue()
+        self._replies = collections.deque()
+        self._reply_lock = threading.Lock()
         self._profiler = profiler
         self._directory = directory
         self._thread = threading.Thread(target=self._run, daemon=True,
@@ -104,48 +105,83 @@ class _FrozenInferenceLane:
         self._jobs.put(tuple(jobs))
 
     def has_ready_reply(self):
-        return self.reply_ready.poll(0)
+        with self._reply_lock:
+            return bool(self._replies)
 
     def receive(self):
-        self.reply_ready.recv_bytes()
-        return self._replies.get()
+        with self._reply_lock:
+            value = self._replies.popleft()
+            if not self._replies:
+                self.reply_ready.recv_bytes()
+            return value
 
-    def _reply(self, wave, index, ok, value):
-        self._replies.put((index, ok, value) if wave is None else (wave, index, ok, value))
-        self._signal.send_bytes(b"r")
+    def _publish(self, replies):
+        with self._reply_lock:
+            was_empty = not self._replies
+            self._replies.extend(
+                (index, ok, value) if wave is None else (wave, index, ok, value)
+                for wave, index, ok, value in replies)
+            if was_empty and self._replies:
+                self._signal.send_bytes(b"r")
 
     def _run(self):
         from bees_arena_shared_actions import ActionMappings, MappedLocalDecisions
         mappings = ActionMappings(self._directory)
         next_reap = 0.0
+        queued = collections.deque()
+        closing = False
         try:
-            while True:
-                frame = self._jobs.get()
-                if frame is None:
-                    break
-                # Coalesce already queued same-model requests without waiting
-                # for an arbitrary batching timeout or crossing policy versions.
-                jobs = list(frame)
-                closing = False
-                while len(jobs) < 16 and sum(len(job[3]) for job in jobs) < 128:
+            while queued or not closing:
+                if not queued:
                     try:
-                        frame = self._jobs.get_nowait()
+                        frame = self._jobs.get(timeout=1.0)
                     except queue.Empty:
-                        break
+                        mappings.reap_retired()
+                        continue
                     if frame is None:
-                        closing = True
                         break
-                    jobs.extend(frame)
+                    queued.extend(frame)
+                # Coalesce already queued same-model requests without waiting
+                # for an arbitrary batching timeout. Bound each actual batch
+                # even if the next frame would cross the request/row limit.
+                jobs = []
+                rows = 0
+                while len(jobs) < 16:
+                    if not queued:
+                        if closing:
+                            break
+                        try:
+                            frame = self._jobs.get_nowait()
+                        except queue.Empty:
+                            break
+                        if frame is None:
+                            closing = True
+                            break
+                        queued.extend(frame)
+                    count = len(queued[0][3])
+                    if jobs and rows+count > 128:
+                        break
+                    jobs.append(queued.popleft())
+                    rows += count
                 groups = {}
                 for job in jobs:
                     groups.setdefault(id(job[2]), []).append(job)
                 for group in groups.values():
                     policy = group[0][2]
                     try:
-                        inputs = [(steps.resolve(mappings, structured=False)
-                                   if isinstance(steps, MappedLocalDecisions) else steps,
-                                   (), None) for _, _, _, steps in group]
-                        combined = _merge_local_decisions(inputs, policy.behavior_spec.action_spec)
+                        action_spec = policy.behavior_spec.action_spec
+                        decisions = [steps for _, _, _, steps in group]
+                        if all(isinstance(steps, MappedLocalDecisions) for steps in decisions):
+                            # Combine the descriptors before decoding: avoid
+                            # making and then concatenating per-request dense
+                            # copies of the wide ONNX observation vectors.
+                            combined = MappedLocalDecisions.merge(decisions, action_spec).resolve(
+                                mappings, structured=False)
+                        else:
+                            inputs = [(steps.resolve(mappings, structured=False)
+                                       if isinstance(steps, MappedLocalDecisions) else steps,
+                                       (), None) for steps in decisions]
+                            combined = _merge_local_decisions(inputs, action_spec)
                         started = time.perf_counter()
                         info = policy.get_action(combined, 0)
                         if self._profiler is not None:
@@ -153,22 +189,24 @@ class _FrozenInferenceLane:
                             self._profiler.observe("historical_policy_inference", elapsed)
                             self._profiler.observe_inference_batch(len(combined))
                         offset = 0
+                        replies = []
                         for wave, index, _, steps in group:
                             end = offset + len(steps)
-                            output = {"action": _slice_local_inference(info.action, offset, end),
-                                      "env_action": _slice_local_inference(info.env_action, offset, end)}
-                            self._reply(wave, index, True, output)
+                            action = _slice_local_inference(info.action, offset, end)
+                            env_action = (action if info.env_action is info.action else
+                                          _slice_local_inference(info.env_action, offset, end))
+                            replies.append((wave, index, True,
+                                            {"action": action, "env_action": env_action}))
                             offset = end
                     except Exception as exc:
-                        # Compute and validate before reporting any result;
-                        # a failed cohort retires the enclosing actor session.
-                        for wave, index, _, _ in group:
-                            self._reply(wave, index, False, str(exc)[:1000])
+                        # Never publish a partial successful group followed
+                        # by duplicate failure replies for those same keys.
+                        replies = [(wave, index, False, str(exc)[:1000])
+                                   for wave, index, _, _ in group]
+                    self._publish(replies)
                 if time.monotonic() >= next_reap:
                     mappings.reap_retired()
                     next_reap = time.monotonic() + 1.0
-                if closing:
-                    break
         finally:
             mappings.close()
 

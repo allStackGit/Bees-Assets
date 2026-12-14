@@ -651,6 +651,24 @@ class MappedLocalDecisions:
         return cls(sources,field("reward"),field("agent_id"),masks,
                    field("group_id"),field("group_reward"))
 
+    @classmethod
+    def merge(cls, rows, action_spec):
+        if not rows:
+            raise ValueError("Cannot merge empty mapped inference decisions.")
+        if len(rows) == 1:
+            return rows[0]
+        sources = tuple(source for row in rows for source in row.sources)
+        def field(name):
+            return np.concatenate([getattr(row, name) for row in rows], axis=0)
+        masks = None
+        if action_spec.discrete_size and any(row.action_mask is not None for row in rows):
+            masks = [np.concatenate([
+                row.action_mask[i] if row.action_mask is not None else
+                np.zeros((len(row), width), dtype=bool) for row in rows])
+                for i, width in enumerate(action_spec.discrete_branches)]
+        return cls(sources, field("reward"), field("agent_id"), masks,
+                   field("group_id"), field("group_reward"))
+
     def observation_parts(self,mappings,protected):
         parts=[]
         for name, arena, references in self.sources:

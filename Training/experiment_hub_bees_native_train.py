@@ -3341,7 +3341,9 @@ def main():
                 bootstrap_finished=False,trial_started=None,probe_started=None,
                 restore_count=None,planned_targets=None,transition_started=None,
                 deadline=now+30,retry_at=now,reason=reason,
-                peak_ratio=0.0,peak_vram=0.0,last_resize=now)
+                peak_ratio=0.0,peak_vram=0.0,last_resize=now,
+                supply_incumbent_count=None,supply_incumbent_rate=None,
+                supply_unchanged_rounds=0)
             adaptive_state.pop("bootstrap_backlog_at",None)
         release_capacity_trial()
         log("[Bees arena density] "+reason,flush=True)
