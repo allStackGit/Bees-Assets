@@ -2004,7 +2004,9 @@ def _merge_agent_buffers(buffers):
     keys = dict.fromkeys(key for buffer in buffers for key in buffer)
     for key in keys:
         fields = [buffer[key] for buffer in buffers if key in buffer]
-        merged[key] = NativePocaSegmentedField(fields)
+        merged[key] = NativePocaSegmentedField(
+            fields, compact_large_numeric_rows=True,
+        )
     return merged
 
 
