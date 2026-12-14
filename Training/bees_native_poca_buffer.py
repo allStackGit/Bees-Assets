@@ -152,7 +152,10 @@ class NativePocaPreallocatedField:
 
         if copy is False:
             raise ValueError("native POCA preallocated fields cannot expose a zero-copy array")
-        return np.asarray(self._rows[:self._length].tolist(), dtype=dtype)
+        rows = self._rows[:self._length]
+        if self._length and np.isscalar(rows[0]):
+            return np.asarray(rows, dtype=dtype)
+        return np.asarray(rows.tolist(), dtype=dtype)
 
     @property
     def contains_lists(self):
