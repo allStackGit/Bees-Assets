@@ -94,12 +94,14 @@ def _poca_cgroup_memory_remaining_bytes():
                 "memory.current" if controller == "v2"
                 else "memory.usage_in_bytes"
             )
+            # A leaf can have an unlimited local setting while a parent
+            # limits the entire subtree. Apply the tightest visible limit
+            # for both cgroup layouts before selecting a full-update cache.
             directories = [target]
-            if controller == "v2":
-                parent = target
-                while parent != root:
-                    parent = os.path.dirname(parent)
-                    directories.append(parent)
+            parent = target
+            while parent != root:
+                parent = os.path.dirname(parent)
+                directories.append(parent)
             remaining = None
             for directory in directories:
                 try:
