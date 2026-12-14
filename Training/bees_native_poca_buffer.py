@@ -220,11 +220,40 @@ class NativePocaPreallocatedField:
         return _padded_native_poca_rows(self, pad_value, dtype)
 
     def get_batch(self, batch_size=None, training_length=1, sequential=True):
-        return self._copy_field(self).get_batch(
-            batch_size=batch_size,
-            training_length=training_length,
-            sequential=sequential,
-        )
+        import numpy as np
+
+        if training_length is None:
+            training_length = 1
+        if sequential:
+            leftover = self._length % training_length
+            available = self._length // training_length + int(leftover != 0)
+            if batch_size is None:
+                batch_size = available
+            if batch_size > available:
+                raise ValueError(
+                    "native PPO field batch exceeds its available rows"
+                )
+            selected = batch_size * training_length
+            if selected > self._length:
+                result = self._copy_field(self)
+                if self.contains_lists:
+                    padding = []
+                else:
+                    padding = (
+                        np.asarray(self[-1], dtype=np.float32)
+                        * self.padding_value
+                    )
+                return result + [padding] * (training_length - leftover)
+            return self._copy_field(self[self._length - selected:])
+
+        if batch_size is None:
+            batch_size = self._length - training_length + 1
+        if self._length - training_length + 1 < batch_size:
+            raise ValueError("native PPO overlapping field batch exceeds its rows")
+        result = []
+        for end in range(self._length - batch_size + 1, self._length + 1):
+            result.extend(self[end - training_length:end])
+        return result
 
     def _copy_field(self, values):
         field = NativePocaField(values)
