@@ -156,6 +156,105 @@ class NativePocaFieldView:
         )
 
 
+class NativePocaSegmentedField:
+    """Append-only sequence of completed trajectory fields without row copies."""
+
+    __slots__ = ("_fields", "_ends", "_length", "padding_value")
+
+    def __init__(self, fields=(), padding_value=0.0):
+        self._fields = []
+        self._ends = []
+        self._length = 0
+        self.padding_value = padding_value
+        for field in fields:
+            self.add_segment(field)
+
+    def add_segment(self, field):
+        if isinstance(field, NativePocaSegmentedField):
+            for segment in field._fields:
+                self.add_segment(segment)
+            return
+        length = len(field)
+        if length:
+            self._fields.append(field)
+            self._length += length
+            self._ends.append(self._length)
+
+    def __len__(self):
+        return self._length
+
+    def __iter__(self):
+        for field in self._fields:
+            yield from field
+
+    def __getitem__(self, index):
+        import bisect
+
+        if isinstance(index, slice):
+            return NativePocaField(
+                self[position] for position in range(*index.indices(self._length))
+            )
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("native POCA segmented field index out of range")
+        field_index = bisect.bisect_right(self._ends, index)
+        field_start = self._ends[field_index - 1] if field_index else 0
+        return self._fields[field_index][index - field_start]
+
+    def __array__(self, dtype=None, copy=None):
+        import numpy as np
+
+        result = np.asarray(list(self), dtype=dtype)
+        return result.copy() if copy else result
+
+    @property
+    def contains_lists(self):
+        return bool(self) and isinstance(self[0], list)
+
+    def append(self, value, padding_value=0.0):
+        self.extend((value,))
+        self.padding_value = padding_value
+
+    def extend(self, values):
+        if isinstance(values, (NativePocaField, NativePocaFieldView,
+                               NativePocaSegmentedField)):
+            self.add_segment(values)
+        else:
+            self.add_segment(NativePocaField(values))
+
+    def set(self, values):
+        field = NativePocaField(values)
+        self._fields = [field] if field else []
+        self._length = len(field)
+        self._ends = [self._length] if field else []
+
+    def clear(self):
+        self._fields.clear()
+        self._ends.clear()
+        self._length = 0
+
+    def reset_field(self):
+        self.clear()
+
+    def to_ndarray(self):
+        import numpy as np
+
+        return np.array(self)
+
+    def padded_to_batch(self, pad_value=0, dtype=None):
+        return NativePocaField(self).padded_to_batch(
+            pad_value=pad_value, dtype=dtype,
+        )
+
+    def get_batch(self, batch_size=None, training_length=1, sequential=True):
+        return NativePocaField(self).get_batch(
+            batch_size=batch_size,
+            training_length=training_length,
+            sequential=sequential,
+        )
+
+
 class NativePocaBuffer(MutableMapping):
     """Typed-key mapping with only the buffer behavior used by native POCA."""
 
@@ -238,6 +337,10 @@ class NativePocaBuffer(MutableMapping):
         keys = list(self._fields) if key_list is None else key_list
         if not self.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
+        if (isinstance(target_buffer, NativePocaBuffer)
+                and batch_size is None and training_length in (None, 1)):
+            target_buffer.append_buffer(self, keys)
+            return
         for key in keys:
             target_buffer[key].extend(
                 self[key].get_batch(
@@ -245,3 +348,23 @@ class NativePocaBuffer(MutableMapping):
                     training_length=training_length,
                 )
             )
+
+    def append_buffer(self, source_buffer, key_list=None):
+        """Retain completed trajectory fields as segments in this update buffer."""
+        keys = list(source_buffer) if key_list is None else key_list
+        if not source_buffer.check_length(keys):
+            raise ValueError("native PPO trajectory fields have unequal lengths")
+        for key in keys:
+            source = source_buffer[key]
+            if not len(source):
+                continue
+            target = self[key]
+            if not len(target):
+                self._fields[key] = source
+            elif isinstance(target, NativePocaSegmentedField):
+                target.add_segment(source)
+            else:
+                self._fields[key] = NativePocaSegmentedField(
+                    (target, source),
+                    padding_value=getattr(target, "padding_value", 0.0),
+                )
