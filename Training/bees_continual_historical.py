@@ -348,7 +348,8 @@ def _build_frozen_onnx_policy(
     # Historical opponents execute small deterministic batches alongside
     # independently scheduled Unity arenas. Let the collector own CPU
     # parallelism instead of creating a default host-wide ORT pool per role.
-    cpu_threads = (int(os.environ.get("BEES_HUB_EVAL_THREADS") or 1)
+    cpu_threads = (int(os.environ.get("BEES_HISTORICAL_ONNX_THREADS")
+                       or os.environ.get("BEES_HUB_EVAL_THREADS") or 1)
                    if provider in (None, "CPUExecutionProvider") else None)
     engine = OnnxPolicy(model_path, provider=provider, cpu_threads=cpu_threads)
     # ML-Agents 1.1.0 exports recurrent_in even for feed-forward policies; the

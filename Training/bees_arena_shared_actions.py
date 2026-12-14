@@ -106,12 +106,20 @@ class IndexedObservationRow:
     def nbytes(self):
         return self.positions.nbytes+self.values.nbytes
 
+    def copy_into(self, destination):
+        if destination.shape != (OBSERVATION_WIDTH,) or destination.dtype != np.float32:
+            raise ValueError("Invalid indexed observation destination.")
+        destination.fill(0)
+        positions,values = self.positions,self.values
+        full,tail = divmod(OBSERVATION_WIDTH,32)
+        if tail and len(positions) and positions[-1]==full:
+            destination[full*32:] = values[-1,:tail]
+            positions,values = positions[:-1],values[:-1]
+        destination[:full*32].reshape(full,32)[positions] = values
+
     def dense(self):
-        from bees_wan_transport import CollectorBlockObservation,_BlockWireObservationBacking
-        backing = _BlockWireObservationBacking(OBSERVATION_WIDTH,
-            np.array([0,len(self.positions)],dtype=np.int64),self.positions,self.values)
         out = np.empty((1,OBSERVATION_WIDTH),dtype=np.float32)
-        CollectorBlockObservation(backing,0).copy_into(out[0])
+        self.copy_into(out[0])
         return out
 
 
@@ -684,6 +692,29 @@ class MappedLocalDecisions:
         from mlagents_envs.base_env import DecisionSteps
 
         parts=self.observation_parts(mappings,set())
+        if not structured:
+            # Frozen ONNX requires the original dense ABI, but not a
+            # temporary dense allocation for every compact observation.
+            # Decode directly into the single final input batch.
+            from bees_lightweight_unity_communicator import _PackedArenaObservations
+            dense = np.empty((len(self),OBSERVATION_WIDTH),dtype=np.float32)
+            cursor = 0
+            for part in parts:
+                if part.ndim == 2:
+                    end = cursor + len(part)
+                    dense[cursor:end] = part
+                    cursor = end
+                else:
+                    if isinstance(part,IndexedObservationRow):
+                        part.copy_into(dense[cursor])
+                    else:
+                        dense[cursor] = _PackedArenaObservations.from_rows(
+                            (("compact",part),)).unpack()[0][0]
+                    cursor += 1
+            if cursor != len(self):
+                raise ValueError("Incomplete dense inference observation batch.")
+            return DecisionSteps(obs=[dense],reward=self.reward,agent_id=self.agent_id,
+                action_mask=self.action_mask,group_id=self.group_id,group_reward=self.group_reward)
         if any(part.ndim==1 for part in parts):
             # Only legacy or graph-disabled evaluation materializes the
             # vendor dense ABI. The normal mapped graph reads blocks in place.
@@ -846,29 +877,33 @@ class ActionMappings:
             self.dma = _HipActionDMA()
         if not self.dma.available:
             return None
-        # A strided 2D copy writes only the action bytes, never the arena
-        # headers, release markers or gaps between arena slots. Source rows
-        # are consecutive; destination pitch is the distance between ranges.
+        # Copies write disjoint destinations; submission order is not
+        # decision order. Group a player's ranges even if another player's
+        # requests were interleaved in the inference batch. HIP 2D supports
+        # independent source and destination pitches, so a regular stride
+        # through the output matrix needs only one submission as well.
+        ranges.sort(key=lambda row:(row[0],row[3]))
         plans = []
         index = 0
         while index < len(ranges):
             name, arena, offset, start, rows = ranges[index]
             width = rows*ROW_BYTES
-            height, pitch = 1, width
+            height, pitch, source_pitch = 1, width, width
             if self.dma.copy_2d is not None and index+1 < len(ranges):
                 nn, na, no, ns, nr = ranges[index+1]
                 stride = no-offset
+                source_stride = (ns-start)*ROW_BYTES
                 if (nn == name and na != arena and nr == rows
-                        and ns == start+rows and stride >= width):
-                    pitch = stride
+                        and stride >= width and source_stride >= width):
+                    pitch,source_pitch = stride,source_stride
                     height = 2
                     while index+height < len(ranges):
                         nn, _, no, ns, nr = ranges[index+height]
                         if (nn != name or nr != rows or no != offset+height*pitch
-                                or ns != start+height*rows):
+                                or (ns-start)*ROW_BYTES != height*source_pitch):
                             break
                         height += 1
-            plans.append((name, offset, start, width, height, pitch))
+            plans.append((name, offset, start, width, height, pitch,source_pitch))
             if len(plans) > self.dma.MAX_COPY_SUBMISSIONS:
                 self.dma_plan_rejections += 1
                 return None
@@ -877,7 +912,7 @@ class ActionMappings:
         # destination until prepare has acquired the registration leases.
         memories = {}
         destinations = []
-        for name, offset, start, width, height, pitch in plans:
+        for name, offset, start, width, height, pitch,source_pitch in plans:
             memory = memories.get(name)
             if memory is None:
                 memory = self.get(name, protected=memories.values())
@@ -886,7 +921,7 @@ class ActionMappings:
             last = offset+(height-1)*pitch
             if not 1 <= arena_count <= MAX_ARENAS or last >= _offset(arena_count-1)+SLOT_BYTES:
                 raise ValueError("Invalid direct action arena.")
-            destinations.append((memory, offset, start, width, height, pitch))
+            destinations.append((memory, offset, start, width, height, pitch,source_pitch))
         transfer = self.dma.prepare(destinations, base_row)
         if transfer is None:
             self.dma_registration_rejections += 1
@@ -1058,14 +1093,14 @@ class _HipActionDMA:
     def prepare(self, destinations, count):
         held, planned = set(), []
         try:
-            for memory, offset, start, width, height, pitch in destinations:
+            for memory, offset, start, width, height, pitch,source_pitch in destinations:
                 base = self._register(memory)
                 if base is None:
                     return None
                 if memory not in held:
                     self.inflight[memory] = self.inflight.get(memory, 0)+1
                     held.add(memory)
-                planned.append((base+offset, start, width, height, pitch))
+                planned.append((base+offset, start, width, height, pitch,source_pitch))
             result = _HipActionTransfer(self, planned, held, count)
             held = set()
             return result
@@ -1104,13 +1139,13 @@ class _HipActionTransfer:
             raise RuntimeError("Invalid packed GPU output for direct shared action DMA.")
         source = output.data_ptr()
         self.submitted = True
-        for address, start, width, height, pitch in self.destinations:
+        for address, start, width, height, pitch,source_pitch in self.destinations:
             origin = source+start*ROW_BYTES
             if height == 1:
                 status = self.owner.lib.hipMemcpyAsync(address, origin, width,
                                                        2, stream.cuda_stream)
             else:
-                status = self.owner.copy_2d(address, pitch, origin, width, width,
+                status = self.owner.copy_2d(address, pitch, origin, source_pitch, width,
                                             height, 2, stream.cuda_stream)
             if status:
                 self.failed_strided = height > 1

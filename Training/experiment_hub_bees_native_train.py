@@ -2547,6 +2547,12 @@ def main():
                 actor_env.update(collector_gpu_env)
             if shared_gpu:
                 actor_env["BEES_LOCAL_INFERENCE_DIRECTORY"]=str(directory)
+                # The historical ONNX lane is distinct from the one-thread
+                # rollout and the dedicated GPU owner. Allocate a bounded
+                # share of the job CPU lease instead of forcing every
+                # dense historical forward through one CPU thread.
+                actor_env["BEES_HISTORICAL_ONNX_THREADS"]=str(
+                    min(4,max(1,cpu_budget//(4*collectors))))
             for key in (ROOT_ENV,JOB_ENV,CURRICULUM_OPPONENT_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
                         "BEES_SECONDARY_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_SHARE",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):

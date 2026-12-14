@@ -3215,8 +3215,10 @@ def run_local_inference_owner(directory: Path) -> int:
             launch_cohort(key,group,combined,ids,host_plan,assembly_started,prepared_at,slot,lane)
             if forced_capture:
                 next_forced_capture=time.monotonic()+1.0
-            while retire_wave():
-                pass
+            # A single pass checks all active lanes. The next scheduler
+            # iteration will check newly completed events; don't repeatedly
+            # rescan unfinished events after each successful retirement.
+            retire_wave()
         if not prepare or not work or capture_waiting or not preparation_available():
             return capture_waiting
         used_slots={item[6] for item in active.values()}
@@ -3303,8 +3305,12 @@ def run_local_inference_owner(directory: Path) -> int:
     poll_timer = _InferencePollTimer()
     try:
         while True:
-            while retire_wave():
-                pass
+            # dispatch_once already retires completions when there is
+            # staged work. Avoid a second complete HIP event scan on
+            # every busy dispatcher iteration.
+            if not (work or preparing or ready):
+                while retire_wave():
+                    pass
             if curriculum_status and time.monotonic()>=next_curriculum_poll:
                 now=time.monotonic()
                 next_curriculum_poll=now+5
@@ -6217,8 +6223,19 @@ def _full_team_agent_manager_type():
                     obs_rows = received.get(0)
                     if obs_rows is None:
                         obs_rows = self._observation_packer().pack_rows(steps.obs[0])
-                    masks = (None if done or steps.action_mask is None else
-                             1-np.concatenate(steps.action_mask,axis=1))
+                    masks = None
+                    if not done and steps.action_mask is not None:
+                        # Build the final float32 allow mask in one allocation.
+                        # The previous concatenate/subtract made an additional
+                        # boolean matrix and promoted the result to int64.
+                        branches=steps.action_mask
+                        masks=np.empty((len(steps),sum(mask.shape[1] for mask in branches)),
+                                       dtype=np.float32)
+                        start=0
+                        for branch in branches:
+                            end=start+branch.shape[1]
+                            np.logical_not(branch,out=masks[:,start:end])
+                            start=end
                 rows = []
                 # Preserve the vendor's two-phase group semantics:
                 # terminal statuses are collected before terminal focal
@@ -6285,7 +6302,7 @@ def _full_team_agent_manager_type():
                             prior_mask = self._direct_unmasked
                         team = groups.get(group)
                         if team is None:
-                            team = groups[group] = TeamBoundaryRows(tuple(self._group_status[group].items()))
+                            team = groups[group] = TeamBoundaryRows.from_mapping(self._group_status[group])
                         columns.append(prior_obs,prior_mask,status,probs,index,team,
                                        team.positions[agent],steps.group_reward[i],
                                        bool(steps.interrupted[i]) if done else False,action_ref)

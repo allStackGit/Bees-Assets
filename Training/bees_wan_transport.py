@@ -531,6 +531,15 @@ class TeamBoundaryRows:
         self.rows = tuple(value for _,value in members)
         self.positions = {identity:i for i,(identity,_) in enumerate(members)}
 
+    @classmethod
+    def from_mapping(cls,members):
+        # Snapshot values and identity order directly. Avoid the temporary
+        # tuple of (identity,status) pairs in the per-decision hot path.
+        result = cls.__new__(cls)
+        result.rows = tuple(members.values())
+        result.positions = {identity:i for i,identity in enumerate(members)}
+        return result
+
 
 class TeamGroupRow:
     """Focal-excluded view of one column, not a copied groupmate list."""

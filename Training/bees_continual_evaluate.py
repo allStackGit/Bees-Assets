@@ -505,7 +505,8 @@ def build_allow_action_mask(decision_steps: Any, discrete_branches: Sequence[int
         raise EvaluationError(
             f"Action mask has {len(masks)} branches; expected {len(discrete_branches)}."
         )
-    converted = []
+    converted = np.empty((agent_count,total),dtype=np.float32)
+    start = 0
     for index, (mask, branch_size) in enumerate(zip(masks, discrete_branches)):
         array = np.asarray(mask, dtype=np.bool_)
         expected_shape = (agent_count, int(branch_size))
@@ -513,8 +514,10 @@ def build_allow_action_mask(decision_steps: Any, discrete_branches: Sequence[int
             raise EvaluationError(
                 f"Action mask branch {index} shape {array.shape} != {expected_shape}."
             )
-        converted.append(np.logical_not(array).astype(np.float32, copy=False))
-    return np.concatenate(converted, axis=1)
+        end = start + int(branch_size)
+        np.logical_not(array, out=converted[:,start:end])
+        start = end
+    return converted
 
 
 def _import_mlagents() -> Tuple[Any, Any, Any]:
@@ -647,6 +650,19 @@ class OnnxPolicy:
         self.inference_calls = 0
         self.inference_total_seconds = 0.0
         self.inference_max_seconds = 0.0
+        self._requested_outputs = ["deterministic_continuous_actions",
+                                   "deterministic_discrete_actions"]
+        if self.memory_size > 0:
+            self._requested_outputs.append("recurrent_out")
+        self._run_options = None
+        if cpu_threads is not None and self.memory_size == 0:
+            # Do not evaluate the unused stochastic action branches of
+            # historical models. The requested deterministic outputs are
+            # unchanged. Older supported ORT builds may lack this option.
+            run_options = ort.RunOptions()
+            if hasattr(run_options,"only_execute_path_to_fetches"):
+                run_options.only_execute_path_to_fetches = True
+                self._run_options = run_options
 
     def _signature(self, behavior_spec: Any) -> Tuple[Any, ...]:
         observation_shapes = tuple(tuple(spec.shape) for spec in behavior_spec.observation_specs)
@@ -730,15 +746,12 @@ class OnnxPolicy:
             else:
                 inputs["recurrent_in"] = np.zeros((agent_count, 1, 0), dtype=np.float32)
 
-        requested = [
-            "deterministic_continuous_actions",
-            "deterministic_discrete_actions",
-        ]
-        if self.memory_size > 0:
-            requested.append("recurrent_out")
         started = time.perf_counter()
         try:
-            outputs = self.session.run(requested, inputs)
+            if self._run_options is None:
+                outputs = self.session.run(self._requested_outputs, inputs)
+            else:
+                outputs = self.session.run(self._requested_outputs, inputs,self._run_options)
         except Exception as exc:
             raise EvaluationError(f"ONNX inference failed for {self.path}: {exc}") from exc
         elapsed = time.perf_counter() - started
