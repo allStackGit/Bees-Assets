@@ -482,6 +482,26 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         stats["reward_journal_payload_bytes"] = (
             stats.get("reward_journal_payload_bytes", 0) + reward_payload_bytes
         )
+    # Opponent-only episodes still need generation, terminal tick, team IDs,
+    # and team-to-model validation while reading the capture. Their other
+    # terminal payload is irrelevant to this learner and may be sizable.
+    for key in all_terminals:
+        if key in terminals:
+            continue
+        final = all_terminals[key]
+        context = final["evaluation_context"]
+        teams = context["group_agents_by_team"]
+        all_terminals[key] = {
+            "tick": final["tick"],
+            "evaluation_context": {
+                "policy_generation": context["policy_generation"],
+                "group_agents_by_team": frozenset(teams),
+                "model_slots_by_team": {
+                    team: context["model_slots_by_team"][team]
+                    for team in teams
+                },
+            },
+        }
     # Resolve learner ownership only for episodes whose terminal boundaries
     # are being processed, rather than retaining IDs for the whole run.
     learner_agents_by_episode = {}
