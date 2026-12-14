@@ -163,7 +163,10 @@ class NativePocaTrajectory:
             raise ValueError("native POCA trajectory must contain at least one step")
         has_memory = self.steps[0].memory is not None
 
-        buffer = NativePocaBuffer()
+        # Trajectory length is final at this boundary. Preallocate numeric
+        # action/reward fields once and keep the ragged group rows in bounded
+        # row-reference storage while the learner consumes this trajectory.
+        buffer = NativePocaBuffer(capacity=self.step_count)
         # The native capture ABI has one flattened vector observation. Keep
         # that vector directly on each row instead of wrapping it in a
         # one-element list for the lifetime of every trajectory.
