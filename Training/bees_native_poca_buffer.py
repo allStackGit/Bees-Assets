@@ -921,6 +921,16 @@ class NativePocaBuffer(MutableMapping):
     def _append_field_segment(self, key, source):
         if not len(source):
             return
+        if (key not in self._fields and self._capacity is not None and
+                _large_numeric_row(source[0]) is not None):
+            target = NativePocaSegmentedField(
+                padding_value=getattr(source, "padding_value", 0.0),
+                capacity=self._capacity,
+                compact_large_numeric_rows=True,
+            )
+            self._fields[key] = target
+            target.add_segment(source)
+            return
         target = self[key]
         padding_value = getattr(target, "padding_value", 0.0)
         if isinstance(target, NativePocaPreallocatedField):
