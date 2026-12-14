@@ -121,7 +121,9 @@ class NativePocaField(list):
 
 
 class NativePocaPreallocatedField:
-    """Fixed-capacity typed scalar or row-reference storage for one PPO field."""
+    """Fixed-capacity scalar/small-vector storage or row references for one PPO field."""
+
+    SMALL_NUMERIC_ROW_ELEMENTS = 32
 
     __slots__ = ("_rows", "_capacity", "_length", "padding_value")
 
@@ -142,36 +144,72 @@ class NativePocaPreallocatedField:
         dtype = np.asarray(value).dtype
         return dtype if dtype.kind in "biuf" else None
 
+    @classmethod
+    def _small_numeric_row(value):
+        import numpy as np
+
+        if (not isinstance(value, np.ndarray) or value.ndim == 0 or
+                not 0 < value.size <= NativePocaPreallocatedField.SMALL_NUMERIC_ROW_ELEMENTS or
+                value.dtype.kind not in "biuf"):
+            return None
+        return value.shape, value.dtype
+
     def _promote_to_object(self):
         import numpy as np
 
         rows = np.empty(self._capacity, dtype=object)
-        rows[:self._length] = self._rows[:self._length]
+        for index in range(self._length):
+            rows[index] = self._rows[index]
         self._rows = rows
 
-    def _prepare_numeric_storage(self, incoming):
+    def _prepare_numeric_dtype(self, incoming):
         import numpy as np
 
-        if self._rows.dtype == object:
-            if not self._length and incoming is not None:
-                self._rows = np.empty(self._capacity, dtype=incoming)
-            return
-        if incoming is None:
-            self._promote_to_object()
+        if incoming == self._rows.dtype:
             return
         dtype = np.result_type(self._rows.dtype, incoming)
         if dtype != self._rows.dtype:
-            rows = np.empty(self._capacity, dtype=dtype)
+            rows = np.empty((self._capacity, *self._rows.shape[1:]), dtype=dtype)
             rows[:self._length] = self._rows[:self._length]
             self._rows = rows
 
     def _prepare_value_storage(self, value):
+        import numpy as np
+
+        row = self._small_numeric_row(value)
+        if row is not None:
+            shape, incoming = row
+            if self._rows.dtype == object:
+                if self._length:
+                    return False
+                self._rows = np.empty((self._capacity, *shape), dtype=incoming)
+                return True
+            if self._rows.ndim == 1 or self._rows.shape[1:] != shape:
+                if self._length:
+                    self._promote_to_object()
+                    return False
+                self._rows = np.empty((self._capacity, *shape), dtype=incoming)
+                return True
+            self._prepare_numeric_dtype(incoming)
+            return True
+
         incoming = self._scalar_numeric_dtype(value)
         if incoming is None:
             if self._rows.dtype != object:
                 self._promote_to_object()
-            return
-        self._prepare_numeric_storage(incoming)
+            return False
+        if self._rows.dtype == object:
+            if self._length:
+                return False
+            self._rows = np.empty(self._capacity, dtype=incoming)
+        elif self._rows.ndim > 1:
+            if self._length:
+                self._promote_to_object()
+                return False
+            self._rows = np.empty(self._capacity, dtype=incoming)
+        else:
+            self._prepare_numeric_dtype(incoming)
+        return self._rows.dtype != object
 
     def __len__(self):
         return self._length
@@ -198,12 +236,12 @@ class NativePocaPreallocatedField:
         if copy is False:
             raise ValueError("native POCA preallocated fields cannot expose a zero-copy array")
         rows = self._rows[:self._length]
-        if self._length and np.isscalar(rows[0]):
+        if self._rows.dtype != object:
             return np.asarray(rows, dtype=dtype).copy()
         return np.asarray(rows.tolist(), dtype=dtype)
 
     def _numeric_array_view(self):
-        """Borrow contiguous scalar storage for an ownership-transferring consumer."""
+        """Borrow contiguous numeric storage for an ownership-transferring consumer."""
         if self._rows.dtype.kind not in "biuf":
             return None
         return self._rows[:self._length]
@@ -232,6 +270,30 @@ class NativePocaPreallocatedField:
                 self.padding_value = getattr(
                     values, "padding_value", self.padding_value,
                 )
+            first_row = self._small_numeric_row(values[0])
+            if first_row is not None:
+                try:
+                    numeric_source = np.asarray(values)
+                except (TypeError, ValueError):
+                    numeric_source = None
+                shape, _ = first_row
+                if (numeric_source is not None and
+                        numeric_source.shape == (count, *shape) and
+                        numeric_source.dtype.kind in "biuf"):
+                    numeric_storage = self._prepare_value_storage(values[0])
+                    if numeric_storage:
+                        self._prepare_numeric_dtype(numeric_source.dtype)
+                    if numeric_storage and self._rows.dtype != object:
+                        self._rows[self._length:end] = numeric_source
+                        self._length = end
+                        return
+                if self._rows.dtype != object:
+                    self._promote_to_object()
+                self._rows[self._length:end] = np.fromiter(
+                    iter(values), dtype=object, count=count,
+                )
+                self._length = end
+                return
             first_dtype = self._scalar_numeric_dtype(values[0])
             if self._rows.dtype == object and self._length:
                 source = np.fromiter(iter(values), dtype=object, count=count)
@@ -246,7 +308,14 @@ class NativePocaPreallocatedField:
                     numeric_source = None
                 if (numeric_source is not None and numeric_source.ndim == 1 and
                         numeric_source.dtype.kind in "biuf"):
-                    self._prepare_numeric_storage(numeric_source.dtype)
+                    if self._rows.ndim > 1:
+                        if self._length:
+                            self._promote_to_object()
+                        else:
+                            self._rows = np.empty(
+                                self._capacity, dtype=numeric_source.dtype,
+                            )
+                    self._prepare_numeric_dtype(numeric_source.dtype)
                     if self._rows.dtype == object:
                         source = np.fromiter(iter(values), dtype=object, count=count)
                     else:
