@@ -399,14 +399,18 @@ impl<S> World<S> {
 
     /// Explicit episode reset clears a failed/finished world; simply calling
     /// step again after an error is intentionally prohibited.
-    pub fn reset_episode(&mut self, seed: u64, state: S) {
+    pub fn reset_episode(&mut self, seed: u64, state: S) -> Result<(), &'static str> {
+        // Check the identity before replacing any state. A restored World can
+        // legitimately be at the end of the revision range.
+        let revision = self.episode_revision.checked_add(1)
+            .ok_or("native world episode identity exhausted")?;
         self.state = state;
         self.random = RandomStream::new(seed);
         self.tick = 0;
-        self.episode_revision = self.episode_revision.checked_add(1)
-            .expect("native world episode identity exhausted");
+        self.episode_revision = revision;
         self.failed = false;
         self.measurements = Measurements::default();
+        Ok(())
     }
 }
 
@@ -435,6 +439,7 @@ pub enum StepError<E> {
     MissingWorld { index: usize },
     FailedWorld { id: WorldId },
     CompletedWorld { id: WorldId },
+    ClockExhausted { id: WorldId },
     Rules { id: WorldId, source: E },
     /// A parallel worker panicked after its World may have been partially
     /// mutated. The scheduler retires every World in that batch before
@@ -743,8 +748,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
     /// Reset in place to avoid recreating world storage on every episode.
     pub fn reset_world(&mut self, index: usize, seed: u64, state: S) -> Result<(), &'static str> {
         let world = self.worlds.get_mut(index).ok_or("missing world index")?;
-        world.reset_episode(seed, state);
-        Ok(())
+        world.reset_episode(seed, state)
     }
 
     pub fn measurements(&self) -> Measurements {
@@ -878,6 +882,9 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         };
         let scheduled = active_worlds.iter().filter(|&&active| active).count();
         if scheduled == 0 { return Ok(report); }
+        if scheduled as u128 > u128::from(u64::MAX - self.measurements.ticks) {
+            return Err("native Simulation tick count exhausted");
+        }
         let parallel_count = active_worlds.iter().enumerate().filter(|(index, active)|
             **active && serialized_indices.binary_search(index).is_err()
         ).count();
@@ -1184,6 +1191,12 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             result.wall_elapsed = started.elapsed();
             return Ok(result);
         }
+        // Worker-local counters are merged into the lifetime total after
+        // dispatch. Reserve the maximum possible window before any mutation.
+        let maximum_ticks = self.worlds.len() as u128 * u128::from(steps_per_world.get());
+        if maximum_ticks > u128::from(u64::MAX - self.measurements.ticks) {
+            return Err("native Simulation window exceeds the remaining tick count");
+        }
 
         let workers = worker_count.get().min(self.worlds.len());
         let steps = steps_per_world.get();
@@ -1366,6 +1379,11 @@ fn step_one<S, R: GameRules<S>>(
     // tick, so the next tick in that same window needs no duplicate query.
     if !completion_prechecked && rules.is_complete(world) {
         return Err(StepError::CompletedWorld { id: world.id });
+    }
+    // Both clocks are persisted. Reject exhaustion before rules can mutate
+    // the world, including when the lifetime aggregate spans many episodes.
+    if world.tick == u64::MAX || aggregate.ticks == u64::MAX {
+        return Err(StepError::ClockExhausted { id: world.id });
     }
     let sampled = sample_every.is_some_and(|period|
         world.tick % u64::from(period.get()) == 0

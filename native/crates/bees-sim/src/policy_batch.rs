@@ -512,7 +512,7 @@ mod tests {
         let mut world = World::new(WorldId(42), 123, ());
         let old = PolicyAgentKey::from_world(&world, 8);
         assert!(old.is_current_for(&world));
-        world.reset_episode(456, ());
+        world.reset_episode(456, ()).expect("episode revision available");
         assert!(!old.is_current_for(&world));
         let new_key = PolicyAgentKey::from_world(&world, 8);
         assert_ne!(old, new_key);

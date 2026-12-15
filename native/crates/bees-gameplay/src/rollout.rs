@@ -530,6 +530,7 @@ where
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeLevelResetError {
     MissingWorld { index: usize },
+    WorldReset { index: usize, reason: &'static str },
     PendingNotifications { count: usize },
     PendingSessionRetirements { count: usize },
     /// A failed episode must still explicitly settle any live commands;
@@ -583,7 +584,7 @@ where
     // Indices are validated above, and this call preserves the
     // Simulation's existing episode-reset and measurement semantics.
     simulation.reset_world(index, seed, replacement)
-        .map_err(|_| NativeLevelResetError::MissingWorld { index })
+        .map_err(|reason| NativeLevelResetError::WorldReset { index, reason })
 }
 
 /// The network connection owns exactly one HiveMindSession shared by
