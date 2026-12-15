@@ -953,6 +953,24 @@ class NativePocaSegmentedField:
         if (not isinstance(destination, np.ndarray) or destination.ndim == 0 or
                 destination.shape[0] != self._length):
             raise ValueError("native POCA row destination has the wrong length")
+        if self._fields and all(
+            isinstance(field, NativePocaPreallocatedField) and
+            field._rows.dtype == object and field._rows.ndim == 1
+            for field in self._fields
+        ):
+            # Trajectory observations are usually borrowed capture rows in
+            # many small fields. Join only their references, then perform
+            # one stack directly into the update allocation. This avoids a
+            # separate NumPy stack and shape setup for every trajectory.
+            references = [field._rows[:len(field)] for field in self._fields]
+            joined = references[0] if len(references) == 1 else np.concatenate(references)
+            try:
+                np.stack(joined, axis=0, out=destination)
+            except (TypeError, ValueError):
+                # Preserve shape diagnostics and older NumPy support below.
+                pass
+            else:
+                return
         row_index = 0
         row_shape = destination.shape[1:]
         for field in self._fields:

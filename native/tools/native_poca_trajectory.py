@@ -377,6 +377,14 @@ class NativePocaTrajectory:
         environment_rewards_field.extend([step.reward for step in self.steps])
         group_reward_field.extend([step.group_reward for step in self.steps])
         done_field.extend([step.done for step in self.steps])
+        # Keep large immutable capture observations as row references until
+        # the update buffer stages them. Batch insertion avoids repeating
+        # field type and capacity checks for every decision.
+        observation_field.extend([step.obs for step in self.steps])
+        if next_observation_field is not None:
+            next_observation_field.extend([
+                *(step.obs for step in self.steps[1:]), self.next_obs,
+            ])
         masks_field.extend(np.ones(self.step_count, dtype=np.float64))
         if has_memory:
             memory_field.extend([step.memory for step in self.steps])
@@ -395,12 +403,6 @@ class NativePocaTrajectory:
         next_group_observations = None
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
-            observation_field.append(experience.obs)
-            if next_observation_field is not None:
-                next_observation_field.append(
-                    self.next_obs if is_last_step else self.steps[step_index + 1].obs
-                )
-
             # The previous row already materialized these same next-step
             # actions and observations. Reuse those completed lists for this
             # row instead of allocating and filling them twice.
