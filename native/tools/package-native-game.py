@@ -38,6 +38,7 @@ from package_policy_manifest import (
 )
 from original_source_manifest import challenge_authoring_sha256
 from native_training_artifacts import publish_new_directory
+from native_binary_target import executable_target
 
 ROOT = Path(__file__).resolve().parents[2]
 # Published missions were authored against this historical script. Later
@@ -182,42 +183,6 @@ def validate_portable_hivemind(value: dict | None) -> None:
         raise ValueError("invalid native HiveMind gameplay configuration")
 
 
-def executable_target(source: Path) -> tuple[str, str]:
-    """Read the actual OS/CPU target, not an executable's arbitrary filename.
-
-    A transferred native release is useful only when the visual game,
-    headless rollout engine and canonical policy ABI manifest generator
-    were built for the same operating system and CPU architecture.
-    """
-    with source.open("rb") as stream:
-        header = stream.read(64)
-        if header[:4] == b"\x7fELF":
-            if len(header) < 20 or header[4] not in (1, 2) or header[5] not in (1, 2):
-                raise ValueError(f"invalid native ELF executable header: {source}")
-            byte_order = "little" if header[5] == 1 else "big"
-            machine = int.from_bytes(header[18:20], byte_order)
-            platform = "linux"
-            architectures = {62: "x86_64", 183: "aarch64"}
-        elif header[:2] == b"MZ":
-            if len(header) < 64:
-                raise ValueError(f"invalid native Windows executable header: {source}")
-            offset = int.from_bytes(header[0x3c:0x40], "little")
-            if not 64 <= offset <= 1024 * 1024:
-                raise ValueError(f"invalid native PE header offset: {source}")
-            stream.seek(offset)
-            coff = stream.read(24)
-            if len(coff) != 24 or coff[:4] != b"PE\x00\x00":
-                raise ValueError(f"invalid native Windows PE executable: {source}")
-            machine = int.from_bytes(coff[4:6], "little")
-            platform = "windows"
-            architectures = {0x8664: "x86_64", 0xAA64: "aarch64"}
-        else:
-            raise ValueError(f"native release requires a compiled Windows/Linux executable: {source}")
-    if machine not in architectures:
-        raise ValueError(f"unsupported native {platform} CPU architecture: {machine:#x}")
-    return platform, architectures[machine]
-
-
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -324,6 +289,7 @@ DEPLOYED_GAME_SOURCES = (
 # The packaged verifier imports these files even for game-only releases.
 RELEASE_TOOL_SOURCES = (
     "package-native-game.py",
+    "native_binary_target.py",
     "package_policy_manifest.py",
     "native_release_stock.py",
     "native_training_artifacts.py",

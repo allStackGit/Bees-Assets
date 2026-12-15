@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import shutil
@@ -27,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+
+from native_binary_target import executable_target
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -129,14 +132,33 @@ def cargo_build(cargo: str, target: Path, triple: str | None, *flags: str) -> di
     return executables
 
 
-def copy_binary(executables: dict[str, Path], location: Path, name: str, suffix: str) -> Path:
+def expected_binary_target(triple: str | None) -> tuple[str, str]:
+    if triple is not None:
+        architecture = triple.split("-", 1)[0]
+        system = "windows" if "-windows-" in triple else "linux"
+    else:
+        architecture = {"amd64": "x86_64", "arm64": "aarch64"}.get(
+            platform.machine().lower(), platform.machine().lower(),
+        )
+        system = "windows" if sys.platform == "win32" else "linux"
+    if architecture not in ("x86_64", "aarch64"):
+        raise ValueError(f"unsupported native release architecture: {architecture}")
+    return system, architecture
+
+
+def copy_binary(executables: dict[str, Path], location: Path, name: str, suffix: str,
+                expected_target: tuple[str, str]) -> Path:
     executable = executables.get(name)
     if (executable is None or executable.is_symlink() or not executable.is_file() or
             executable.name != name + suffix):
         raise ValueError(f"native build did not produce {name}")
+    if executable_target(executable) != expected_target:
+        raise ValueError(f"native {name} was built for a different OS or CPU than {expected_target}")
     location.mkdir(parents=True, exist_ok=True)
     published = location / (name + suffix)
     shutil.copy2(executable, published)
+    if executable_target(published) != expected_target:
+        raise ValueError(f"native {name} changed target while being copied")
     return published
 
 
@@ -322,6 +344,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(builder_args)
     try:
         triple, suffix = release_target(args.target)
+        expected_target = expected_binary_target(triple)
         original_args = original_release_arguments(parser, args, extra)
         original_manifest = (args.original_source_manifest.resolve(strict=True)
                              if args.original_source_manifest is not None else None)
@@ -414,7 +437,7 @@ def main(argv: list[str] | None = None) -> None:
                 str(collection), *original_args,
             ], cwd=ROOT, check=True)
         artifacts = cargo_build(args.cargo, target, triple, "--bin", "bees", "--features", "client")
-        graphical = copy_binary(artifacts, stage / "game", "bees", suffix)
+        graphical = copy_binary(artifacts, stage / "game", "bees", suffix, expected_target)
 
         # Cargo feature unification may reuse a target artifact filename.
         # Copy the graphical binary BEFORE the separate no-client rebuild,
@@ -422,7 +445,7 @@ def main(argv: list[str] | None = None) -> None:
         headless = None
         if not args.without_server:
             artifacts = cargo_build(args.cargo, target, triple, "--bin", "bees", "--no-default-features")
-            headless = copy_binary(artifacts, stage / "server", "bees", suffix)
+            headless = copy_binary(artifacts, stage / "server", "bees", suffix, expected_target)
 
         manifest = rollout = None
         if args.include_training:
@@ -430,8 +453,8 @@ def main(argv: list[str] | None = None) -> None:
                 args.cargo, target, triple, "--no-default-features",
                 "--example", "policy_rollout", "--example", "policy_manifest",
             )
-            rollout = copy_binary(artifacts, stage / "training", "policy_rollout", suffix)
-            manifest = copy_binary(artifacts, stage / "training", "policy_manifest", suffix)
+            rollout = copy_binary(artifacts, stage / "training", "policy_rollout", suffix, expected_target)
+            manifest = copy_binary(artifacts, stage / "training", "policy_manifest", suffix, expected_target)
 
         package = [
             sys.executable, str(PACKAGER),
