@@ -1065,7 +1065,6 @@ def _validate_completed_episode(
     ticks = episode_ticks
     context = terminals[key]["evaluation_context"]
     period = context["decision_period"]
-    ticks = list(ticks.items())
     expected = {
         agent: int(team)
         for team, agents in context["group_agents_by_team"].items()
@@ -1075,7 +1074,7 @@ def _validate_completed_episode(
         raise ValueError("episode has no observed decision interval")
     identities = {
         agent: (int(row["ship"]), int(row["binding_revision"]))
-        for agent, row in ticks[0][1].items()
+        for agent, row in next(iter(ticks.values())).items()
     }
     terminal = terminals[key]
     terminal_tick = terminal["tick"]
@@ -1092,7 +1091,7 @@ def _validate_completed_episode(
         if retired_at != terminal_tick or not eliminated:
             closing[agent] = retired_at
             early[agent] = retired_at
-    for index, (tick, frame) in enumerate(ticks, 1):
+    for index, (tick, frame) in enumerate(ticks.items(), 1):
         active = {agent for agent, end in closing.items() if tick < end}
         if (tick != index * period - 1 or frame.keys() != active or
                 any(int(row["team"]) != expected[agent] or
@@ -1100,7 +1099,7 @@ def _validate_completed_episode(
                     for agent, row in frame.items())):
             raise ValueError("decision cohort disagrees with recorded controller retirements")
     last_decision = {}
-    for tick, frame in ticks:
+    for tick, frame in ticks.items():
         last_decision.update(dict.fromkeys(frame, tick))
     if (last_decision.keys() != expected.keys() or
             any(not 0 < end - last_decision[agent] <= period for agent, end in closing.items())):
@@ -1120,7 +1119,7 @@ def _validate_completed_episode(
             raise ValueError("policy boundary observations disagree with controller lifetimes")
     if not learning_agents:
         raise ValueError("completed episode has no decisions from the learner slot")
-    return (journal_id, *key), expected, ticks, closing, episode_boundaries, {
+    return (journal_id, *key), expected, ticks.items(), closing, episode_boundaries, {
         team: rewards[key, team] for team in set(expected.values())
     }, learning_agents
 
@@ -1161,7 +1160,7 @@ def _validate_dynamic_episode(
         raise ValueError("duplicate or misrouted native policy group identity")
     starts = {agent: (admissions[agent][3] if agent in admissions else 0)
               for agent in teams}
-    ticks = list(episode_ticks.items())
+    ticks = episode_ticks.items()
     if any(a >= b for (a, _), (b, _) in pairwise(ticks)):
         raise ValueError("non-monotonic dynamic policy decision ticks")
 
