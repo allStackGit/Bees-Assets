@@ -81,6 +81,53 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def publish_verified_snapshot(source: Path, destination: Path, expected: str) -> bool:
+    """Publish independent verified bytes. Return whether a full copy was needed."""
+    import tempfile
+
+    pending = None
+    copied = False
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b", prefix="." + destination.name + "-", suffix=".pending",
+            dir=destination.parent, delete=False,
+        ) as output:
+            pending = Path(output.name)
+            with source.open("rb") as original:
+                cloned = False
+                if sys.platform == "linux":
+                    import fcntl
+                    try:
+                        # FICLONE shares extents with copy-on-write semantics.
+                        fcntl.ioctl(output.fileno(), 0x40049409, original.fileno())
+                        cloned = True
+                    except OSError:
+                        output.seek(0)
+                        output.truncate()
+                if cloned:
+                    output.seek(0)
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: output.read(1024 * 1024), b""):
+                        digest.update(block)
+                    actual = digest.hexdigest()
+                else:
+                    copied = True
+                    writer = DigestWriter(output)
+                    for block in iter(lambda: original.read(8 * 1024 * 1024), b""):
+                        writer.write(block)
+                    actual = writer.digest.hexdigest()
+            if actual != expected:
+                raise ValueError("native snapshot bytes changed during publication")
+            output.flush()
+            os.fsync(output.fileno())
+        publish_new_file(pending, destination)
+        sync_directory(destination.parent)
+        return copied
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
 
 
 

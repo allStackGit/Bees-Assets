@@ -9,8 +9,6 @@ import hashlib
 import json
 import random
 import time
-import os
-import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -21,7 +19,7 @@ from native_continual_release import (
     canonical_json,
 )
 from native_training_artifacts import (
-    atomic_json, file_sha256, check_learner, sync_directory, publish_new_file,
+    atomic_json, file_sha256, check_learner, publish_verified_snapshot,
     native_manifest_model_dependencies,
 )
 from bees_continual_historical import _historical_training_weights, _validate_ratio, HistoricalOpponentScheduler
@@ -221,42 +219,11 @@ def portable_opponent(directory, source, digest):
     target = opponents / (digest + ".model")
     if not target.exists():
         try:
-            os.link(source, target)
+            publish_verified_snapshot(source, target, digest)
+            return "opponents/" + digest + ".model"
         except FileExistsError:
             # Another publisher won the race. Verify its bytes below.
             pass
-        except OSError:
-            # A cross-volume publication is atomic and durable, including
-            # recovery after interrupted copies on Windows.
-            with tempfile.NamedTemporaryFile(dir=opponents, delete=False) as stream:
-                pending = Path(stream.name)
-                try:
-                    copied = hashlib.sha256()
-                    with source.open("rb") as original:
-                        while chunk := original.read(1024 * 1024):
-                            stream.write(chunk)
-                            copied.update(chunk)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                except BaseException:
-                    stream.close()
-                    pending.unlink(missing_ok=True)
-                    raise
-            try:
-                if copied.hexdigest() != digest:
-                    raise ValueError("historical opponent changed during copy")
-                try:
-                    publish_new_file(pending, target)
-                except FileExistsError:
-                    # Never replace a policy that another reader may have
-                    # already opened, particularly on Windows.
-                    pass
-                else:
-                    sync_directory(opponents)
-                    return "opponents/" + digest + ".model"
-            finally:
-                pending.unlink(missing_ok=True)
-        sync_directory(opponents)
     if target.is_symlink() or file_sha256(target) != digest:
         raise ValueError("published historical opponent does not match registry")
     return "opponents/" + digest + ".model"
