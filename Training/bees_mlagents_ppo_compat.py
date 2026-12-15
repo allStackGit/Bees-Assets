@@ -35,7 +35,7 @@ from bees_poca_runtime_state import (
     POCA_ENCODER_CHUNK_ROWS, _POCA_TIMING_STATE, _POCA_GROUP_BATCH_STATE,
     _poca_cpu_tensor, _poca_bounded_observation_tensor,
     POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES, configure_native_distributed_shuffle,
-    POCA_CACHE_MIN_RAM_RESERVE_BYTES, _poca_available_ram_bytes,
+    _poca_available_ram_bytes, _poca_rank_ram_headroom_bytes,
     _poca_groupmate_valid_row_indices, _poca_communication_activity,
     _poca_record_timing, _poca_expand_dedup_encoding,
     _POCA_ASYNC_UPDATE_STATE, run_native_poca_async_update,
@@ -2536,10 +2536,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                     source.shape == (size, *policy.behavior_spec.observation_specs[0].shape)):
                 # The focal CPU tensor borrows this allocation.
                 observation_bytes = 0
-        ram_headroom = max(
-            0,
-            available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
-        )
+        ram_headroom = _poca_rank_ram_headroom_bytes(available_ram)
         cache_fits = observation_bytes < ram_headroom
         group_cache_budget = max(0, ram_headroom - observation_bytes)
     else:
@@ -3733,7 +3730,7 @@ class _PocaCpuMinibatchPreparer:
                 estimated_bytes = max(
                     1, batch_size * row_bytes * (1 + max_groupmates) * 4,
                 )
-                headroom = max(0, available - POCA_CACHE_MIN_RAM_RESERVE_BYTES)
+                headroom = _poca_rank_ram_headroom_bytes(available)
                 depth_limit = max(1, headroom // (4 * estimated_bytes))
             self.workers = min(
                 self.workers, POCA_CPU_PREPARE_MAX_IN_FLIGHT, depth_limit,

@@ -2,7 +2,7 @@
 
 from bees_native_policy_contract import BEES_OBSERVATION_SIZE
 from bees_poca_runtime_state import (
-    POCA_CACHE_MIN_RAM_RESERVE_BYTES, _poca_available_ram_bytes, _poca_cpu_tensor,
+    _poca_available_ram_bytes, _poca_cpu_tensor, _poca_rank_ram_headroom_bytes,
 )
 
 POCA_PACKED_GROUP_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024
@@ -111,10 +111,7 @@ def _build_poca_group_obs_cache(
         packed_limit = min(packed_limit, max(0, int(max_bytes)))
     available_ram = _poca_available_ram_bytes()
     if available_ram is not None:
-        ram_headroom = max(
-            0,
-            available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
-        )
+        ram_headroom = _poca_rank_ram_headroom_bytes(available_ram)
         packed_limit = min(packed_limit, ram_headroom)
     else:
         # A fixed multi-gigabyte ceiling is not a useful safety bound when

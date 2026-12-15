@@ -432,6 +432,26 @@ def _poca_available_ram_bytes():
     return available
 
 
+def _poca_rank_ram_headroom_bytes(available):
+    """Divide shared host headroom among local learner ranks."""
+    import torch
+
+    if available is None:
+        return 0
+    headroom = max(0, available - POCA_CACHE_MIN_RAM_RESERVE_BYTES)
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return headroom
+    world = torch.distributed.get_world_size()
+    try:
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", world))
+    except ValueError:
+        local_world = world
+    # An unknown launcher topology uses the full world size conservatively.
+    if not 1 <= local_world <= world:
+        local_world = world
+    return headroom // local_world
+
+
 def _poca_groupmate_valid_row_indices(groupmate_counts):
     """Return valid minibatch rows for each raw MA-POCA groupmate position."""
 
