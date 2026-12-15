@@ -21,7 +21,7 @@ import tempfile
 import time
 
 from native_training_artifacts import (
-    check_learner, file_sha256, native_source_contract_sha256, sync_directory,
+    check_learner, file_sha256, native_source_contract_sha256, sync_directory, publish_new_file,
 )
 from transfer_policy_bundle import checked_order
 from native_distributed_collection import load_unique_json
@@ -220,7 +220,7 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
                             raise ValueError(f"source artifact changed while exporting: {name}")
             output.flush()
             os.fsync(output.fileno())
-        os.link(temporary, target)
+        publish_new_file(temporary, target)
         sync_directory(parent)
     finally:
         if temporary is not None:

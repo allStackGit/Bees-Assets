@@ -35,7 +35,7 @@ from native_training_artifacts import (
     verified_source_scene_cache, combined_source_scene_cache,
     native_manifest_model_dependencies, combined_rollout_lifecycle_metrics,
     verified_physics_collision_work, combined_physics_collision_work,
-    RolloutProcessSampler, native_cargo_release_args,
+    RolloutProcessSampler, native_cargo_release_args, publish_new_file,
 )
 from native_distributed_collection import (
     verify_bundle, aggregate_collection_metrics, load_unique_json,
@@ -1122,7 +1122,7 @@ def publish_receipt(output, filename, receipt, *, announce=True):
             # Immutable, create-only publication mirrors the native host's
             # run_final transaction. A retry cannot rewrite an already
             # acknowledged collection or optimizer result.
-            os.link(pending, destination)
+            publish_new_file(pending, destination)
             sync_directory(output)
         except FileExistsError:
             if (destination.is_symlink() or not destination.is_file() or

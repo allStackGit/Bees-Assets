@@ -22,7 +22,7 @@ from native_distributed_collection import (
     verify_bundle, read_bundle_receipt, load_unique_json,
     MAX_BUNDLE_RECEIPT_BYTES,
 )
-from native_training_artifacts import file_sha256, sync_directory
+from native_training_artifacts import file_sha256, sync_directory, publish_new_file
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -168,9 +168,7 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
                     transferred += size
             sink.flush()
             os.fsync(sink.fileno())
-        # Hard-link publication is atomic and refuses to overwrite a file
-        # published by another collector, unlike os.replace on POSIX.
-        os.link(temporary, archive_path)
+        publish_new_file(temporary, archive_path)
         sync_directory(archive_parent)
     finally:
         if temporary is not None:

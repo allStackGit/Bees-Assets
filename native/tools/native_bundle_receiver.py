@@ -26,7 +26,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from native_training_artifacts import file_sha256, sync_directory
+from native_training_artifacts import file_sha256, sync_directory, publish_new_file
 from transfer_policy_bundle import import_bundle_archive, completed_uploaded_bundle, BUNDLE_NAME
 
 CHUNK = 1024 * 1024
@@ -429,7 +429,7 @@ def download_input_archive(base_url, collector_id, destination, token=None):
                 raise ValueError("collector input archive checksum differs from learner receipt")
             output.flush()
             os.fsync(output.fileno())
-        os.link(temporary, target)
+        publish_new_file(temporary, target)
         sync_directory(parent)
         successful = True
     finally:

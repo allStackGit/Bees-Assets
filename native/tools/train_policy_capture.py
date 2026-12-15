@@ -28,7 +28,7 @@ if _TRAINING_DIRECTORY not in sys.path:
 from policy_worker import file_sha256, stream_sha256
 from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
-from native_training_artifacts import sync_directory, read_pinned_rollout_list
+from native_training_artifacts import sync_directory, read_pinned_rollout_list, publish_new_file
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
     OBJECTIVE_START as NATIVE_MISSION_ACTIVE_INDEX,
@@ -51,7 +51,7 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
 
     An interrupted rank may leave a private staging file, never a partial
     checkpoint, model manifest, node consensus or training metrics at the
-    authoritative path. Linking is create-only on Windows and Linux.
+    authoritative path. Publication is create-only on Windows and Linux.
     """
     temporary = None
     try:
@@ -64,7 +64,7 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
             writer(stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temporary, destination)
+        publish_new_file(temporary, destination)
         sync_directory(destination.parent)
     finally:
         if temporary is not None:

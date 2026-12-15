@@ -630,6 +630,17 @@ def sync_directory(path: Path) -> None:
         finally:
             os.close(directory)
 
+
+def publish_new_file(staged: Path, destination: Path) -> None:
+    """Publish a completed same-directory file without replacing an existing one."""
+    if os.name == "nt":
+        # Windows rename fails when the destination exists and also works on
+        # filesystems that do not support hard links.
+        os.rename(staged, destination)
+    else:
+        # POSIX rename would replace the destination.
+        os.link(staged, destination)
+
 def atomic_json(path: Path, value) -> None:
     """Publish a derived progress snapshot or a completed output receipt.
 
