@@ -101,6 +101,13 @@ def resolve_deployment(root, pointer=None):
     return verify_deployment(root / "packages" / deployment_id, pointer)
 
 
+def deployment_lock(root):
+    # Use the same crash-released OS lock for every pointer writer. Import
+    # lazily because the session controller also imports deployment helpers.
+    from train_policy_session import session_lock
+    return session_lock(root)
+
+
 def activate_deployment(root, deployment_id):
     """Restore an installed immutable deployment after verifying its contents."""
     validate_deployment_id(deployment_id)
@@ -113,7 +120,8 @@ def activate_deployment(root, deployment_id):
         "deployment_sha256": hashlib.sha256(raw).hexdigest(),
     }
     verify_deployment(package, pointer)
-    atomic_json(root / "current-native-deployment.json", pointer)
+    with deployment_lock(root):
+        atomic_json(root / "current-native-deployment.json", pointer)
     return pointer
 
 
@@ -181,9 +189,10 @@ def install_deployment(source, target):
     # verification before the pointer can reference it.
     if not published:
         verify_deployment(package, pointer)
-    if document_snapshot(pointer_path)[0] != pointer_bytes:
-        raise ValueError("source deployment changed during installation")
-    atomic_json(target / "current-native-deployment.json", pointer)
+    with deployment_lock(target):
+        if document_snapshot(pointer_path)[0] != pointer_bytes:
+            raise ValueError("source deployment changed during installation")
+        atomic_json(target / "current-native-deployment.json", pointer)
     return pointer
 
 
@@ -279,11 +288,12 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
     # One stable gallery registration follows the current deployment.
     # A running/archived battle retains the earlier immutable run/manifest.
     receipt_path = output / "current-champion-playable.json"
-    if document_snapshot(pointer_path)[0] != pointer_bytes:
-        raise ValueError("native deployment changed during gameplay publication")
-    atomic_json(receipt_path, receipt)
-    if save_root is not None:
-        register_playable(save_root, game_id, "Continual Bees champion", receipt_path)
+    with deployment_lock(deployment_root):
+        if document_snapshot(pointer_path)[0] != pointer_bytes:
+            raise ValueError("native deployment changed during gameplay publication")
+        atomic_json(receipt_path, receipt)
+        if save_root is not None:
+            register_playable(save_root, game_id, "Continual Bees champion", receipt_path)
     return receipt
 
 

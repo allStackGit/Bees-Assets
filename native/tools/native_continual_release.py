@@ -22,7 +22,7 @@ from native_training_artifacts import (
     native_file_digests,
 )
 from package_policy_manifest import export_model
-from native_deployed_game import verify_deployment, verified_deployment_policy
+from native_deployed_game import deployment_lock, verify_deployment, verified_deployment_policy
 from train_policy_session import session_lock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Training"))
@@ -448,8 +448,9 @@ def publish_champion(store):
         db.execute("BEGIN IMMEDIATE")
         if store._state(db, STATE_CHAMPION) != champion_id:
             raise ValueError("champion changed while preparing native deployment")
-        if not pointer.exists() or document(pointer) != value:
-            atomic_json(pointer, value)
+        with deployment_lock(root):
+            if not pointer.exists() or document(pointer) != value:
+                atomic_json(pointer, value)
     return {
         **value, "package_dir": str(package),
         "policy_manifest": verified["manifest"],
