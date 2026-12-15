@@ -207,6 +207,32 @@ class NativeAgentExperience(NamedTuple):
     group_reward: float
 
 
+class NativeGroupStatusRows:
+    """Shared immutable status rows with a lazily built agent index."""
+
+    __slots__ = ("_entries", "_indices")
+
+    def __init__(self, entries):
+        self._entries = entries
+        self._indices = None
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __getitem__(self, index):
+        return self._entries[index]
+
+    def index_of(self, agent):
+        if self._indices is None:
+            self._indices = {
+                agent_id: index for index, (agent_id, _) in enumerate(self._entries)
+            }
+        return self._indices[agent]
+
+
 class NativeGroupStatusView:
     """Read shared teammate statuses while omitting one agent by identity."""
 
@@ -236,10 +262,13 @@ class NativeGroupStatusView:
         if not 0 <= index < self._length:
             raise IndexError("native group status index out of range")
         if self._excluded_index is None:
-            self._excluded_index = next(
-                i for i, (agent, _) in enumerate(self._entries)
-                if agent == self._excluded_agent_id
-            )
+            if isinstance(self._entries, NativeGroupStatusRows):
+                self._excluded_index = self._entries.index_of(self._excluded_agent_id)
+            else:
+                self._excluded_index = next(
+                    i for i, (agent, _) in enumerate(self._entries)
+                    if agent == self._excluded_agent_id
+                )
         if index >= self._excluded_index:
             index += 1
         return self._entries[index][1]

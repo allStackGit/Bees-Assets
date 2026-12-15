@@ -1461,6 +1461,7 @@ def _dynamic_trajectories(
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
         NativeGroupObservationView,
+        NativeGroupStatusRows,
         NativeGroupStatusView,
         NativePolicyAction,
         NativePocaTrajectory as Trajectory,
@@ -1590,7 +1591,7 @@ def _dynamic_trajectories(
                     )
                 # This list becomes immutable once cached; trajectory views
                 # retain it directly so no second O(team_size) copy is made.
-                statuses = status_entries
+                statuses = NativeGroupStatusRows(status_entries)
                 group_status_cache[cache_key] = statuses
             group_status = NativeGroupStatusView(statuses, agent)
             masks = _cached_action_masks(row, action_mask_cache)
@@ -1748,6 +1749,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
         NativeGroupObservationView,
+        NativeGroupStatusRows,
         NativeGroupStatusView,
         NativePolicyAction,
         NativePocaTrajectory as Trajectory,
@@ -1818,13 +1820,13 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                     interval = (team, end)
                     statuses = group_status_cache.get(interval)
                     if statuses is None:
-                        statuses = tuple(
+                        statuses = NativeGroupStatusRows(tuple(
                             (member, AgentStatus(
                                 frame[member]["observations"], 0.0,
                                 actions[member], closing[member] <= end,
                             ))
                             for member in members
-                        )
+                        ))
                         group_status_cache[interval] = statuses
                     # Keep teammate order and exclude self lazily. Same-tick
                     # agents share these immutable rows instead of retaining
