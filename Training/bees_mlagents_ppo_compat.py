@@ -6529,6 +6529,36 @@ def _prepare_poca_observation_union(chunks):
     return chunks.finish_segmented(),time.perf_counter()-started
 
 
+def _poca_take_observation_storage(optimizer, pool, device):
+    """Claim one idle backing; only the completed update may publish it."""
+    if optimizer is None or not sys.platform.startswith("linux"):
+        return None, 0
+    idle = optimizer.__dict__.setdefault("_bees_idle_observation_storage", {})
+    spare = idle.pop(device.index, {})
+    return pool.reusable_storage(spare, device)
+
+
+def _poca_retire_observation_storage(optimizer, pool, device_index, reserve):
+    """Retain capacity, not observations, after the existing device barrier."""
+    from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool
+    if not sys.platform.startswith("linux") or type(pool) is not CompactObservationPool:
+        return
+    if pool.device.type != "cuda" or pool.device.index != device_index:
+        return
+    # Never keep an idle allocation at the expense of inference/workspace.
+    free, _ = torch.cuda.mem_get_info(device_index)
+    if free < reserve:
+        return
+    idle = optimizer.__dict__.setdefault("_bees_idle_observation_storage", {})
+    idle[device_index] = pool.completed_resident_storage()
+
+
+def _poca_discard_observation_storage(optimizer, index):
+    if optimizer is not None:
+        getattr(optimizer, "_bees_idle_observation_storage", {}).pop(index, None)
+
+
 def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_size, *, build_lookup=False,
                                    active_update=None):
     """Overlap immutable observations, actions and masks with the preceding update.
@@ -6564,12 +6594,13 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
         if key in cache}
     fixed_bytes = _poca_tensor_cache_nbytes(fixed)
     with torch.cuda.device(device):
+        storage, credit = _poca_take_observation_storage(optimizer,pool,device)
         free,total = torch.cuda.mem_get_info(device)
         reserve,comparable = _poca_workspace_reserve(
             workspace,_poca_workspace_shape(cache,batch_size),total)
-        # Count actual driver-free bytes only. Keep the existing conservative
-        # workspace reserve, including the fixed input transfer.
-        if not comparable or pool.device_bytes+fixed_bytes+2*reserve>free:
+        # Reused bytes are already allocated; all new bytes must fit the
+        # same physical headroom and conservative workspace reserve.
+        if not comparable or pool.device_bytes-credit+fixed_bytes+2*reserve>free:
             return
         with gate["lock"]:
             if not gate["open"] or gate["started"]:
@@ -6587,7 +6618,7 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
             stream = optimizer._bees_observation_preload_stream = torch.cuda.Stream(device=device)
         try:
             with torch.cuda.stream(stream):
-                resident = pool.to(device)
+                resident = pool.to(device,storage=storage)
                 resident_fixed = _poca_move_cache_tensors(fixed,device,non_blocking=True)
                 if (build_lookup and type(resident) is CompactObservationPool
                         and cache.get("_dual_focal_presence") is not None
@@ -6885,7 +6916,8 @@ def _poca_workspace_reserve(previous, current, total_bytes):
 
 def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                                       previous_workspace=None,
-                                      allow_group_promotion=False):
+                                      allow_group_promotion=False,
+                                      optimizer=None, retain_cpu_source=False):
     """Keep exact tensors resident when measured workspace leaves physical VRAM."""
 
     from mlagents.torch_utils import default_device, torch
@@ -6974,7 +7006,13 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     else:
         preloaded = None
         preloaded_fixed = {}
-    needed_bytes = max(0,cache_bytes-preloaded_bytes)
+    # If there is no admitted lookahead, refill the completed backing
+    # directly. A resident lookahead already owns the other primary slot.
+    storage, credit = None, 0
+    if preloaded is None and shared_pool:
+        storage, credit = _poca_take_observation_storage(
+            optimizer,cache["current_obs"][0],device)
+    needed_bytes = max(0,cache_bytes-preloaded_bytes-credit)
     requested = needed_bytes + (group_cache_bytes if group_candidate else 0)
     # Eager Linux allocations can reuse this process's cached blocks,
     # just as the primary lookahead does. Do not repeatedly release the
@@ -7011,6 +7049,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         return cache, result
 
     if needed_bytes > max(0, int(admission_free) - int(reserve_bytes)):
+        storage = None
         # A wide compact pool need not force the small action, return and
         # mask tensors back through PCIe every epoch. Preserve the immutable
         # CPU observation pool and its group aliases; promote only fixed
@@ -7058,6 +7097,9 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         source.update(_poca_transform_selected_minibatch(preloaded_fixed,record_resident))
         source["current_obs"] = [preloaded]
     try:
+        if preloaded is None and storage is not None and shared_pool:
+            source = dict(cache)
+            source["current_obs"] = [cache["current_obs"][0].to(device,storage=storage)]
         promoted = _poca_promote_cache(source, device,critic_spans=critic_spans)
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
@@ -7065,6 +7107,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         source = cache
         preloaded = None
         preloaded_fixed = {}
+        storage = None
         torch.cuda.empty_cache()
         print(
             "[Bees PPO timing] GPU tensor cache promotion skipped after CUDA OOM; "
@@ -7115,7 +7158,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 result["group_promotion_reason"] = "measured-workspace-headroom"
         else:
             result["group_promotion_reason"] = "physical-vram-headroom"
-    if result["group_storage"] != "cuda" and all(
+    if (result["group_storage"] != "cuda" or retain_cpu_source) and all(
         key in cache
         for key in ("current_obs", "groupmate_obs", "groupmate_counts")
     ):
@@ -7365,12 +7408,15 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
     focal = source["current_obs"]
     if (len(focal)==1 and isinstance(focal[0], CompactObservationPool)
             and isinstance(group, _PocaPackedGroupObs) and group.focal_ids is not None
-            and all(p is None or p.values is focal[0] for f in group.fields for p in f)
-            and focal[0].device_bytes <= room):
-        try:
-            pool = focal[0].to(secondary)
-        except torch.cuda.OutOfMemoryError:
-            pool = None
+            and all(p is None or p.values is focal[0] for f in group.fields for p in f)):
+        storage, credit = _poca_take_observation_storage(optimizer,focal[0],secondary)
+        pool = None
+        if focal[0].device_bytes <= room+credit:
+            try:
+                pool = focal[0].to(secondary,storage=storage)
+            except torch.cuda.OutOfMemoryError:
+                pass
+        storage = None
         if pool is not None:
             fields = tuple(tuple(None if p is None else _PocaPackedGroupPosition(
                 p.lookup, pool, p.presence) for p in field) for field in group.fields)
@@ -10509,6 +10555,11 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
                           for p in module.parameters())
         optimizer._bees_secondary_model_bytes = model_bytes
     request_bytes = int(1.5*workspace["peak_extra_bytes"]) + 3*model_bytes + input_bytes
+    if allocated+request_bytes > budget or free < inference_reserve:
+        # Idle observation storage is optional. Release it before reducing
+        # useful compute or asking inference to surrender any headroom.
+        _poca_discard_observation_storage(optimizer,1)
+        allocated = torch.cuda.memory_allocated(1)
     if allocated+request_bytes > budget:
         # If a previously borrowed allocator cache is holding back inference,
         # return unused blocks even when this new request cannot be admitted.
@@ -15590,6 +15641,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # outside this frozen update's tracked Adam steps.
             exchange.invalidate()
         workspace_shape = _poca_workspace_shape(tensor_cache, batch_size)
+        if not requested_secondary_share:
+            _poca_discard_observation_storage(self.optimizer,1)
         _poca_update_graph_lifetime(self.optimizer, workspace_shape, requested_secondary_share)
         promotion_started = time.perf_counter()
         with learner_stage("ppo.device_cache_promotion"):
@@ -15598,6 +15651,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache, batch_size=batch_size,
                 previous_workspace=getattr(self.optimizer, "_bees_workspace", None),
+                optimizer=self.optimizer, retain_cpu_source=bool(requested_secondary_share),
                 allow_group_promotion=(
                     self.hyperparameters.num_epoch > 1
                     and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
@@ -15859,6 +15913,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         hardware_started = time.perf_counter() if diagnostics_enabled else 0.0
         hardware_summary = {}
         loop_completed = False
+        retired_shards = None
         try:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
                 from bees_runtime_capacity import PocaExecutor
@@ -16173,7 +16228,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if prefetcher is not None:
                 prefetcher.close()
             if tensor_cache is not None:
-                tensor_cache.pop("_dual_observation_shards", None)
+                retired_shards = tensor_cache.pop("_dual_observation_shards", None)
                 tensor_cache.pop("_dual_residency_attempted", None)
             # Successful captures may survive this frozen buffer. A failed
             # update must not leave a partially executed graph for reuse.
@@ -16197,8 +16252,27 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # events. Retain the same ownership boundary for trajectory work.
             torch.cuda.synchronize()
         _poca_flush_cuda_timings()
-        # The completion barrier above has finished the
-        # primary work, and each secondary lease has already been returned.
+        # The completion barrier above has finished the primary work, and
+        # each secondary lease has synchronized before being returned.
+        # Retire only successfully consumed buffers; stale previews and
+        # OOM paths never publish writable storage for the next update.
+        if loop_completed and tensor_cache is not None:
+            from bees_poca_compact_observations import CompactObservationPool
+            primary_pool = tensor_cache["current_obs"][0]
+            if (type(primary_pool) is CompactObservationPool
+                    and primary_pool.device.type == "cuda"):
+                _, total = torch.cuda.mem_get_info(primary_pool.device)
+                reserve, _ = _poca_workspace_reserve(
+                    getattr(self.optimizer,"_bees_workspace",None),workspace_shape,total)
+                _poca_retire_observation_storage(
+                    self.optimizer,primary_pool,primary_pool.device.index,reserve)
+            if retired_shards and 1 in retired_shards and requested_secondary_share:
+                secondary_pool = retired_shards[1]["source"]["current_obs"][0]
+                _poca_retire_observation_storage(
+                    self.optimizer,secondary_pool,1,
+                    getattr(self.optimizer,"_bees_secondary_inference_reserve",0))
+        retired_shards = None
+        # Keep graph lifetime management at the existing completion boundary.
         _poca_update_graph_lifetime(
             self.optimizer, workspace_shape, requested_secondary_share, finished=True)
         update_seconds = time.perf_counter() - update_started
