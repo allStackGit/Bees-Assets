@@ -400,38 +400,41 @@ def native_poca_average_gradients(poca_optimizer):
         )
     backend = distributed.get_backend()
     collective_device = torch.device("cpu") if backend == "gloo" else device
-    presence = torch.tensor(
-        [int(parameter.grad is not None) for parameter in parameters],
-        device=collective_device,
-        dtype=torch.int32,
-    )
-    distributed.all_reduce(presence, op=distributed.ReduceOp.MAX)
-    active = presence.tolist()
     groups = {}
-    for index, parameter in enumerate(parameters):
-        if active[index]:
-            groups.setdefault(parameter.dtype, []).append((index, parameter))
+    for parameter in parameters:
+        groups.setdefault(parameter.dtype, []).append(parameter)
     for entries in groups.values():
+        # Pack presence alongside gradients so each dtype needs only one
+        # collective. Globally unused parameters must keep grad=None: Adam
+        # treats that differently from a zero gradient.
+        gradient_size = sum(parameter.numel() for parameter in entries)
+        presence = torch.tensor(
+            [int(parameter.grad is not None) for parameter in entries],
+            device=device, dtype=entries[0].dtype,
+        )
         flattened = torch.cat([
             (
                 parameter.grad.detach()
                 if parameter.grad is not None else torch.zeros_like(parameter)
             ).reshape(-1)
-            for _, parameter in entries
-        ])
+            for parameter in entries
+        ] + [presence])
         reduced = flattened.to(collective_device)
         distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
+        active = reduced[gradient_size:].tolist()
+        reduced = reduced[:gradient_size]
         if collective_device != device:
             reduced = reduced.to(device)
         reduced.mul_(1.0 / world_size)
         offset = 0
-        for _, parameter in entries:
+        for used, parameter in zip(active, entries):
             count = parameter.numel()
             value = reduced[offset:offset + count].view_as(parameter)
-            if parameter.grad is None:
-                parameter.grad = value.clone()
-            else:
-                parameter.grad.copy_(value)
+            if used:
+                if parameter.grad is None:
+                    parameter.grad = value.clone()
+                else:
+                    parameter.grad.copy_(value)
             offset += count
     poca_optimizer._bees_distributed_grad_syncs = (
         getattr(poca_optimizer, "_bees_distributed_grad_syncs", 0) + 1
