@@ -646,7 +646,7 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
     return receivedSha;
 }
 
-async function runFilesBounded(files,operation) {
+async function runFilesBounded(files,operation,limit=4) {
     // Drain active operations before returning or throwing. In particular,
     // a failed download must not race removal of its staging directory.
     const queue=Array.from(files),results=new Array(queue.length);
@@ -660,14 +660,13 @@ async function runFilesBounded(files,operation) {
             }catch(error){failure??=error;}
         }
     }
-    await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
+    await Promise.all(Array.from({length:Math.min(limit,queue.length)},worker));
     if(failure)throw failure;
     return results;
 }
 
 async function downloadFiles(endpoint,machineId,token,learnerId,sourceId,
-    files,folder,kind='bundle',verified=null) {
-    const budget={reserved:0n};
+    files,folder,kind='bundle',verified=null,budget={reserved:0n}) {
     await runFilesBounded(files,([relative,digest])=>
         downloadFile(endpoint,machineId,token,learnerId,sourceId,
             relative,digest,folder,kind,budget,verified));
@@ -866,39 +865,42 @@ async function syncNativeBundles(job,adapter,endpoint,machineId,token) {
         fs.realpathSync(inbox)!==inbox||!fs.lstatSync(inbox).isDirectory())
         fail('Native bundle inbox was redirected.');
     const seen=new Set();
-    let delivered=0;
     for(const pin of pins) {
         if(!UUID.test(String(pin?.job_id||''))||
             !SHA.test(String(pin?.sha256||''))||seen.has(pin.job_id))
             fail('Invalid or repeated native collector receipt pin.');
         seen.add(pin.job_id);
+    }
+    // Independent collector packages share the same inbox volume and disk
+    // reservation. Drain both workers before reporting any failure.
+    const budget={reserved:0n};
+    await runFilesBounded(pins,async pin=>{
         const destination=path.join(inbox,pin.job_id);
         const matchingBundle=()=>verifyLocalBundle(destination,pin.sha256);
         if(publishedPathExists(destination)) {
             if(!await matchingBundle())
                 fail('Existing native collector bundle differs from its pinned artifacts.');
-            delivered++;continue;
+            return;
         }
         const stage=fs.mkdtempSync(path.join(inbox,'.native-bundle-'));
         try {
             const verified=new Map();
             await downloadFile(endpoint,machineId,token,job.id,pin.job_id,
-                'rollout-bundle.json',pin.sha256,stage,'bundle',undefined,verified);
+                'rollout-bundle.json',pin.sha256,stage,'bundle',budget,verified);
             const receipt=JSON.parse(fs.readFileSync(
                 path.join(stage,'rollout-bundle.json'),'utf8'));
             const files=capturePaths(receipt);
             await downloadFiles(endpoint,machineId,token,job.id,pin.job_id,
-                files,stage,'bundle',verified);
+                files,stage,'bundle',verified,budget);
             files.set('rollout-bundle.json',pin.sha256);
             if(!verifyDownloadedFiles(stage,files,verified))
                 fail('Staged native collector bundle failed final verification.');
             await publishOrReusePackage(stage,destination,matchingBundle);
-            delivered++;
         }finally {
             if(fs.existsSync(stage))fs.rmSync(stage,{recursive:true,force:true});
         }
-    }
-    return {bundles:delivered};
+    },2);
+    return {bundles:pins.length};
 }
 
 module.exports={capturePaths,authorizedBundleFile,authorizedModelFile,
