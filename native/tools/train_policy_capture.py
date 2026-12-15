@@ -2500,6 +2500,33 @@ def main(argv=None):
             capture_read_cpu_seconds = 0.0
             trajectory_ingest_cpu_seconds = 0.0
             consumed_input_digests = []
+            trajectory_build_timing = {"wall": 0.0, "cpu": 0.0}
+
+            def trajectory_events(source):
+                """Reconstruct ordered trajectories on the bounded reader thread."""
+                try:
+                    for rollout in source:
+                        yield rollout[0], None
+                        iterator = iter(trajectories(
+                            (rollout,), native_settings.time_horizon, behavior_id,
+                            capture_stats, action_mask_cache,
+                        ))
+                        while True:
+                            started = time.perf_counter()
+                            cpu_started = time.thread_time()
+                            try:
+                                trajectory = next(iterator)
+                            except StopIteration:
+                                break
+                            finally:
+                                trajectory_build_timing["wall"] += time.perf_counter() - started
+                                trajectory_build_timing["cpu"] += time.thread_time() - cpu_started
+                            yield None, trajectory
+                finally:
+                    close = getattr(source, "close", None)
+                    if close is not None:
+                        close()
+
             for capture, journal, path, digests in verified_training_inputs(
                 inputs, input_pins,
             ):
@@ -2508,23 +2535,16 @@ def main(argv=None):
                     capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
                     stats=reader_stats, capture_digest=digests[0], journal_digest=digests[1],
                 )
-                # The reader decodes at most one episode ahead. Learner state and
-                # trajectory assembly remain on this thread.
-                with prefetched_native_rollouts(source, reader_timing) as rollouts:
-                    for rollout in rollouts:
+                # Decode and reconstruct one event ahead. The learner thread
+                # owns episode admission, batching and optimizer state.
+                with prefetched_native_rollouts(trajectory_events(source), reader_timing) as events:
+                    for episode_key, trajectory in events:
                         ingest_started = time.perf_counter()
                         ingest_cpu_started = time.thread_time()
-                        # Dynamic Queen/reinforcement cohorts carry an additional
-                        # per-agent start clock, but both paths have the same first
-                        # seven required episode fields.
-                        key = rollout[0]
-                        if not episode_keys.add(key):
-                            raise ValueError("the same completed episode was supplied more than once")
-                        trajectory = None
-                        for trajectory in trajectories(
-                            (rollout,), native_settings.time_horizon, behavior_id,
-                            capture_stats, action_mask_cache,
-                        ):
+                        if episode_key is not None:
+                            if not episode_keys.add(episode_key):
+                                raise ValueError("the same completed episode was supplied more than once")
+                        else:
                             trajectory_experiences = trajectory.step_count
                             if not trajectory_experiences:
                                 # Preserve stock handling for bookkeeping-only
@@ -2533,22 +2553,19 @@ def main(argv=None):
                                 process_queued_trajectories()
                                 trainer.record_trajectory(trajectory)
                                 terminal_steps += int(trajectory.done_reached)
-                                continue
-                            if (
+                            elif (
                                 pending_trajectories
                                 and pending_experiences + trajectory_experiences
                                 > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
                             ):
                                 flush_pending_trajectories()
-                            pending_trajectories.append(trajectory)
-                            pending_experiences += trajectory_experiences
-                            if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
-                                flush_pending_trajectories()
+                            if trajectory_experiences:
+                                pending_trajectories.append(trajectory)
+                                pending_experiences += trajectory_experiences
+                                if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                                    flush_pending_trajectories()
                         trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
                         trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
-                        # Pending trajectories retain the rows they need. Release the
-                        # decoded episode before consuming the next prefetched one.
-                        del rollout, trajectory
                 consumed_input_digests.append((
                     digests[0].hexdigest(), digests[1].hexdigest(), manifests[path][1],
                 ))
@@ -2561,8 +2578,10 @@ def main(argv=None):
         if capture_stats.keys() & reader_stats.keys():
             raise RuntimeError("native reader and trajectory statistics overlap")
         capture_stats.update(reader_stats)
-        capture_read_wall_seconds = reader_timing["wall"]
-        capture_read_cpu_seconds = reader_timing["cpu"]
+        capture_read_wall_seconds = max(0.0, reader_timing["wall"] - trajectory_build_timing["wall"])
+        capture_read_cpu_seconds = max(0.0, reader_timing["cpu"] - trajectory_build_timing["cpu"])
+        trajectory_ingest_wall_seconds += trajectory_build_timing["wall"]
+        trajectory_ingest_cpu_seconds += trajectory_build_timing["cpu"]
         opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
         mission_learner_decisions = capture_stats.get(
             "native_capture_mission_learner_decisions", 0,
