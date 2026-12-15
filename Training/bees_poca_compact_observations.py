@@ -693,22 +693,8 @@ class CompactObservationPool:
 
     def prepare_feature_counts(self, presence):
         """Count exact consumed feature scalars once for memory admission."""
-        from bees_mlagents_structured_policy import (
-            _NORMALIZED_FIXED_RANGES, SELF_WEAPON_SIZE, BEES_WEAPON_SLOTS,
-            PARENT_SIZE, ALLY_SIZE, ENEMY_SIZE, MINING_SIZE,
-            MAP_OBJECT_SIZE, COLLISION_SIZE,
-        )
-        if presence is None:
-            return
-        counts = np.full(len(self), sum(size for _, size in _NORMALIZED_FIXED_RANGES)
-                         + SELF_WEAPON_SIZE * BEES_WEAPON_SLOTS + 1, dtype=np.int32)
-        widths = {
-            "parent": PARENT_SIZE, "allies": ALLY_SIZE, "enemies": ENEMY_SIZE,
-            "mining": MINING_SIZE, "map_objects": MAP_OBJECT_SIZE, "collisions": COLLISION_SIZE,
-        }
-        for name, width in widths.items():
-            counts += presence[name].sum(axis=1, dtype=np.int32) * width
-        self.feature_counts = counts
+        if presence is not None:
+            self.feature_counts = _compact_feature_counts(presence, len(self))
 
     def prepare_resident_feature_lookup(self, budget):
         """Build one immutable lookup for all shuffled PPO epochs, if admitted."""
@@ -1800,6 +1786,256 @@ def complete_native_observation_cohorts(parts):
     return result
 
 
+def _compact_feature_counts(presence, rows):
+    """Count exact consumed feature scalars once for memory admission."""
+    from bees_mlagents_structured_policy import (
+        _NORMALIZED_FIXED_RANGES, SELF_WEAPON_SIZE, BEES_WEAPON_SLOTS,
+        PARENT_SIZE, ALLY_SIZE, ENEMY_SIZE, MINING_SIZE,
+        MAP_OBJECT_SIZE, COLLISION_SIZE,
+    )
+    if presence is None:
+        return
+    counts = np.full(rows, sum(size for _, size in _NORMALIZED_FIXED_RANGES)
+                     + SELF_WEAPON_SIZE * BEES_WEAPON_SLOTS + 1, dtype=np.int32)
+    widths = {
+        "parent": PARENT_SIZE, "allies": ALLY_SIZE, "enemies": ENEMY_SIZE,
+        "mining": MINING_SIZE, "map_objects": MAP_OBJECT_SIZE, "collisions": COLLISION_SIZE,
+    }
+    for name, width in widths.items():
+        counts += presence[name].sum(axis=1, dtype=np.int32) * width
+    return counts
+
+
+class _NativeObservationAssembly:
+    """Write the final focal-first metadata while immutable FIFO cohorts arrive.
+
+    Physical observation blocks remain in their original upload storage. Only
+    extra rows and overlapping wire-identity ranges need final reconciliation.
+    """
+    def __init__(self, focal_capacity):
+        self.focal_capacity = focal_capacity
+        self.rows = self.extra_bound = 0
+        self.physical, self.owners, self.remaps = [], {}, {}
+        self.columns, self.focal_columns = {}, {}
+        self.groups = np.empty((0, 0), dtype=np.int32)
+        self.records = []
+        self.limits = {}
+        self.weapons = True
+
+    @staticmethod
+    def _reserve(columns, templates, capacity, used):
+        for name, template in templates.items():
+            old = columns.get(name)
+            shape = (capacity, *template.shape[1:])
+            if old is not None and old.shape[1:] != shape[1:]:
+                raise RuntimeError("Native observation metadata width changed.")
+            if old is None or len(old) < capacity:
+                array = np.empty(shape, dtype=template.dtype)
+                if old is not None:
+                    array[:used] = old[:used]
+                columns[name] = array
+
+    def _register_pool(self, pool):
+        def register(physical):
+            index = self.owners.get(id(physical))
+            if index is None:
+                index = len(self.physical)
+                self.owners[id(physical)] = index
+                self.physical.append(physical)
+            return index
+        if not isinstance(pool, SegmentedCompactObservationPool):
+            return register(pool)
+        key = id(pool.pools)
+        mapping = self.remaps.get(key)
+        if mapping is None:
+            mapping = np.asarray([register(p) for p in pool.pools], dtype=np.int32)
+            self.remaps[key] = mapping
+        return mapping
+
+    def _write_rows(self, part, owner, selected, start, stop):
+        pool = part["pool"]
+        columns = self.columns
+        if isinstance(pool, SegmentedCompactObservationPool):
+            columns["source"][start:stop] = owner[pool.source[selected]]
+            columns["rows"][start:stop] = pool.rows[selected]
+        else:
+            columns["source"][start:stop] = owner
+            columns["rows"][start:stop] = (np.arange(selected.start, selected.stop, dtype=np.int32)
+                                            if isinstance(selected, slice) else selected)
+        offsets = columns["offsets"]
+        if isinstance(selected, slice):
+            lo, hi = selected.start, selected.stop
+            offsets[start+1:stop+1] = pool.offsets[lo+1:hi+1]
+            offsets[start+1:stop+1] += offsets[start] - pool.offsets[lo]
+        else:
+            np.cumsum(pool.offsets[selected+1]-pool.offsets[selected],
+                      out=offsets[start+1:stop+1])
+            offsets[start+1:stop+1] += offsets[start]
+        presence = {name: mask[selected] for name, mask in part["presence"].items()}
+        for name, mask in presence.items():
+            columns[("presence", name)][start:stop] = mask
+        columns["feature_counts"][start:stop] = _compact_feature_counts(presence, stop-start)
+        if self.weapons:
+            for name, ids in part["weapon_ids"].items():
+                np.take(part["weapon_mapping"], ids[selected],
+                        out=columns[("weapon", name)][start:stop], mode="wrap")
+
+    def append(self, parts, *, weapons):
+        if not parts:
+            return
+        start = self.rows
+        end = start + sum(part["rows"] for part in parts)
+        self.extra_bound += sum(len(part["pool"])-part["rows"] for part in parts)
+        self.focal_capacity = max(end, self.focal_capacity)
+        # Reserve the eventual extra tail before freezing, so even an
+        # overflowing final trajectory cannot require a full focal re-copy.
+        required = self.focal_capacity + self.extra_bound
+        old = len(self.columns.get("rows", ()))
+        capacity = max(required, old + old//4) if required > old else old
+        self.weapons = self.weapons and weapons
+        if not self.weapons:
+            for key in tuple(self.columns):
+                if isinstance(key, tuple) and key[0] == "weapon":
+                    del self.columns[key]
+        first = parts[0]
+        templates = {"source": np.empty(0, dtype=np.int32),
+                     "rows": np.empty(0, dtype=np.int32),
+                     "feature_counts": np.empty(0, dtype=np.int32)}
+        templates.update({("presence", name): mask for name, mask in first["presence"].items()})
+        if self.weapons:
+            templates.update({("weapon", name): ids for name, ids in first["weapon_ids"].items()})
+        self._reserve(self.columns, templates, capacity, start)
+        self._reserve(self.columns, {"offsets": np.empty(0, dtype=np.int64)}, capacity+1, start+1)
+        self.columns["offsets"][0] = 0
+        self._reserve(self.focal_columns, {name:first[name] for name in ("movement", "faction")},
+                      self.focal_capacity, start)
+        width = max(self.groups.shape[0], max(part["groups"].shape[1] for part in parts))
+        if self.groups.shape != (width, self.focal_capacity):
+            groups = np.empty((width, self.focal_capacity), dtype=np.int32)
+            groups[:self.groups.shape[0], :start] = self.groups[:, :start]
+            groups[self.groups.shape[0]:, :start] = -1
+            self.groups = groups
+        for part in parts:
+            count = part["rows"]
+            stop = start+count
+            owner = self._register_pool(part["pool"])
+            self._write_rows(part, owner, slice(0, count), start, stop)
+            for name, column in self.focal_columns.items():
+                column[start:stop] = part[name]
+            for name, limit in part["limits"].items():
+                self.limits[name] = max(self.limits.get(name, 0), limit)
+            ids = part.get("wire_identities")
+            bounds = None if ids is None else part.get("_bees_wire_range")
+            if ids is not None and bounds is None:
+                bounds = (int(ids.min()), int(ids.max()))
+            local = part["groups"]
+            self.groups[:, start:stop] = -1
+            extra_rows = np.empty(0, dtype=np.int64)
+            extra_refs = None
+            if local.shape[1]:
+                valid = local >= 0
+                if part.get("_bees_wire_focal_map") is not None:
+                    # Completed native cohorts already contain the exact
+                    # local canonical group IDs. No second interning pass.
+                    mapped = local[valid]
+                    extra_rows = np.arange(count, len(part["pool"]), dtype=np.int64)
+                else:
+                    maps, extras, _ = indexed_wire_observation_union([part])
+                    mapped = maps[0][local[valid]]
+                    if extras:
+                        extra_rows = extras[0][1]
+                dest = self.groups[:local.shape[1], start:stop].T
+                dest[valid] = np.where(mapped < count, mapped+start, mapped-count)
+                if len(extra_rows):
+                    rr, cc = np.nonzero(valid)
+                    extra = mapped >= count
+                    extra_refs = (cc[extra], rr[extra]+start, mapped[extra]-count)
+            self.records.append((part, start, owner, bounds, extra_rows, extra_refs))
+            start = stop
+        self.rows = end
+
+    def finish(self, registered):
+        # Only intersecting wire ranges can share a future focal representative.
+        # Resolve those components separately, retaining FIFO focal and extra IDs.
+        ranges = (sorted((record[3][0], record[3][1], i)
+                         for i, record in enumerate(self.records) if record[3] is not None)
+                  if self.groups.shape[0] else [])
+        components, end = [], -1
+        for lo, hi, i in ranges:
+            if lo > end:
+                components.append([])
+                end = hi
+            else:
+                end = max(end, hi)
+            components[-1].append(i)
+        extras = [record[4] for record in self.records]
+        overlaps, affected = [], set()
+        for component in components:
+            if len(component) < 2:
+                continue
+            component.sort()
+            parts = [self.records[i][0] for i in component]
+            if not any(part["groups"].shape[1] for part in parts):
+                continue
+            maps, selected, total = indexed_wire_observation_union(parts)
+            focal = sum(part["rows"] for part in parts)
+            for i in component:
+                extras[i] = np.empty(0, dtype=np.int64)
+            for j, rows in selected:
+                extras[component[j]] = rows
+            overlaps.append((component, maps, focal, total, selected))
+            affected.update(component)
+        cursor = self.rows
+        extra_starts = []
+        for i, ((part, start, owner, _, _, refs), rows) in enumerate(zip(self.records, extras)):
+            extra_starts.append(cursor)
+            if len(rows):
+                stop = cursor+len(rows)
+                self._write_rows(part, owner, rows, cursor, stop)
+                if i not in affected and refs is not None:
+                    cols, focal_rows, local = refs
+                    self.groups[cols, focal_rows] = cursor+local
+                cursor = stop
+        for component, maps, focal, total, selected in overlaps:
+            translated = np.empty(total, dtype=np.int64)
+            offset = 0
+            for i in component:
+                part, start, *_ = self.records[i]
+                count = part["rows"]
+                translated[offset:offset+count] = np.arange(start, start+count, dtype=np.int64)
+                offset += count
+            for j, rows in selected:
+                base = extra_starts[component[j]]
+                translated[maps[j][rows]] = np.arange(base, base+len(rows), dtype=np.int64)
+            for j, i in enumerate(component):
+                part, start, *_ = self.records[i]
+                local = part["groups"]
+                if local.shape[1]:
+                    dest = self.groups[:local.shape[1], start:start+part["rows"]].T
+                    valid = local >= 0
+                    dest[valid] = translated[maps[j][local[valid]]]
+        columns = self.columns
+        pool = SegmentedCompactObservationPool.__new__(SegmentedCompactObservationPool)
+        pool.pools = tuple(self.physical)
+        pool.width = self.records[0][0]["pool"].width
+        pool.blocks = pool.pools[0].blocks
+        pool.source, pool.rows = columns["source"][:cursor], columns["rows"][:cursor]
+        pool.offsets = columns["offsets"][:cursor+1]
+        pool.feature_counts = columns["feature_counts"][:cursor]
+        pool.weapon_index = None
+        pool._row_owner_ref = None
+        presence = {name:columns[("presence", name)][:cursor, :self.limits.get(name, mask.shape[1])]
+                    for name, mask in self.records[0][0]["presence"].items()}
+        if self.weapons:
+            from bees_mlagents_structured_policy import ENTITY_WEAPON_COUNT
+            ids = {name:columns[("weapon", name)][:cursor, :self.limits.get(name, value.shape[1])]
+                   for name, value in self.records[0][0]["weapon_ids"].items()}
+            active = np.asarray(registered.weapon_active, dtype=np.bool_).reshape(-1, ENTITY_WEAPON_COUNT)
+            pool.weapon_index = WeaponSetIndex(ids, active)
+        return {"pool":pool, "presence":presence, "groups":self.groups[:, :self.rows].T,
+                "limits":self.limits, **{name:value[:self.rows] for name, value in self.focal_columns.items()}}
+
+
 class PreparedObservationChunks:
     """CPU-only compact observation staging for a growing, unshuffled buffer.
 
@@ -1807,8 +2043,9 @@ class PreparedObservationChunks:
     afterwards. Cross-chunk interning uses exact compact bit keys; the final
     pool retains every focal row in original order, including duplicates.
     """
-    def __init__(self, *, defer_registration=False):
+    def __init__(self, *, defer_registration=False, focal_capacity=0):
         self.defer_registration = defer_registration
+        self._assembly = _NativeObservationAssembly(focal_capacity) if focal_capacity else None
         self.chunks = []
         self.candidates = {}
         self.canonical = []
@@ -1890,12 +2127,21 @@ class PreparedObservationChunks:
             part["canonical"] = None
             self._account_chunk(part, None)
         self.rows += sum(part["rows"] for part in chunks)
+        if self._assembly is not None:
+            try:
+                self._assembly.append(chunks, weapons=self.weapon_keys is not None)
+            except (MemoryError, RuntimeError, ValueError):
+                # Preserve the exact registered chunks for the bounded
+                # compatibility path if the incremental storage cannot fit.
+                self._assembly = None
 
     def append(self, chunk):
         if self.defer_registration:
             self.chunks.append(chunk)
             self.rows += chunk["rows"]
             return
+        # Non-indexed content interning retains the reference implementation.
+        self._assembly = None
         pool = chunk["pool"]
         index = len(self.chunks)
         self.chunks.append(chunk)
@@ -2013,7 +2259,7 @@ class PreparedObservationChunks:
         # maps. Reconcile only the surviving cohort boundaries.
         if self.defer_registration:
             parts = complete_native_observation_cohorts(self.chunks)
-            registered = PreparedObservationChunks()
+            registered = PreparedObservationChunks(focal_capacity=self.rows)
             registered.append_many([dict(part) for part in parts])
             return registered.finish(segmented=True)
         return self.finish(segmented=True)
@@ -2076,6 +2322,10 @@ class PreparedObservationChunks:
         # their final union indexed, including on the CPU fallback.
         segmented = segmented or any(isinstance(p["pool"],SegmentedCompactObservationPool)
                                      for p in self.chunks)
+        if segmented and self._assembly is not None:
+            if self._assembly.rows != self.rows:
+                raise RuntimeError("Incremental observation assembly has incomplete FIFO coverage.")
+            return self._assembly.finish(self)
         # All focal rows remain distinct PPO samples. Interned group rows
         # resolve to the first equal focal row if present, otherwise an extra.
         remap = np.asarray(self.focal, dtype=np.int64)
