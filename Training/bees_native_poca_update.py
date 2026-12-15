@@ -10,6 +10,7 @@ import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import (
     native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices,
     _poca_communication_activity, _POCA_ASYNC_UPDATE_STATE,
+    poca_learner_optimization_options,
 )
 from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
 from bees_poca_group_cache import _PocaPackedGroupObs
@@ -72,7 +73,7 @@ def configure_fused_cuda_adam(optimizer):
     adam = getattr(optimizer, "optimizer", None)
     if not isinstance(adam, torch.optim.Adam):
         return "not-adam"
-    if compat._POCA_OPTIMIZATIONS.cuda_graphs:
+    if poca_learner_optimization_options().cuda_graphs:
         return "cuda-graphs-enabled"
     groups = adam.param_groups
     parameters = [param for group in groups for param in group["params"]]
@@ -140,6 +141,7 @@ def _normalize_update_advantages(policy, buffer, **options):
 
 def native_poca_update_policy(self):
     """Apply the Bees POCA update using cached feed-forward minibatch tensors."""
+    execution_options = poca_learner_optimization_options()
 
     import numpy as np
     from collections import defaultdict
@@ -178,7 +180,7 @@ def native_poca_update_policy(self):
         )
     shard_batch_size = batch_size // native_workers
     update_started = time.perf_counter()
-    diagnostics_enabled = compat._POCA_OPTIMIZATIONS.diagnostics_enabled
+    diagnostics_enabled = execution_options.diagnostics_enabled
     _POCA_TIMING_STATE.timing_totals = {} if diagnostics_enabled else None
     _POCA_TIMING_STATE.timing_counts = {} if diagnostics_enabled else None
     _POCA_TIMING_STATE.timing_samples = {} if diagnostics_enabled else None
@@ -307,7 +309,7 @@ def native_poca_update_policy(self):
     )
     prefetcher = (
         _PocaMinibatchPrefetcher(
-            tensor_cache, requested=compat._POCA_OPTIMIZATIONS.minibatch_prefetch,
+            tensor_cache, requested=execution_options.minibatch_prefetch,
         )
         if (
             tensor_cache is not None
@@ -324,17 +326,17 @@ def native_poca_update_policy(self):
             f"minibatches={total_minibatches} "
             f"factorized={'on' if factorized_poca else 'off'} "
             f"group_width={group_observation_width} "
-            f"sync_cleanup={'on' if compat._POCA_OPTIMIZATIONS.effective_sync_cleanup else 'off'} "
-            f"stream_shards={compat._POCA_OPTIMIZATIONS.stream_shards} "
-            f"prefetch={'on' if compat._POCA_OPTIMIZATIONS.minibatch_prefetch else 'off'} "
+            f"sync_cleanup={'on' if execution_options.effective_sync_cleanup else 'off'} "
+            f"stream_shards={execution_options.stream_shards} "
+            f"prefetch={'on' if execution_options.minibatch_prefetch else 'off'} "
             f"cpu_prepare={'on' if cpu_preparer is not None and cpu_preparer.enabled else 'off'} "
             f"cpu_prepare_workers={cpu_preparer.workers if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_affinity_cpus={cpu_preparer.effective_cpus if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_torch_threads={cpu_preparer.torch_threads if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_budget={cpu_preparer.cpu_budget if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_mode={('full' if cpu_preparer.full_minibatch else 'group-only') if cpu_preparer is not None and cpu_preparer.enabled else 'off'} "
-            f"critic_baseline_overlap={'on' if compat._POCA_OPTIMIZATIONS.critic_baseline_overlap else 'off'} "
-            f"cuda_graphs={'on' if compat._POCA_OPTIMIZATIONS.cuda_graphs else 'off'} "
+            f"critic_baseline_overlap={'on' if execution_options.critic_baseline_overlap else 'off'} "
+            f"cuda_graphs={'on' if execution_options.cuda_graphs else 'off'} "
             f"tensor_cache={'on' if tensor_cache is not None else 'off'} "
             f"cache_storage={device_cache['storage']} "
             f"source_buffer_fields_released={device_cache.get('source_fields_released', 0)} "
@@ -1532,6 +1534,7 @@ def profiled_poca_update(self, batch, num_sequences):
 
 
 def masked_poca_update(self, batch, num_sequences):
+    execution_options = poca_learner_optimization_options()
     prepare_started = time.perf_counter()
     tensor_cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
     indices = getattr(_POCA_UPDATE_CACHE_STATE, "indices", None)
@@ -1624,8 +1627,8 @@ def masked_poca_update(self, batch, num_sequences):
         cached.get("observation_dedup")
         if (
             cached is not None
-            and compat._POCA_OPTIMIZATIONS.stream_shards == 1
-            and not compat._POCA_OPTIMIZATIONS.critic_baseline_overlap
+            and execution_options.stream_shards == 1
+            and not execution_options.critic_baseline_overlap
         )
         else None
     )

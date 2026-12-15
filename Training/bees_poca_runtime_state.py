@@ -5,8 +5,71 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from bees_learner_stall_diagnostics import learner_stage
+
+
+@dataclass(frozen=True)
+class PocaLearnerOptimizationOptions:
+    """Opt-in learner execution experiments; all preserve the logical PPO minibatch."""
+
+    sync_cleanup: bool = False
+    stream_shards: int = 1
+    minibatch_prefetch: bool = False
+    critic_baseline_overlap: bool = False
+    cuda_graphs: bool = False
+    profile_once: bool = False
+    detailed_diagnostics: bool = False
+
+    @property
+    def diagnostics_enabled(self) -> bool:
+        return self.detailed_diagnostics or self.profile_once
+
+    @property
+    def effective_sync_cleanup(self) -> bool:
+        return bool(
+            self.sync_cleanup
+            or self.stream_shards > 1
+            or self.critic_baseline_overlap
+            or self.cuda_graphs
+        )
+
+
+_POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions()
+
+
+def configure_poca_learner_optimizations(
+    *,
+    sync_cleanup: bool = False,
+    stream_shards: int = 1,
+    minibatch_prefetch: bool = False,
+    critic_baseline_overlap: bool = False,
+    cuda_graphs: bool = False,
+    profile_once: bool = False,
+    detailed_diagnostics: bool = False,
+) -> PocaLearnerOptimizationOptions:
+    """Configure experimental execution optimizations before trainer construction."""
+
+    global _POCA_OPTIMIZATIONS
+    shards = int(stream_shards)
+    if shards not in (1, 2, 4):
+        raise ValueError("POCA stream_shards must be one of 1, 2, or 4.")
+    _POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions(
+        sync_cleanup=bool(sync_cleanup),
+        stream_shards=shards,
+        minibatch_prefetch=bool(minibatch_prefetch),
+        critic_baseline_overlap=bool(critic_baseline_overlap),
+        cuda_graphs=bool(cuda_graphs),
+        profile_once=bool(profile_once),
+        detailed_diagnostics=bool(detailed_diagnostics),
+    )
+    return _POCA_OPTIMIZATIONS
+
+
+def poca_learner_optimization_options() -> PocaLearnerOptimizationOptions:
+    return _POCA_OPTIMIZATIONS
+
 
 POCA_ENCODER_CHUNK_ROWS = 2048
 _POCA_TIMING_STATE = threading.local()

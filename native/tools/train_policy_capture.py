@@ -2160,7 +2160,7 @@ def main(argv=None):
     # the one authoritative update boundary. This preserves the same
     # losses, gradients, batch order, Adam steps and configured PPO
     # hyperparameters; headless CPU updates keep their existing path.
-    from bees_mlagents_ppo_compat import configure_poca_learner_optimizations
+    from bees_poca_runtime_state import configure_poca_learner_optimizations
     learner_execution = configure_poca_learner_optimizations(
         sync_cleanup=(device.type == "cuda"),
     )

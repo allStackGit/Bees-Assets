@@ -39,13 +39,13 @@ from bees_poca_runtime_state import (
     _poca_groupmate_valid_row_indices, _poca_communication_activity,
     _poca_record_timing, _poca_expand_dedup_encoding,
     _POCA_ASYNC_UPDATE_STATE, run_native_poca_async_update,
-    stage_native_poca_trajectories,
+    stage_native_poca_trajectories, PocaLearnerOptimizationOptions,
+    configure_poca_learner_optimizations, poca_learner_optimization_options,
 )
 from bees_learner_stall_diagnostics import learner_stage
 from bees_native_policy_contract import (
     _POLICY_DIMENSION_MASK_STATE, _build_bees_continuous_activity_mask,
 )
-from dataclasses import dataclass
 from typing import Callable, Optional
 
 
@@ -91,33 +91,6 @@ _POCA_VARIABILITY_HISTORY = []
 
 
 
-@dataclass(frozen=True)
-class PocaLearnerOptimizationOptions:
-    """Opt-in learner execution experiments; all preserve the logical PPO minibatch."""
-
-    sync_cleanup: bool = False
-    stream_shards: int = 1
-    minibatch_prefetch: bool = False
-    critic_baseline_overlap: bool = False
-    cuda_graphs: bool = False
-    profile_once: bool = False
-    detailed_diagnostics: bool = False
-
-    @property
-    def diagnostics_enabled(self) -> bool:
-        return self.detailed_diagnostics or self.profile_once
-
-    @property
-    def effective_sync_cleanup(self) -> bool:
-        return bool(
-            self.sync_cleanup
-            or self.stream_shards > 1
-            or self.critic_baseline_overlap
-            or self.cuda_graphs
-        )
-
-
-_POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions()
 _NATIVE_POCA_OPTIMIZER_TYPE = None
 _TRAINER_HOOKS_INSTALLED = False
 
@@ -128,38 +101,6 @@ def native_poca_optimizer_type():
     if optimizer_type is None:
         raise RuntimeError("Bees MA-POCA optimizer has not been installed")
     return optimizer_type
-
-
-def configure_poca_learner_optimizations(
-    *,
-    sync_cleanup: bool = False,
-    stream_shards: int = 1,
-    minibatch_prefetch: bool = False,
-    critic_baseline_overlap: bool = False,
-    cuda_graphs: bool = False,
-    profile_once: bool = False,
-    detailed_diagnostics: bool = False,
-) -> PocaLearnerOptimizationOptions:
-    """Configure experimental execution optimizations before trainer construction."""
-
-    global _POCA_OPTIMIZATIONS
-    shards = int(stream_shards)
-    if shards not in (1, 2, 4):
-        raise ValueError("POCA stream_shards must be one of 1, 2, or 4.")
-    _POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions(
-        sync_cleanup=bool(sync_cleanup),
-        stream_shards=shards,
-        minibatch_prefetch=bool(minibatch_prefetch),
-        critic_baseline_overlap=bool(critic_baseline_overlap),
-        cuda_graphs=bool(cuda_graphs),
-        profile_once=bool(profile_once),
-        detailed_diagnostics=bool(detailed_diagnostics),
-    )
-    return _POCA_OPTIMIZATIONS
-
-
-def poca_learner_optimization_options() -> PocaLearnerOptimizationOptions:
-    return _POCA_OPTIMIZATIONS
 
 
 def poca_completed_gpu_execution_metrics() -> dict:
@@ -256,7 +197,7 @@ def _poca_nsight_end(active: bool) -> None:
 
 
 def _poca_profile_pending() -> bool:
-    if not _POCA_OPTIMIZATIONS.profile_once:
+    if not poca_learner_optimization_options().profile_once:
         return False
     with _POCA_PROFILE_LOCK:
         return not _POCA_PROFILE_CLAIMED
@@ -266,7 +207,7 @@ def _start_poca_one_update_profile():
     """Profile a representative slice of exactly one PPO update."""
 
     global _POCA_PROFILE_CLAIMED
-    if not _POCA_OPTIMIZATIONS.profile_once:
+    if not poca_learner_optimization_options().profile_once:
         return None
     with _POCA_PROFILE_LOCK:
         if _POCA_PROFILE_CLAIMED:
@@ -1799,7 +1740,7 @@ def _record_poca_trajectory_batch_timing(
     complete_seconds: float,
     total_seconds: float,
 ) -> None:
-    if not _POCA_OPTIMIZATIONS.diagnostics_enabled:
+    if not poca_learner_optimization_options().diagnostics_enabled:
         return
     now = time.monotonic()
     report = None
@@ -2896,10 +2837,10 @@ def _poca_cpu_group_prepare_requested(cache) -> bool:
     return bool(
         cache.get("factorized_group_obs", False)
         or (
-            _POCA_OPTIMIZATIONS.effective_sync_cleanup
-            and _POCA_OPTIMIZATIONS.stream_shards == 1
-            and not _POCA_OPTIMIZATIONS.critic_baseline_overlap
-            and not _POCA_OPTIMIZATIONS.minibatch_prefetch
+            poca_learner_optimization_options().effective_sync_cleanup
+            and poca_learner_optimization_options().stream_shards == 1
+            and not poca_learner_optimization_options().critic_baseline_overlap
+            and not poca_learner_optimization_options().minibatch_prefetch
         )
     )
 
@@ -3421,7 +3362,7 @@ def _poca_parallel_forward(
     if getattr(optimizer, "_bees_factorized_poca", False):
         return None
 
-    opts = _POCA_OPTIMIZATIONS
+    opts = poca_learner_optimization_options()
     if opts.stream_shards <= 1 and not opts.critic_baseline_overlap:
         return None
 
@@ -4063,7 +4004,7 @@ def _poca_prepare_cuda_capturable_adam(optimizer) -> bool:
 def _poca_cuda_graph_minibatch_eligible(cached) -> bool:
     """Require all conditionally executed faction actor parameters to participate."""
 
-    if not _POCA_OPTIMIZATIONS.cuda_graphs or cached is None:
+    if not poca_learner_optimization_options().cuda_graphs or cached is None:
         return False
     rows = cached.get("faction_rows")
     if not isinstance(rows, dict):
@@ -4315,7 +4256,7 @@ def _poca_full_cuda_graph_update(
     decay_eps,
     decay_bet,
 ):
-    opts = _POCA_OPTIMIZATIONS
+    opts = poca_learner_optimization_options()
     optimizer = poca_optimizer.optimizer
     if not opts.cuda_graphs:
         return None
@@ -4766,7 +4707,7 @@ def _native_poca_average_gradients(poca_optimizer):
 def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
     """Execute Adam eagerly or replay a captured CUDA optimizer step."""
 
-    opts = _POCA_OPTIMIZATIONS
+    opts = poca_learner_optimization_options()
     import torch
 
     parameters = [

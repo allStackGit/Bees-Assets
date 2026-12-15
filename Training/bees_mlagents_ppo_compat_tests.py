@@ -1428,9 +1428,8 @@ class PocaCpuMinibatchPreparerTests(unittest.TestCase):
                 "mlagents.torch_utils.default_device",
                 return_value=torch.device("cuda"),
             ),
-            mock.patch.object(
-                compat,
-                "_POCA_OPTIMIZATIONS",
+            mock.patch(
+                "bees_poca_runtime_state._POCA_OPTIMIZATIONS",
                 compat.PocaLearnerOptimizationOptions(sync_cleanup=True),
             ),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
@@ -1510,9 +1509,8 @@ class PocaCpuMinibatchPreparerTests(unittest.TestCase):
                 "mlagents.torch_utils.default_device",
                 return_value=torch.device("cuda"),
             ),
-            mock.patch.object(
-                compat,
-                "_POCA_OPTIMIZATIONS",
+            mock.patch(
+                "bees_poca_runtime_state._POCA_OPTIMIZATIONS",
                 compat.PocaLearnerOptimizationOptions(sync_cleanup=True),
             ),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
