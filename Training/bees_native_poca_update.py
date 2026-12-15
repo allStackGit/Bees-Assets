@@ -129,6 +129,15 @@ def configure_fused_cuda_adam(optimizer):
     return "enabled"
 
 
+def _normalize_update_advantages(policy, buffer, **options):
+    """Keep the shared update entry point compatible with legacy trainer buffers."""
+    from bees_native_poca_buffer import NativePocaBuffer
+
+    if isinstance(buffer, NativePocaBuffer):
+        return native_poca_normalize_buffer_advantages(buffer, **options)
+    return compat._normalize_poca_advantages(policy, buffer, **options)
+
+
 def native_poca_update_policy(self):
     """Apply the Bees POCA update using cached feed-forward minibatch tensors."""
 
@@ -204,12 +213,13 @@ def native_poca_update_policy(self):
         if tensor_cache is None:
             # Preserve the low-memory minibatch path, which reads from
             # the source buffer after tensor-cache construction declines.
-            native_poca_normalize_buffer_advantages(update_buffer)
+            _normalize_update_advantages(self.policy, update_buffer)
         else:
             # The source rows are released after caching. Normalize the
             # CPU tensor in place instead of materializing and rewriting
             # a second update-sized NumPy field before the cache copy.
-            native_poca_normalize_buffer_advantages(
+            _normalize_update_advantages(
+                self.policy,
                 update_buffer,
                 cached_advantages=tensor_cache["advantages"].numpy(),
                 groupmate_counts=tensor_cache["groupmate_counts"],
