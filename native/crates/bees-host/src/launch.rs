@@ -12410,6 +12410,35 @@ fn restore_library_profile(save_root: &Path) -> Result<Option<PathBuf>, Box<dyn 
 }
 
 #[cfg(feature = "client")]
+fn open_library_profile(save_root: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    use bees_host::presentation::{enter_profile_path, select_library_list, show_library_notice,
+        BattleMenuRow};
+    let parent = save_root.parent().unwrap_or(save_root);
+    let Some(path) = enter_profile_path(parent, "Existing native profile folder")? else {
+        return Ok(None);
+    };
+    let path = match path.canonicalize() {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => {
+            show_library_notice("Could not open profile", &["Choose an existing folder".into()])?;
+            return Ok(None);
+        }
+        Err(error) => {
+            show_library_notice("Could not open profile", &[error.to_string()])?;
+            return Ok(None);
+        }
+    };
+    if path == save_root.canonicalize()? { return Ok(None); }
+    let status = format!("  [{}]", path.display());
+    let rows = [
+        BattleMenuRow { title: "Cancel", status: "", unlocked: true },
+        BattleMenuRow { title: "Open this profile", status: &status, unlocked: true },
+    ];
+    Ok((select_library_list("Open Native Profile", &rows, &mut 0, false)? == Some(1))
+        .then_some(path))
+}
+
+#[cfg(feature = "client")]
 fn run_library(library_path: &Path, save_root: &Path, desktop_default: Option<&Path>)
     -> Result<(), Box<dyn Error>> {
     let mut active = save_root.to_owned();
@@ -13098,6 +13127,8 @@ fn run_library_profile(library_path: &Path, save_root: &Path, desktop_default: O
         });
         let unity_import_index = rows.len();
         rows.push(BattleMenuRow { title: "Import Unity Saves", status: "", unlocked: true });
+        let open_profile_index = rows.len();
+        rows.push(BattleMenuRow { title: "Open Native Profile", status: "", unlocked: true });
         let export_profile_index = rows.len();
         rows.push(BattleMenuRow { title: "Export Native Profile", status: "", unlocked: true });
         let restore_profile_index = rows.len();
@@ -13121,8 +13152,13 @@ fn run_library_profile(library_path: &Path, save_root: &Path, desktop_default: O
             export_library_profile(save_root)?;
             continue;
         }
-        if index == restore_profile_index {
-            if let Some(restored) = restore_library_profile(save_root)? {
+        if index == restore_profile_index || index == open_profile_index {
+            let selected_profile = if index == restore_profile_index {
+                restore_library_profile(save_root)?
+            } else {
+                open_library_profile(save_root)?
+            };
+            if let Some(restored) = selected_profile {
                 if let Some(default) = desktop_default {
                     if let Err(error) = select_desktop_profile(default, Some(&restored)) {
                         bees_host::presentation::show_library_notice("Profile selection was not saved", &[
