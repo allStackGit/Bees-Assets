@@ -534,6 +534,9 @@ class JobExporter {
                 'Content-Disposition':'attachment; filename="'+record.name+'"',
                 'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
             });
+            // Inform the browser that the download has started even when
+            // concurrent training I/O delays the first file-read completion.
+            res.flushHeaders();
             stream.pipe(res);
         }catch(error) {
             if(stream)stream.destroy();
