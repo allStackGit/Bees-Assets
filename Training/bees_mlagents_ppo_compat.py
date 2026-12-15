@@ -3868,22 +3868,29 @@ def _promote_poca_update_tensor_cache(cache):
     device_index = int(device_index)
     device = torch.device("cuda", device_index)
 
-    # Release only unused PyTorch allocator blocks before asking the CUDA
-    # driver how much physical VRAM is actually available. On Windows/WDDM,
-    # allocator-reserved virtual memory can grow beyond physical VRAM; it must
-    # never be counted as additional cache capacity.
-    cleanup_started = time.perf_counter()
-    torch.cuda.empty_cache()
-    result["empty_cache_seconds"] = time.perf_counter() - cleanup_started
-
     free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
-    allocated_bytes = int(torch.cuda.memory_allocated(device_index))
-    reserved_bytes = int(torch.cuda.memory_reserved(device_index))
-    allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
     reserve_bytes = max(
         POCA_GPU_CACHE_MIN_RESERVE_BYTES,
         int(total_bytes * POCA_GPU_CACHE_RESERVE_FRACTION),
     )
+    # Avoid flushing the allocator on every update when the driver already
+    # reports enough physical memory. If capacity is short, release unused
+    # blocks and ask the driver again. WDDM virtual reservations must never be
+    # counted as physical capacity.
+    if (not isinstance(group_cache, _PocaRaggedGroupObs) and
+            cache_bytes > max(0, int(free_bytes) - reserve_bytes) and
+            torch.cuda.memory_reserved(device_index) > torch.cuda.memory_allocated(device_index)):
+        cleanup_started = time.perf_counter()
+        torch.cuda.empty_cache()
+        result["empty_cache_seconds"] = time.perf_counter() - cleanup_started
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+        reserve_bytes = max(
+            POCA_GPU_CACHE_MIN_RESERVE_BYTES,
+            int(total_bytes * POCA_GPU_CACHE_RESERVE_FRACTION),
+        )
+    allocated_bytes = int(torch.cuda.memory_allocated(device_index))
+    reserved_bytes = int(torch.cuda.memory_reserved(device_index))
+    allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
     result["driver_free_before"] = int(free_bytes)
     result["allocator_reusable_before"] = int(allocator_reusable_bytes)
     result["free_before"] = int(free_bytes)
