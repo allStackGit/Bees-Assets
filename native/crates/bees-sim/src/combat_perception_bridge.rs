@@ -540,6 +540,7 @@ fn select_prepared_nearest(
 ) -> Result<u64, CombatPerceptionError> {
     const LIMIT: usize = 64;
     let mut probed = 0_u64;
+    output.clear();
     let mut left = entries.partition_point(|entry|
         entry.position.x.total_cmp(&origin.x).is_lt()
     );
@@ -584,7 +585,6 @@ fn select_prepared_nearest(
             nearest.push(candidate);
         }
     }
-    output.clear();
     while let Some(candidate) = nearest.pop() {
         output.push(candidate);
     }
