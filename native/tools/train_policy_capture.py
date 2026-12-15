@@ -46,6 +46,8 @@ from native_mission_contract import (
 # while executing the previously imported implementation.
 _LOADED_LEARNER_SOURCE_SHA = learner_runtime_sha256()
 _RESIDENT_LEARNER = None
+_RESIDENT_DISTRIBUTED_SERVICE = False
+_PENDING_RESIDENT_LEARNER = None
 MAX_LEARNER_DOCUMENT_BYTES = 16 * 1024 * 1024
 MAX_JOURNAL_RECORD_BYTES = 64 * 1024 * 1024
 
@@ -121,8 +123,60 @@ def native_distributed_stage(torch, workers, name):
 
 def clear_resident_learner():
     """Discard in-memory learner state after an unsuccessful service request."""
-    global _RESIDENT_LEARNER
+    global _RESIDENT_LEARNER, _PENDING_RESIDENT_LEARNER
     _RESIDENT_LEARNER = None
+    _PENDING_RESIDENT_LEARNER = None
+
+
+def enable_resident_distributed_learner():
+    """Keep the local service's initialized process group and rank state."""
+    global _RESIDENT_DISTRIBUTED_SERVICE
+    import torch
+
+    if not torch.distributed.is_initialized() or torch.distributed.get_world_size() < 2:
+        raise RuntimeError("resident distributed learner requires an initialized process group")
+    _RESIDENT_DISTRIBUTED_SERVICE = True
+
+
+def _retain_native_learner(trainer, checkpoint_sha, config_sha, device, torch_threads):
+    global _RESIDENT_LEARNER
+    _RESIDENT_LEARNER = {
+        "trainer": trainer,
+        "checkpoint_sha256": checkpoint_sha,
+        "trainer_config_sha256": config_sha,
+        "device": str(device),
+        "torch_threads": torch_threads,
+    }
+
+
+def resident_distributed_checkpoint_sha256():
+    if not _RESIDENT_DISTRIBUTED_SERVICE or _RESIDENT_LEARNER is None:
+        raise RuntimeError("native learner has no committed resident checkpoint")
+    return _RESIDENT_LEARNER["checkpoint_sha256"]
+
+
+def commit_resident_distributed_checkpoint(checkpoint_sha):
+    """Bind a non-publishing rank to the publisher's durable checkpoint."""
+    global _PENDING_RESIDENT_LEARNER
+    if (not _RESIDENT_DISTRIBUTED_SERVICE or _PENDING_RESIDENT_LEARNER is None or
+            not isinstance(checkpoint_sha, str) or
+            re.fullmatch(r"[a-f0-9]{64}", checkpoint_sha) is None):
+        raise ValueError("invalid resident native checkpoint acknowledgement")
+    trainer, config_sha, device, threads = _PENDING_RESIDENT_LEARNER
+    _retain_native_learner(trainer, checkpoint_sha, config_sha, device, threads)
+    _PENDING_RESIDENT_LEARNER = None
+
+
+def configure_native_learner_threads(torch, effective_threads):
+    """Set Torch's process-wide pools once, before any learner work."""
+    global _TORCH_THREAD_COUNT, _TORCH_THREAD_CONFIGURATION_SET
+    if not _TORCH_THREAD_CONFIGURATION_SET:
+        torch.set_num_threads(effective_threads)
+        torch.set_num_interop_threads(effective_threads)
+        _TORCH_THREAD_COUNT = effective_threads
+        _TORCH_THREAD_CONFIGURATION_SET = True
+    elif _TORCH_THREAD_COUNT != effective_threads:
+        raise ValueError("resident learner cannot change Torch thread counts")
 
 
 def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
@@ -2104,7 +2158,7 @@ def synchronized_native_model_digest(modules, torch):
 
 
 def main(argv=None):
-    global _RESIDENT_LEARNER
+    global _RESIDENT_LEARNER, _PENDING_RESIDENT_LEARNER
     started_at = time.perf_counter()
     process_cpu_started_at = time.process_time()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2168,15 +2222,7 @@ def main(argv=None):
         args.torch_threads if args.torch_threads is not None
         else default_native_torch_threads(args.learner_gpus)
     )
-    global _TORCH_THREAD_COUNT, _TORCH_THREAD_CONFIGURATION_SET
-    if not _TORCH_THREAD_CONFIGURATION_SET:
-        # Configure both pools before any parallel learner work begins.
-        torch.set_num_threads(effective_torch_threads)
-        torch.set_num_interop_threads(effective_torch_threads)
-        _TORCH_THREAD_COUNT = effective_torch_threads
-        _TORCH_THREAD_CONFIGURATION_SET = True
-    elif _TORCH_THREAD_COUNT != effective_torch_threads:
-        raise ValueError("resident learner cannot change Torch thread counts")
+    configure_native_learner_threads(torch, effective_torch_threads)
     import yaml
     from bees_native_poca_update import native_poca_update_policy
     from bees_native_actor import NativeBeesActor
@@ -2237,7 +2283,13 @@ def main(argv=None):
         if (backend == "nccl" and not torch.distributed.is_nccl_available() or
                 backend == "gloo" and not torch.distributed.is_gloo_available()):
             parser.error("native learner distributed collective backend is unavailable")
-        torch.distributed.init_process_group(backend, init_method="env://")
+        if _RESIDENT_DISTRIBUTED_SERVICE:
+            if (args.learner_nodes != 1 or not torch.distributed.is_initialized() or
+                    torch.distributed.get_backend() != backend or
+                    torch.distributed.get_world_size() != learner_workers):
+                raise ValueError("resident native learner process group differs from the request")
+        else:
+            torch.distributed.init_process_group(backend, init_method="env://")
     elif int(os.environ.get("WORLD_SIZE", "1")) > 1:
         parser.error("distributed native learner must request the full torchrun world")
     from bees_native_policy_contract import configure_native_device
@@ -2300,7 +2352,8 @@ def main(argv=None):
                 resident["trainer_config_sha256"] == trainer_config_sha and
                 resident["device"] == str(device) and
                 resident["torch_threads"] == args.torch_threads and
-                args.learner_gpus == 1 and args.learner_nodes == 1
+                args.learner_nodes == 1 and
+                (args.learner_gpus == 1 or _RESIDENT_DISTRIBUTED_SERVICE)
             )
             if reuse_resident:
                 # The verified digest already matches the resident state. No
@@ -2871,7 +2924,15 @@ def main(argv=None):
             # and it must already be durable before the global publisher
             # is permitted to expose a model checkpoint.
             torch.distributed.barrier()
-            torch.distributed.destroy_process_group()
+            if _RESIDENT_DISTRIBUTED_SERVICE:
+                # Wait on the local service channel for the publisher's
+                # durable identity. Slow disk writes must not hold a GPU
+                # collective open or time out its process group.
+                _PENDING_RESIDENT_LEARNER = (
+                    trainer, trainer_config_sha, device, args.torch_threads,
+                )
+            else:
+                torch.distributed.destroy_process_group()
             return
         # Rank zero cannot commit a group-level checkpoint until every
         # remote node has durably recorded its own consensus and input
@@ -3179,15 +3240,9 @@ def main(argv=None):
     publish_immutable_optimizer_artifact(
         args.output / "metrics.json", write_metrics,
     )
-    if learner_workers == 1:
-        _RESIDENT_LEARNER = {
-            "trainer": trainer,
-            "checkpoint_sha256": next_sha,
-            "trainer_config_sha256": trainer_config_sha,
-            "device": str(device),
-            "torch_threads": args.torch_threads,
-        }
-    if learner_workers > 1:
+    if learner_workers == 1 or _RESIDENT_DISTRIBUTED_SERVICE:
+        _retain_native_learner(trainer, next_sha, trainer_config_sha, device, args.torch_threads)
+    if learner_workers > 1 and not _RESIDENT_DISTRIBUTED_SERVICE:
         torch.distributed.destroy_process_group()
     print(json.dumps(metrics))
 

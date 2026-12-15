@@ -2024,30 +2024,42 @@ def launch_round(command, log_path, *, finish_optimizer=False):
 
 def stop_resident_learner_process(process):
     """Reap the owned service and release its controller pipe."""
-    try:
-        if process.poll() is None:
+    if process.stdin is not None and not process.stdin.closed:
+        process.stdin.close()
+    if process.poll() is None:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
             process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-    finally:
-        if process.stdin is not None:
-            process.stdin.close()
 
 
-def start_resident_learner_service(root, python):
-    """Start one local single-rank learner for a multi-round session."""
+def start_resident_learner_service(root, python, learner_gpus=1, torch_threads=None):
+    """Start a local learner group for a multi-round session."""
     ready_file = root / (
         f"resident-learner-{os.getpid()}-{time.time_ns()}.json"
     )
     service_log = ready_file.with_suffix(".log")
-    command = [
-        python, str(Path(__file__).with_name("native_learner_service.py")),
-        "--ready-file", str(ready_file),
-    ]
+    if learner_gpus == 1:
+        command = [
+            python, str(Path(__file__).with_name("native_learner_service.py")),
+            "--ready-file", str(ready_file),
+        ]
+    else:
+        command = [
+            python, "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
+            "--nproc-per-node", str(learner_gpus),
+            str(Path(__file__).with_name("native_distributed_learner_service.py")),
+            "--ready-file", str(ready_file), "--learner-gpus", str(learner_gpus),
+            *([] if torch_threads is None else
+              ["--torch-threads", str(max(1, torch_threads // learner_gpus))]),
+        ]
     service_environment = os.environ.copy()
+    service_environment["PYTHONDONTWRITEBYTECODE"] = "1"
     service_environment["BEES_NATIVE_LEARNER_SERVICE_TOKEN"] = secrets.token_hex(32)
     with service_log.open("ab") as stream:
         process = subprocess.Popen(
@@ -2055,7 +2067,7 @@ def start_resident_learner_service(root, python):
             stderr=subprocess.STDOUT, env=service_environment,
         )
     try:
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + (30 if learner_gpus == 1 else 180)
         while time.monotonic() < deadline:
             if ready_file.is_file():
                 service = read_json(ready_file)
@@ -2063,6 +2075,7 @@ def start_resident_learner_service(root, python):
                         service.get("host") != "127.0.0.1" or
                         type(service.get("port")) is not int or
                         not 1 <= service["port"] <= 65535 or
+                        service.get("learner_gpus") != learner_gpus or
                         not isinstance(service.get("token"), str) or
                         len(service["token"]) != 64):
                     raise ValueError("resident learner published an invalid local endpoint")
@@ -2075,6 +2088,7 @@ def start_resident_learner_service(root, python):
     except BaseException:
         stop_resident_learner_process(process)
         ready_file.unlink(missing_ok=True)
+        ready_file.with_suffix(".workers.json").unlink(missing_ok=True)
         raise
 
 
@@ -2728,28 +2742,45 @@ def main():
         first_pending_round = len(completed) + 1
         service_process = None
         service_info = None
-        if (not distributed and args.learner_gpus == 1 and
+        previous_service_info = os.environ.get("BEES_NATIVE_LEARNER_SERVICE_INFO")
+
+        def try_start_resident_service():
+            try:
+                return start_resident_learner_service(
+                    root, round_python, args.learner_gpus, args.torch_threads,
+                )
+            except (OSError, subprocess.CalledProcessError, TimeoutError) as error:
+                # Residency is optional. The ordinary round launcher still
+                # owns a complete, fresh optimizer attempt.
+                print(json.dumps({
+                    "kind": "native_resident_learner_unavailable",
+                    "fallback": "one_shot", "error": str(error),
+                }), flush=True)
+                return None, None
+
+        def stop_resident_service():
+            if previous_service_info is None:
+                os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
+            else:
+                os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = previous_service_info
+            if service_process is not None:
+                stop_resident_learner_process(service_process)
+            if service_info is not None:
+                service_info.unlink(missing_ok=True)
+
+        if (not distributed and
                 args.rounds - first_pending_round >= 1 and
                 not (stop_state is not None and stop_state["stop"]) and
                 not (args.operator_stop_file is not None and
                      args.operator_stop_file.is_file())):
-            service_process, service_info = start_resident_learner_service(
-                root, round_python,
-            )
-            previous_service_info = os.environ.get(
-                "BEES_NATIVE_LEARNER_SERVICE_INFO",
-            )
-            os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
-
-            def stop_resident_service():
-                if previous_service_info is None:
-                    os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
-                else:
-                    os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = previous_service_info
-                stop_resident_learner_process(service_process)
-                service_info.unlink(missing_ok=True)
-
-            atexit.register(stop_resident_service)
+            service_process, service_info = try_start_resident_service()
+            if service_process is not None:
+                os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
+                atexit.register(stop_resident_service)
+            else:
+                # An inherited endpoint cannot own this session's learners.
+                os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
+                atexit.register(stop_resident_service)
         # The game or a local operator can request a graceful stop without
         # signalling the optimizer or interrupting a distributed collector.
         # A committed round is always finished before this is consulted.
@@ -2769,13 +2800,14 @@ def main():
                 # checkpoint is the authority for restoring its learner state.
                 stop_resident_learner_process(service_process)
                 service_info.unlink(missing_ok=True)
-                service_process, service_info = start_resident_learner_service(
-                    root, round_python,
-                )
-                os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
-                print(json.dumps({
-                    "kind": "native_resident_learner_restarted", "round": index,
-                }), flush=True)
+                service_process, service_info = try_start_resident_service()
+                if service_process is None:
+                    os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
+                else:
+                    os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
+                    print(json.dumps({
+                        "kind": "native_resident_learner_restarted", "round": index,
+                    }), flush=True)
             # A source scene, trainer settings, or rollout binary changed
             # between rounds would make throughput and learning quality
             # incomparable, even when the model lineage remains intact.

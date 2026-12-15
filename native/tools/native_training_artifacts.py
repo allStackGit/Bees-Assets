@@ -396,6 +396,7 @@ NATIVE_LEARNER_SOURCES = (
     "native/tools/train_policy_round.py",
     "native/tools/train_policy_capture.py",
     "native/tools/native_learner_service.py",
+    "native/tools/native_distributed_learner_service.py",
     "native/tools/policy_worker.py",
     "native/tools/native_poca_round.py",
     "native/tools/native_poca_trajectory.py",

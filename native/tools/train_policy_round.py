@@ -1394,6 +1394,9 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
         train_command += ["--learner-slot", str(args.learner_slot)]
     if args.refresh_opponent_slot is not None:
         train_command += ["--refresh-opponent-slot", str(args.refresh_opponent_slot)]
+    # Resident services receive the capture script's arguments directly;
+    # torchrun is only the launcher for a fresh distributed attempt.
+    resident_argv = train_command[2:]
     if args.learner_gpus * args.learner_nodes > 1:
         # Static node ranks preserve checkpoint ownership across restarts.
         # The caller owns network reachability and supervises one torchrun
@@ -1436,10 +1439,10 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
             verify_bundle_files(Path(bundle["path"]))
     else:
         service_info = os.environ.get("BEES_NATIVE_LEARNER_SERVICE_INFO")
-        if (service_info is not None and args.learner_nodes == 1 and
-                args.learner_gpus == 1 and train_command[1].endswith(
-                    "train_policy_capture.py")):
+        if service_info is not None and args.learner_nodes == 1:
             service = json.loads(Path(service_info).read_text(encoding="utf-8"))
+            if service.get("learner_gpus") != args.learner_gpus:
+                raise ValueError("resident native learner GPU count differs from the round")
             try:
                 connection = socket.create_connection(
                     (service["host"], service["port"]), timeout=30,
@@ -1459,7 +1462,7 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
                 with connection:
                     connection.settimeout(None)
                     request = json.dumps({
-                        "argv": train_command[2:],
+                        "argv": resident_argv,
                         "token": service["token"],
                         "log_path": str(output / "optimizer.log")
                         if args.stage_diagnostics else None,

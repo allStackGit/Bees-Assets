@@ -62,10 +62,10 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
 
         try:
             if log_path is None:
-                train_capture(argv)
+                self.server.train_capture(argv)
             else:
                 with open(log_path, "w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
-                    train_capture(argv)
+                    self.server.train_capture(argv)
         except SystemExit as error:
             clear_resident_learner()
             code = error.code if type(error.code) is int else int(error.code is not None)
@@ -101,6 +101,7 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
 class _LearnerServer(socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = 1
+    train_capture = staticmethod(train_capture)
 
 
 def main():
@@ -117,6 +118,7 @@ def main():
         server.session_token = token
         atomic_json(args.ready_file, {
             "host": "127.0.0.1", "port": server.server_address[1], "token": token,
+            "learner_gpus": 1,
         }, create_only=True, private=True)
         try:
             server.serve_forever(poll_interval=0.25)

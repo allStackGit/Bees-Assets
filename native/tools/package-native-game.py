@@ -1386,6 +1386,7 @@ def verify_native_package(directory: Path) -> dict:
             "native/tools/bootstrap_policy.py",
             "native/tools/train_policy_capture.py",
             "native/tools/native_learner_service.py",
+            "native/tools/native_distributed_learner_service.py",
             "native/tools/native_poca_round.py",
             "native/tools/native_poca_trajectory.py",
             "native/tools/read_policy_capture.py",
