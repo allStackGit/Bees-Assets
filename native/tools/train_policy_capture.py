@@ -1718,11 +1718,13 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
 
 def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
                     expected_sha=None, partitions=None, verifier=None):
-    from native_distributed_collection import load_unique_json
+    from native_distributed_collection import load_unique_json, read_bundle_receipt
 
+    # Use the same bounded, owned-file receipt reader as the collection
+    # barrier before resolving paths or allocating the JSON document.
+    content = read_bundle_receipt(receipt_path)
     receipt_path = receipt_path.resolve(strict=True)
     root = receipt_path.parent
-    content = receipt_path.read_bytes()
     if expected_sha is not None and hashlib.sha256(content).hexdigest() != expected_sha:
         raise ValueError("rollout bundle receipt differs from the approved digest")
     receipt = load_unique_json(content)
