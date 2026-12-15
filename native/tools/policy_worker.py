@@ -594,14 +594,20 @@ class ObservationFrameStorage:
         self.capacity = 0
         self.pin_failures = 0
 
+    def set_pinning(self, pin):
+        """Adjust staging after a model change at a frame boundary."""
+        self.pin = bool(pin)
+        if not self.pin:
+            self.pinned = None
+            self.capacity = len(self.storage)
+
     def read(self, reader, count, *, limit):
         if not 0 <= count <= limit:
             raise ValueError("invalid inference frame size")
         if self.pin and count > self.PINNED_LIMIT:
-            # Avoid retaining a large pinned allocation alongside an even
-            # larger pageable frame for the rest of this worker's lifetime.
+            # Drop pinned storage for this oversized frame. Later small
+            # frames can use pinning again.
             self.pinned = None
-            self.pin = False
         if self.pin and count <= self.PINNED_LIMIT:
             import torch
 
@@ -621,6 +627,9 @@ class ObservationFrameStorage:
                     self.pin = False
                     self.pin_failures += 1
             if self.pinned is not None:
+                # A preceding oversized frame may have grown the pageable
+                # buffer. Do not retain both allocations after switching back.
+                self.storage = bytearray()
                 self.capacity = self.pinned.numel()
                 view = memoryview(self.pinned.numpy()).cast("B")
                 _, payload = read_reused(reader, view, count, limit=limit, spare=0)
@@ -1351,6 +1360,10 @@ def main() -> None:
                 continue
             old_map = policy_map
             policy_map = new_map
+            observation_storage.set_pinning(any(
+                isinstance(model, MlagentsPolicy) and model.device.type == "cuda"
+                for model in policy_map.values()
+            ))
             # Replace, never accumulate: obsolete opponents and old learner
             # weights must be released after a successful model transition.
             resident_models = {
