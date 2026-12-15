@@ -1388,7 +1388,9 @@ def require_optimizer_attempt(output, result, trainer_config):
         if file_sha256(Path(bundle["path"])) != bundle["sha256"]:
             raise ValueError("original optimizer rollout receipts changed during learning")
     if "physical_inputs" in result:
-        if attempt.get("physical_result", {}).get("physical_inputs") != result["physical_inputs"]:
+        physical_result = attempt.get("physical_result")
+        if (not isinstance(physical_result, dict) or
+                any(result.get(key) != value for key, value in physical_result.items())):
             raise ValueError("native physical rollout inventory differs from its attempt")
         verify_physical_optimizer_inputs(output, result)
 

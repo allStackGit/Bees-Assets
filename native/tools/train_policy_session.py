@@ -677,6 +677,11 @@ def verify_round(directory, manifest_sha, checkpoint_sha, learner_slot,
                     for bundle in record.get("rollout_bundles", [])
                 ]):
             raise ValueError(f"completed optimizer belongs to another original attempt: {receipt_path}")
+        physical_result = attempt.get("physical_result")
+        if (physical_result is not None and
+                (not isinstance(physical_result, dict) or
+                 any(record.get(key) != value for key, value in physical_result.items()))):
+            raise ValueError(f"completed physical rollout differs from its attempt: {receipt_path}")
     metrics = record["learner_metrics"]
     verified_optimizer_group(record)
     if (metrics.get("next_checkpoint_sha256") != record["next_checkpoint_sha256"] or
