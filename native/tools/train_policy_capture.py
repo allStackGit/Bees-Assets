@@ -5,7 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 from itertools import chain, pairwise
 import json
@@ -71,6 +71,27 @@ def seed_native_learner_streams(torch, device, seed):
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
+
+
+@contextmanager
+def native_distributed_stage(torch, workers, name):
+    """Propagate local validation failures before peers enter the next stage."""
+    if workers == 1:
+        yield
+        return
+    failure = None
+    try:
+        yield
+    except Exception as error:
+        failure = error
+    reports = [None] * workers
+    message = None if failure is None else f"{type(failure).__name__}: {failure}"[:1000]
+    torch.distributed.all_gather_object(reports, message)
+    for rank, report in enumerate(reports):
+        if report is not None:
+            raise RuntimeError(
+                f"native learner {name} failed on rank {rank}: {report}"
+            ) from failure
 
 
 def clear_resident_learner():
@@ -1737,6 +1758,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
         NativeActionLogProbs,
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
+        NativeGroupObservationView,
         NativeGroupStatusView,
         NativePolicyAction,
         NativePocaTrajectory as Trajectory,
@@ -2268,66 +2290,64 @@ def main(argv=None):
     learner_execution = configure_poca_learner_optimizations(
         sync_cleanup=(device.type == "cuda"),
     )
-    trainer_config_bytes = args.config.read_bytes()
-    trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
-    trainer_document = yaml.safe_load(trainer_config_bytes.decode("utf-8"))
-    try:
-        native_settings = NativePocaSettings.from_document(trainer_document)
-    except (TypeError, ValueError) as error:
-        parser.error(f"invalid native v26 POCA configuration: {error}")
-    behavior_id = "BeesRL1v1?team=0"
-    native_optimizer_config = native_settings.optimizer_config
-    primary_path = args.manifest.resolve(strict=True)
-    direct_inputs = [(args.capture, args.journal, primary_path)] if args.capture else []
-    inputs = [
-        (capture, journal, manifest.resolve(strict=True))
-        for capture, journal, manifest in [*direct_inputs, *args.rollout]
-    ]
-    manifests = {}
-    for path in [primary_path, *(path for _, _, path in inputs)]:
-        if path not in manifests:
-            content = path.read_bytes()
-            manifests[path] = json.loads(content), hashlib.sha256(content).hexdigest()
-    primary_manifest, primary_manifest_sha = manifests[primary_path]
-    if args.refresh_opponent_slot is not None:
-        if (args.learner_slot is None or
-                args.refresh_opponent_slot == args.learner_slot or
-                not 0 <= args.refresh_opponent_slot < (1 << 32)):
-            parser.error("opponent refresh requires a distinct explicit uint32 learner and opponent slot")
-        candidates = [
-            item for item in primary_manifest.get("models", [])
-            if item.get("slot") == args.refresh_opponent_slot
+    with native_distributed_stage(torch, learner_workers, "configuration validation"):
+        trainer_config_bytes = args.config.read_bytes()
+        trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
+        trainer_document = yaml.safe_load(trainer_config_bytes.decode("utf-8"))
+        try:
+            native_settings = NativePocaSettings.from_document(trainer_document)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"invalid native v26 POCA configuration: {error}") from error
+        behavior_id = "BeesRL1v1?team=0"
+        native_optimizer_config = native_settings.optimizer_config
+        primary_path = args.manifest.resolve(strict=True)
+        direct_inputs = [(args.capture, args.journal, primary_path)] if args.capture else []
+        inputs = [
+            (capture, journal, manifest.resolve(strict=True))
+            for capture, journal, manifest in [*direct_inputs, *args.rollout]
         ]
-        if len(candidates) != 1 or candidates[0].get("backend") not in ("mlagents", "onnx"):
-            parser.error("refreshed opponent must be an existing native opponent slot")
-    resident = _RESIDENT_LEARNER
-    with args.checkpoint.open("rb") as source:
-        input_sha = stream_sha256(source)
-        reuse_resident = (
-            resident is not None and
-            resident["checkpoint_sha256"] == input_sha and
-            resident["trainer_config_sha256"] == trainer_config_sha and
-            resident["device"] == str(device) and
-            resident["torch_threads"] == args.torch_threads and
-            args.learner_gpus == 1 and args.learner_nodes == 1
-        )
-        if reuse_resident:
-            # The verified digest already matches the resident state. No
-            # checkpoint bytes are consumed after hashing in this path.
-            checkpoint = None
-        else:
-            source.seek(0)
-            checkpoint = torch.load(source, map_location="cpu", weights_only=True)
-            source.seek(0)
-            if stream_sha256(source) != input_sha:
-                raise ValueError("optimizer input checkpoint changed while loading")
-            input_finite = native_checkpoint_is_finite(checkpoint, torch)
-            if learner_workers > 1:
-                input_health = [None] * learner_workers
-                torch.distributed.all_gather_object(input_health, input_finite)
-                input_finite = all(input_health)
-            if not input_finite:
-                raise ValueError("native optimizer input checkpoint contains non-finite values")
+        manifests = {}
+        for path in [primary_path, *(path for _, _, path in inputs)]:
+            if path not in manifests:
+                content = path.read_bytes()
+                manifests[path] = json.loads(content), hashlib.sha256(content).hexdigest()
+        primary_manifest, primary_manifest_sha = manifests[primary_path]
+        if args.refresh_opponent_slot is not None:
+            if (args.learner_slot is None or
+                    args.refresh_opponent_slot == args.learner_slot or
+                    not 0 <= args.refresh_opponent_slot < (1 << 32)):
+                raise ValueError("opponent refresh requires a distinct explicit uint32 learner and opponent slot")
+            candidates = [
+                item for item in primary_manifest.get("models", [])
+                if item.get("slot") == args.refresh_opponent_slot
+            ]
+            if len(candidates) != 1 or candidates[0].get("backend") not in ("mlagents", "onnx"):
+                raise ValueError("refreshed opponent must be an existing native opponent slot")
+    with native_distributed_stage(torch, learner_workers, "checkpoint validation"):
+        resident = _RESIDENT_LEARNER
+        with args.checkpoint.open("rb") as source:
+            input_sha = stream_sha256(source)
+            reuse_resident = (
+                resident is not None and
+                resident["checkpoint_sha256"] == input_sha and
+                resident["trainer_config_sha256"] == trainer_config_sha and
+                resident["device"] == str(device) and
+                resident["torch_threads"] == args.torch_threads and
+                args.learner_gpus == 1 and args.learner_nodes == 1
+            )
+            if reuse_resident:
+                # The verified digest already matches the resident state. No
+                # checkpoint bytes are consumed after hashing in this path.
+                checkpoint = None
+            else:
+                source.seek(0)
+                checkpoint = torch.load(source, map_location="cpu", weights_only=True)
+                source.seek(0)
+                if stream_sha256(source) != input_sha:
+                    raise ValueError("optimizer input checkpoint changed while loading")
+                input_finite = native_checkpoint_is_finite(checkpoint, torch)
+                if not input_finite:
+                    raise ValueError("native optimizer input checkpoint contains non-finite values")
     if not reuse_resident:
         _RESIDENT_LEARNER = None
     # Key global sampling streams to the verified checkpoint so a retry is
@@ -2335,22 +2355,22 @@ def main(argv=None):
     # permutation stream. Policy.seed alone does not seed these globals.
     learner_seed = int(input_sha[:16], 16)
     seed_native_learner_streams(torch, device, learner_seed)
-    partitions = defaultdict(list)
-    input_pins = {}
-    for receipt, digest in bundles:
-        inputs.extend(
-            (capture, journal, primary_path)
-            for capture, journal in bundle_captures(
-                receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
-                partitions=partitions, pins=input_pins,
+    with native_distributed_stage(torch, learner_workers, "input receipts"):
+        partitions = defaultdict(list)
+        input_pins = {}
+        for receipt, digest in bundles:
+            inputs.extend(
+                (capture, journal, primary_path)
+                for capture, journal in bundle_captures(
+                    receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
+                    partitions=partitions, pins=input_pins,
+                )
             )
-        )
     # Trainer workspaces are machine-local, including on non-publishing
     # nodes. Only global rank zero owns the durable checkpoint/manifest.
-    if local_rank == 0:
-        args.output.mkdir()
-    if learner_workers > 1:
-        torch.distributed.barrier()
+    with native_distributed_stage(torch, learner_workers, "output preparation"):
+        if local_rank == 0:
+            args.output.mkdir()
     def policy_factory(seed, behavior_spec):
         return NativePocaPolicy(
             seed,
@@ -2364,31 +2384,32 @@ def main(argv=None):
     def optimizer_factory(policy):
         return NativePocaOptimizer(policy, native_optimizer_config)
 
-    if reuse_resident:
-        trainer = resident["trainer"]
-        trainer.begin_next_round()
-    else:
-        _RESIDENT_LEARNER = None
-        memory = native_settings.network_settings.memory
-        trainer = NativePocaRound(
-            max_steps=native_settings.max_steps,
-            hyperparameters=native_settings.hyperparameters,
-            sequence_length=None if memory is None else memory.sequence_length,
-            trajectory_chunk_size=native_settings.time_horizon,
-            seed=learner_seed,
-            update_policy=native_poca_update_policy,
-            optimizer_factory=optimizer_factory,
-            policy_factory=policy_factory,
-        )
-        trainer.load_checkpoint(NativeBeesBehaviorSpec(), checkpoint)
-    policy = trainer.policy
-    # Fresh construction initializes modules and consumes Torch RNG values.
-    # Resident reuse skips that construction. Begin ingestion with identical
-    # sampling streams in both cases for the same verified checkpoint.
-    seed_native_learner_streams(torch, device, learner_seed)
-    # The CPU checkpoint is needed only when initializing a fresh learner.
-    # Resident rounds already hold the verified checkpoint state in place.
-    del checkpoint
+    with native_distributed_stage(torch, learner_workers, "learner initialization"):
+        if reuse_resident:
+            trainer = resident["trainer"]
+            trainer.begin_next_round()
+        else:
+            _RESIDENT_LEARNER = None
+            memory = native_settings.network_settings.memory
+            trainer = NativePocaRound(
+                max_steps=native_settings.max_steps,
+                hyperparameters=native_settings.hyperparameters,
+                sequence_length=None if memory is None else memory.sequence_length,
+                trajectory_chunk_size=native_settings.time_horizon,
+                seed=learner_seed,
+                update_policy=native_poca_update_policy,
+                optimizer_factory=optimizer_factory,
+                policy_factory=policy_factory,
+            )
+            trainer.load_checkpoint(NativeBeesBehaviorSpec(), checkpoint)
+        policy = trainer.policy
+        # Fresh construction initializes modules and consumes Torch RNG values.
+        # Resident reuse skips that construction. Begin ingestion with identical
+        # sampling streams in both cases for the same verified checkpoint.
+        seed_native_learner_streams(torch, device, learner_seed)
+        # The CPU checkpoint is needed only when initializing a fresh learner.
+        # Resident rounds already hold the verified checkpoint state in place.
+        del checkpoint
     processing_started = time.perf_counter()
     processing_cpu_started = time.process_time()
     terminal_steps = 0
@@ -2471,128 +2492,130 @@ def main(argv=None):
             process_queued_trajectories()
             queued_trajectory_batch = current
 
-    with (
-        ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-trajectory-prepare") as trajectory_preparer,
-        NativeEpisodeIdentityIndex() as episode_keys,
-    ):
-        capture_stats = {}
-        reader_stats = {}
-        reader_timing = {"wall": 0.0, "cpu": 0.0}
-        action_mask_cache = OrderedDict()
-        capture_read_wall_seconds = 0.0
-        trajectory_ingest_wall_seconds = 0.0
-        capture_read_cpu_seconds = 0.0
-        trajectory_ingest_cpu_seconds = 0.0
-        consumed_input_digests = []
-        for capture, journal, path, digests in verified_training_inputs(
-            inputs, input_pins, 4 if learner_workers == 1 else 1,
+    with native_distributed_stage(torch, learner_workers, "experience ingestion"):
+        with (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-trajectory-prepare") as trajectory_preparer,
+            NativeEpisodeIdentityIndex() as episode_keys,
         ):
-            consumed_input_digests.append((*digests, manifests[path][1]))
-            manifest, manifest_sha = manifests[path]
-            source = completed_rollouts(
-                capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
-                stats=reader_stats,
-            )
-            # The reader decodes at most one episode ahead. Learner state and
-            # trajectory assembly remain on this thread.
-            with prefetched_native_rollouts(source, reader_timing) as rollouts:
-                for rollout in rollouts:
-                    ingest_started = time.perf_counter()
-                    ingest_cpu_started = time.thread_time()
-                    # Dynamic Queen/reinforcement cohorts carry an additional
-                    # per-agent start clock, but both paths have the same first
-                    # seven required episode fields.
-                    key = rollout[0]
-                    if not episode_keys.add(key):
-                        parser.error("the same completed episode was supplied more than once")
-                    trajectory = None
-                    for trajectory in trajectories(
-                        (rollout,), native_settings.time_horizon, behavior_id,
-                        capture_stats, action_mask_cache,
-                    ):
-                        trajectory_experiences = trajectory.step_count
-                        if not trajectory_experiences:
-                            # Preserve stock handling for bookkeeping-only
-                            # trajectories and keep their ordering relative to batches.
-                            flush_pending_trajectories()
-                            process_queued_trajectories()
-                            trainer.record_trajectory(trajectory)
-                            terminal_steps += int(trajectory.done_reached)
-                            continue
-                        if (
-                            pending_trajectories
-                            and pending_experiences + trajectory_experiences
-                            > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+            capture_stats = {}
+            reader_stats = {}
+            reader_timing = {"wall": 0.0, "cpu": 0.0}
+            action_mask_cache = OrderedDict()
+            capture_read_wall_seconds = 0.0
+            trajectory_ingest_wall_seconds = 0.0
+            capture_read_cpu_seconds = 0.0
+            trajectory_ingest_cpu_seconds = 0.0
+            consumed_input_digests = []
+            for capture, journal, path, digests in verified_training_inputs(
+                inputs, input_pins, 4 if learner_workers == 1 else 1,
+            ):
+                consumed_input_digests.append((*digests, manifests[path][1]))
+                manifest, manifest_sha = manifests[path]
+                source = completed_rollouts(
+                    capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
+                    stats=reader_stats,
+                )
+                # The reader decodes at most one episode ahead. Learner state and
+                # trajectory assembly remain on this thread.
+                with prefetched_native_rollouts(source, reader_timing) as rollouts:
+                    for rollout in rollouts:
+                        ingest_started = time.perf_counter()
+                        ingest_cpu_started = time.thread_time()
+                        # Dynamic Queen/reinforcement cohorts carry an additional
+                        # per-agent start clock, but both paths have the same first
+                        # seven required episode fields.
+                        key = rollout[0]
+                        if not episode_keys.add(key):
+                            raise ValueError("the same completed episode was supplied more than once")
+                        trajectory = None
+                        for trajectory in trajectories(
+                            (rollout,), native_settings.time_horizon, behavior_id,
+                            capture_stats, action_mask_cache,
                         ):
-                            flush_pending_trajectories()
-                        pending_trajectories.append(trajectory)
-                        pending_experiences += trajectory_experiences
-                        if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
-                            flush_pending_trajectories()
-                    trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
-                    trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
-                    # Pending trajectories retain the rows they need. Release the
-                    # decoded episode before consuming the next prefetched one.
-                    del rollout, trajectory
-        ingest_started = time.perf_counter()
-        ingest_cpu_started = time.thread_time()
-        flush_pending_trajectories()
-        process_queued_trajectories()
-        trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
-        trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
-    if capture_stats.keys() & reader_stats.keys():
-        raise RuntimeError("native reader and trajectory statistics overlap")
-    capture_stats.update(reader_stats)
-    capture_read_wall_seconds = reader_timing["wall"]
-    capture_read_cpu_seconds = reader_timing["cpu"]
-    opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
-    mission_learner_decisions = capture_stats.get(
-        "native_capture_mission_learner_decisions", 0,
-    )
-    # Mission flags and durable physical terminal records must reconcile
-    # exactly. This also catches a goal accidentally encoded in a plain
-    # elimination battle, even without a parent collector summary.
-    verified_goal_rows = capture_stats.get(
-        "native_mission_learner_decision_rows_validated", 0,
-    )
-    verified_kinds = capture_stats.get("native_mission_learner_decisions_by_kind", {})
-    if (verified_goal_rows != mission_learner_decisions or
-            sum(verified_kinds.values()) != verified_goal_rows):
-        raise ValueError(
-            "native learner objective features disagree with durable "
-            "per-episode mission identities"
+                            trajectory_experiences = trajectory.step_count
+                            if not trajectory_experiences:
+                                # Preserve stock handling for bookkeeping-only
+                                # trajectories and keep their ordering relative to batches.
+                                flush_pending_trajectories()
+                                process_queued_trajectories()
+                                trainer.record_trajectory(trajectory)
+                                terminal_steps += int(trajectory.done_reached)
+                                continue
+                            if (
+                                pending_trajectories
+                                and pending_experiences + trajectory_experiences
+                                > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                            ):
+                                flush_pending_trajectories()
+                            pending_trajectories.append(trajectory)
+                            pending_experiences += trajectory_experiences
+                            if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                                flush_pending_trajectories()
+                        trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
+                        trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
+                        # Pending trajectories retain the rows they need. Release the
+                        # decoded episode before consuming the next prefetched one.
+                        del rollout, trajectory
+            ingest_started = time.perf_counter()
+            ingest_cpu_started = time.thread_time()
+            flush_pending_trajectories()
+            process_queued_trajectories()
+            trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
+            trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
+        if capture_stats.keys() & reader_stats.keys():
+            raise RuntimeError("native reader and trajectory statistics overlap")
+        capture_stats.update(reader_stats)
+        capture_read_wall_seconds = reader_timing["wall"]
+        capture_read_cpu_seconds = reader_timing["cpu"]
+        opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
+        mission_learner_decisions = capture_stats.get(
+            "native_capture_mission_learner_decisions", 0,
         )
-    steps = trainer.update_buffer.num_experiences
-    if steps < native_hyperparameters.batch_size:
-        parser.error("capture contains fewer observed intervals than one optimizer minibatch")
-    numerical_environment = native_learner_numerical_environment(torch, device)
-    global_input_sha = None
-    if args.learner_nodes > 1:
-        # Across machines paths and local filesystem metadata differ. Agree
-        # on exact source bytes rather than merely equal step counts before
-        # any gradient reduction or Adam update. The scan is one-time per
-        # round, never part of an optimizer minibatch.
-        source_identity = {
-            "learner_runtime_sha256": learner_source_sha,
-            "numerical_environment": numerical_environment,
-            "checkpoint": input_sha,
-            "manifest": primary_manifest_sha,
-            "trainer": file_sha256(args.config),
-            "optimizer_group_id": args.learner_group_id,
-            "learner_nodes": args.learner_nodes,
-            "gpus_per_node": args.learner_gpus,
-            "collective_backend": torch.distributed.get_backend(),
-            "learner_slot": args.learner_slot,
-            # A self-play opponent promotion is a group-level training
-            # decision. Different node flags must not share gradient work
-            # and then publish diverging manifests under one Hub bundle.
-            "refresh_opponent_slot": args.refresh_opponent_slot,
-            "captures": consumed_input_digests,
-        }
-        own_source_sha = hashlib.sha256(
-            json.dumps(source_identity, sort_keys=True,
-                       separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        # Mission flags and durable physical terminal records must reconcile
+        # exactly. This also catches a goal accidentally encoded in a plain
+        # elimination battle, even without a parent collector summary.
+        verified_goal_rows = capture_stats.get(
+            "native_mission_learner_decision_rows_validated", 0,
+        )
+        verified_kinds = capture_stats.get("native_mission_learner_decisions_by_kind", {})
+        if (verified_goal_rows != mission_learner_decisions or
+                sum(verified_kinds.values()) != verified_goal_rows):
+            raise ValueError(
+                "native learner objective features disagree with durable "
+                "per-episode mission identities"
+            )
+        steps = trainer.update_buffer.num_experiences
+        if steps < native_settings.hyperparameters.batch_size:
+            raise ValueError("capture contains fewer observed intervals than one optimizer minibatch")
+    with native_distributed_stage(torch, learner_workers, "input identity preparation"):
+        numerical_environment = native_learner_numerical_environment(torch, device)
+        global_input_sha = None
+        if args.learner_nodes > 1:
+            # Across machines paths and local filesystem metadata differ. Agree
+            # on exact source bytes rather than merely equal step counts before
+            # any gradient reduction or Adam update. The scan is one-time per
+            # round, never part of an optimizer minibatch.
+            source_identity = {
+                "learner_runtime_sha256": learner_source_sha,
+                "numerical_environment": numerical_environment,
+                "checkpoint": input_sha,
+                "manifest": primary_manifest_sha,
+                "trainer": file_sha256(args.config),
+                "optimizer_group_id": args.learner_group_id,
+                "learner_nodes": args.learner_nodes,
+                "gpus_per_node": args.learner_gpus,
+                "collective_backend": torch.distributed.get_backend(),
+                "learner_slot": args.learner_slot,
+                # A self-play opponent promotion is a group-level training
+                # decision. Different node flags must not share gradient work
+                # and then publish diverging manifests under one Hub bundle.
+                "refresh_opponent_slot": args.refresh_opponent_slot,
+                "captures": consumed_input_digests,
+            }
+            own_source_sha = hashlib.sha256(
+                json.dumps(source_identity, sort_keys=True,
+                           separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
         sources = [None] * learner_workers
         torch.distributed.all_gather_object(sources, own_source_sha)
         if len(set(sources)) != 1:
@@ -2620,16 +2643,17 @@ def main(argv=None):
         )
     processing_wall_seconds = time.perf_counter() - processing_started
     processing_cpu_seconds = time.process_time() - processing_cpu_started
-    controller_returns = trainer.cumulative_returns_since_policy_update
-    if not controller_returns.all_finite:
-        raise ValueError("native learner produced a non-finite environment return")
-    controller_return_count = controller_returns.count
-    controller_return_mean = controller_returns.mean
-    controller_return_min = controller_returns.minimum
-    controller_return_max = controller_returns.maximum
-    group_returns = trainer.group_returns_since_policy_update
-    if not group_returns.all_finite:
-        raise ValueError("native learner produced a non-finite group return")
+    with native_distributed_stage(torch, learner_workers, "return validation"):
+        controller_returns = trainer.cumulative_returns_since_policy_update
+        if not controller_returns.all_finite:
+            raise ValueError("native learner produced a non-finite environment return")
+        controller_return_count = controller_returns.count
+        controller_return_mean = controller_returns.mean
+        controller_return_min = controller_returns.minimum
+        controller_return_max = controller_returns.maximum
+        group_returns = trainer.group_returns_since_policy_update
+        if not group_returns.all_finite:
+            raise ValueError("native learner produced a non-finite group return")
     with OptimizerResourceSampler(torch, device) as resources:
         update_started = time.perf_counter()
         update_cpu_started = time.process_time()
@@ -2744,23 +2768,17 @@ def main(argv=None):
     # Bundle receipts pin the artifact digests, not only their own JSON.
     # Files may change while an update runs on a different worker; refuse
     # to publish learned weights if any input no longer matches its pin.
-    with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
-          if learner_workers == 1 else nullcontext(None)) as verifier:
-        for receipt, digest in bundles:
-            for _ in bundle_captures(
-                receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
-                verifier=verifier,
-            ):
-                pass
-    # Every rank checks its installed source before any output is published.
-    # Gather the decision so a changed source on one node cannot strand peers.
-    source_unchanged = learner_runtime_sha256() == learner_source_sha
-    if learner_workers > 1:
-        source_checks = [None] * learner_workers
-        torch.distributed.all_gather_object(source_checks, source_unchanged)
-        source_unchanged = all(source_checks)
-    if not source_unchanged:
-        raise ValueError("native learner implementation changed during the update")
+    with native_distributed_stage(torch, learner_workers, "publication validation"):
+        with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
+              if learner_workers == 1 else nullcontext(None)) as verifier:
+            for receipt, digest in bundles:
+                for _ in bundle_captures(
+                    receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
+                    verifier=verifier,
+                ):
+                    pass
+        if learner_runtime_sha256() != learner_source_sha:
+            raise ValueError("native learner implementation changed during the update")
     modules = trainer.checkpoint_modules()
     if learner_workers == 1 and not native_checkpoint_is_finite(
         {name: module.state_dict() for name, module in modules.items()}, torch,
