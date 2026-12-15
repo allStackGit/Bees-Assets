@@ -515,7 +515,6 @@ class NativePocaRound:
         import numpy as np
         from bees_native_poca_optimizer import (
             NativePocaExtrinsicRewardProvider,
-            native_poca_lambda_return,
             native_poca_lambda_return_inplace,
         )
 
@@ -578,18 +577,17 @@ class NativePocaRound:
             baseline = float32_field_view(baseline_field)
             if baseline is None:
                 baseline = np.asarray(baseline_field, dtype=np.float32)
-            values = float32_field_view(values_field)
-            if values is None:
-                values = np.asarray(values_field, dtype=np.float32)
             returns_field = trajectory_buffer[(RewardPrefix.RETURNS, name)]
             if values_field is returns_field:
                 raise RuntimeError(
                     "native POCA rollout values and computed returns "
                     "must be distinct fields"
                 )
-            returns_field.extend(values)
-            returns = float32_field_view(returns_field)
-            if returns is not None:
+            values_view = float32_field_view(values_field)
+            if values_view is None:
+                # Materializing the list-backed rollout field already gives
+                # returns an independent writable array; reuse that allocation.
+                returns = np.asarray(values_field, dtype=np.float32)
                 returns = native_poca_lambda_return_inplace(
                     local_rewards,
                     returns,
@@ -597,15 +595,25 @@ class NativePocaRound:
                     self.lambd,
                     value_next[name],
                 )
+                returns_field.set(returns)
             else:
-                returns = native_poca_lambda_return(
+                # Borrowed native storage holds the clipped-loss predictions,
+                # so copy those rows into the distinct returns field first.
+                returns_field.extend(values_view)
+                returns_view = float32_field_view(returns_field)
+                if returns_view is None:
+                    returns = np.asarray(returns_field, dtype=np.float32)
+                else:
+                    returns = returns_view
+                returns = native_poca_lambda_return_inplace(
                     local_rewards,
-                    values,
+                    returns,
                     reward_signal.gamma,
                     self.lambd,
                     value_next[name],
                 )
-                returns_field.set(returns)
+                if returns_view is None:
+                    returns_field.set(returns)
             advantage_field = trajectory_buffer[(RewardPrefix.ADVANTAGE, name)]
             set_difference = getattr(advantage_field, "set_difference", None)
             if callable(set_difference):
