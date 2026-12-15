@@ -1301,15 +1301,15 @@ class SegmentedCompactObservationPool(CompactObservationPool):
                     if pending[slot] is not None:
                         pending[slot].synchronize()
                         pending[slot] = None
-                    storage = staging[slot]
-                    if storage is None or len(storage)<hi-lo:
+                    host_slab = staging[slot]
+                    if host_slab is None or len(host_slab)<hi-lo:
                         try:
-                            storage = torch.empty((max(hi-lo,min(slab_blocks,len(positions)-lo)),BLOCK),dtype=torch.float32,
-                                                  device="cpu",pin_memory=stream is not None)
+                            host_slab = torch.empty((max(hi-lo,min(slab_blocks,len(positions)-lo)),BLOCK),dtype=torch.float32,
+                                                    device="cpu",pin_memory=stream is not None)
                         except RuntimeError:
-                            storage = torch.empty((max(hi-lo,min(slab_blocks,len(positions)-lo)),BLOCK),dtype=torch.float32,device="cpu")
-                        staging[slot] = storage
-                    slab = storage[:hi-lo]
+                            host_slab = torch.empty((max(hi-lo,min(slab_blocks,len(positions)-lo)),BLOCK),dtype=torch.float32,device="cpu")
+                        staging[slot] = host_slab
+                    slab = host_slab[:hi-lo]
                     gather(first,last,slab.numpy())
                     asynchronous = stream is not None and slab.is_pinned()
                     values[lo:hi].copy_(slab,non_blocking=asynchronous)
