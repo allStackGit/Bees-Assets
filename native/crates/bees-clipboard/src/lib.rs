@@ -3,17 +3,53 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-/// Initialize Xlib threading before the client opens its first window.
 #[cfg(target_os = "linux")]
 static XLIB_THREADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "linux")]
+type XErrorHandler = unsafe extern "C" fn(
+    *mut x11_dl::xlib::Display, *mut x11_dl::xlib::XErrorEvent,
+) -> std::ffi::c_int;
+#[cfg(target_os = "linux")]
+static PREVIOUS_X_ERROR_HANDLER: std::sync::OnceLock<Option<XErrorHandler>> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+thread_local! {
+    static CLIPBOARD_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn clipboard_x_error(
+    display: *mut x11_dl::xlib::Display, error: *mut x11_dl::xlib::XErrorEvent,
+) -> std::ffi::c_int {
+    // A requestor can disappear between SelectionRequest and our reply.
+    // Ignore only BadWindow from clipboard property writes or replies on
+    // the owner thread. Forward all other errors to the prior handler.
+    if CLIPBOARD_OWNER.try_with(|owner| owner.get()).unwrap_or(false) && !error.is_null() {
+        // SAFETY: Xlib supplies a valid error event to its error handler.
+        let event = unsafe { &*error };
+        if event.error_code == 3 && matches!(event.request_code, 18 | 25) { return 0; }
+    }
+    if let Some(Some(previous)) = PREVIOUS_X_ERROR_HANDLER.get() {
+        // SAFETY: Forward the original Xlib callback arguments unchanged.
+        return unsafe { previous(display, error) };
+    }
+    0
+}
+
+/// Initialize Xlib threading before the client opens its first window.
 #[cfg(target_os = "linux")]
 pub fn initialize() {
     XLIB_THREADED.get_or_init(|| x11_dl::xlib::Xlib::open().is_ok_and(|x| {
         // SAFETY: Called at client startup before any other Xlib operation.
         let initialized = unsafe { (x.XInitThreads)() != 0 };
         // Keep the library loaded so its threading state survives until exit.
-        if initialized { std::mem::forget(x); }
+        if initialized {
+            // SAFETY: Install before any client windows are opened. Other
+            // threads' errors continue to use the previous handler.
+            let previous = unsafe { (x.XSetErrorHandler)(Some(clipboard_x_error)) };
+            let _ = PREVIOUS_X_ERROR_HANDLER.set(previous);
+            std::mem::forget(x);
+        }
         initialized
     }));
 }
@@ -188,6 +224,7 @@ pub fn write_text(text: &str) -> bool {
             use std::ptr;
             use x11_dl::xlib;
             let Ok(x) = xlib::Xlib::open() else { let _ = ready.send(false); return; };
+            CLIPBOARD_OWNER.with(|owner| owner.set(true));
             // SAFETY: This thread exclusively owns its display and window.
             // All X events and property data are handled before closing them.
             unsafe {
