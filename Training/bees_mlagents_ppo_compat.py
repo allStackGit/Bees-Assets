@@ -3281,6 +3281,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import (
         ExtrinsicRewardProvider,
     )
+    from bees_native_poca_optimizer import NativePocaExtrinsicRewardProvider
 
     policy = optimizer.policy
     if (
@@ -3288,7 +3289,10 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         or len(policy.behavior_spec.observation_specs) != 1
         or not _is_bees_action_spec(policy.behavior_spec.action_spec)
         or any(
-            not isinstance(provider, ExtrinsicRewardProvider)
+            not isinstance(
+                provider,
+                (ExtrinsicRewardProvider, NativePocaExtrinsicRewardProvider),
+            )
             for provider in optimizer.reward_signals.values()
         )
     ):
