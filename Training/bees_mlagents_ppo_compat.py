@@ -5414,43 +5414,80 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
 
     def finish(table,records,packed,selections):
         backing,presence,flags,movement,faction,weapons = packed
+        # The physical backing already spans this upload. Select its
+        # logical row metadata once for the cohort, then retain only views
+        # per trajectory. No repeated registration, hashing or per-column
+        # advanced-index allocations inside the trajectory loop.
+        selections = tuple(selections)
+        if not records:
+            return
+        lengths = np.asarray([len(rows) for rows in selections],dtype=np.int64)
+        focal_counts = np.asarray([buffers[index].num_experiences
+                                   for index,_,_ in records],dtype=np.int64)
+        if (len(selections)!=len(records) or (focal_counts<=0).any()
+                or (lengths<focal_counts).any()
+                or any(len(rows)!=n for (_,rows,_),n in zip(records,lengths))):
+            raise RuntimeError("Incomplete compact cohort row selection.")
+        ends = np.empty(len(lengths)+1,dtype=np.int64)
+        ends[0] = 0
+        np.cumsum(lengths,out=ends[1:])
+        starts = ends[:-1]
+        # Copy once so the logical IDs cannot keep a sealed wire manifest
+        # alive independently of the physical observation backing.
+        selected = np.concatenate(selections,dtype=np.int32)
+        cohort = SegmentedCompactObservationPool(
+            [backing],np.zeros(len(selected),dtype=np.int32),selected,
+            backing.offsets[selected+1]-backing.offsets[selected])
+        masks = {name:mask[selected] for name,mask in presence.items()}
+        cohort_weapons = None if weapons is None else weapons.subset(selected)
+        wire_ids = wire_observation_identities(
+            table,np.concatenate([rows for _,rows,_ in records]))
+        focal_ends = np.empty(len(focal_counts)+1,dtype=np.int64)
+        focal_ends[0] = 0
+        np.cumsum(focal_counts,out=focal_ends[1:])
+        focal_selection = (selected if focal_ends[-1]==len(selected) else
+                           np.concatenate([selected[lo:lo+n]
+                                           for lo,n in zip(starts,focal_counts)]))
+        cohort_movement,cohort_faction = movement[focal_selection],faction[focal_selection]
+
+        def slot_limits(mask):
+            # One segmented reduction for all trajectories. The old
+            # per-trajectory rule selects the last occupied slot plus one
+            # (at least one), including inactive slots between occupants.
+            occupied = np.logical_or.reduceat(mask,starts,axis=0)
+            slots = np.arange(1,mask.shape[1]+1,dtype=np.int32)
+            return np.maximum(1,np.max(np.where(occupied,slots,0),axis=1,initial=0))
+
+        limits = {name:slot_limits(mask) for name,mask in masks.items()
+                  if name!="parent"}
+        limits["entity_weapons"] = slot_limits(flags[selected])
+        normalize = bool(policy.network_settings.normalize)
         fallback_lookup = None
-        for (index,rows,lookups),selected in zip(records,selections):
-            n = buffers[index].num_experiences
-            # Wire row IDs may be views into a sealed upload frame. The
-            # retained packed view must own its narrow row indices too.
-            selected = np.array(selected,dtype=np.int32,copy=True)
-            pool = SegmentedCompactObservationPool(
-                [backing],np.zeros(len(selected),dtype=np.int32),selected,
-                backing.offsets[selected+1]-backing.offsets[selected])
-            masks = {name:mask[selected] for name,mask in presence.items()}
-            limits = {}
-            for name,mask in masks.items():
-                if name!="parent":
-                    occupied = np.flatnonzero(mask.any(axis=0))
-                    limits[name] = int(occupied[-1])+1 if len(occupied) else 1
-            occupied = np.flatnonzero(flags[selected].any(axis=0))
-            limits["entity_weapons"] = int(occupied[-1])+1 if len(occupied) else 1
-            if weapons is not None:
-                part_weapons = weapons.subset(selected)
+        for j,(index,_,lookups) in enumerate(records):
+            lo,hi = int(ends[j]),int(ends[j+1])
+            n = int(focal_counts[j])
+            pool = cohort.slice_rows(lo,hi)
+            local_masks = {name:mask[lo:hi] for name,mask in masks.items()}
+            if cohort_weapons is not None:
+                part_weapons = cohort_weapons.subset(slice(lo,hi))
                 part_weapons.keys = weapons.keys
                 part_weapons.shared_keys = True
             else:
-                # A complete upload may exceed the bounded weapon sort
-                # even when its individual trajectories would fit. Retain
-                # their existing reuse optimization without repacking rows.
+                # The upload may exceed the weapon sort budget although
+                # an individual trajectory fits. Preserve that fallback.
                 if fallback_lookup is None:
                     fallback_lookup = backing.cpu_lookup(workspace=workspace)
-                part_weapons = WeaponSetIndex.build([(backing,selected)],masks,
+                part_weapons = WeaponSetIndex.build([(backing,selected[lo:hi])],local_masks,
                     max_bytes=min(bound,32*1024**2),retain_keys=True,
                     compact_lookup=fallback_lookup)
+            first,last = int(focal_ends[j]),int(focal_ends[j+1])
             result[index] = {
                 "pool":pool,"rows":n,"groups":(lookups if lookups.flags.owndata
-                                                else lookups.copy()),"limits":limits,
-                "presence":masks,"weapons":part_weapons,
-                "movement":movement[selected[:n]],"faction":faction[selected[:n]],
-                "normalize_focal":bool(policy.network_settings.normalize),
-                "wire_identities":wire_observation_identities(table,rows),
+                                                else lookups.copy()),
+                "limits":{name:int(values[j]) for name,values in limits.items()},
+                "presence":local_masks,"weapons":part_weapons,
+                "movement":cohort_movement[first:last],"faction":cohort_faction[first:last],
+                "normalize_focal":normalize,"wire_identities":wire_ids[lo:hi],
                 "fingerprints":None}
 
     for table,records in grouped.items():
