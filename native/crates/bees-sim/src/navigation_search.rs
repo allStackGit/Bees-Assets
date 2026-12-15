@@ -174,16 +174,15 @@ impl NavigationSearch {
         else { return Ok(None) };
         self.smooth(&mut regular, dynamic, hard, preferred);
         let egress_point_count = egress.as_ref().map_or(0, |x| x.len().saturating_sub(1));
-        let mut indexes = if let Some(mut egress) = egress {
+        let indexes = if let Some(mut egress) = egress {
             // The first normal route index is the final egress index.
             egress.extend_from_slice(&regular[1..]);
             egress
         } else { regular };
-        if !indexes.is_empty() { indexes.remove(0); }
 
         Ok(Some(NavigationPath {
             start, end, egress_point_count,
-            points: indexes.iter().map(|&index| {
+            points: indexes.iter().skip(1).map(|&index| {
                 let (x, y) = self.coords(index);
                 self.grid.cell_center(x, y)
             }).collect(),
