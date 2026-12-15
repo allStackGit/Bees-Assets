@@ -320,6 +320,16 @@ class NativePocaPreallocatedField:
     def __len__(self):
         return self._length
 
+    def bind_empty_numeric_storage(self, rows):
+        """Use a caller-owned scalar slice for this empty field's lifetime."""
+        import numpy as np
+
+        if (self._length or not isinstance(rows, np.ndarray) or rows.ndim != 1 or
+                rows.dtype.kind not in "biuf" or not rows.flags.c_contiguous or
+                not rows.flags.writeable or len(rows) != self._capacity):
+            raise ValueError("native POCA borrowed storage must match the empty field")
+        self._rows = rows
+
     def __iter__(self):
         return iter(self._rows[:self._length])
 

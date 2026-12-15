@@ -878,13 +878,16 @@ def native_poca_prepare_return_batch(trainer, trajectories, buffers, values, bas
                 if (trajectory.all_group_dones_reached and trajectory.done_reached and
                         not trajectory.interrupted):
                     bootstrap[index] = 0
-        reward_rows = []
+        # Fuse directly into one contiguous batch allocation. Each trajectory
+        # retains its own slice for ordered completion and update ingestion.
+        rewards = np.empty(sum(lengths), dtype=np.float32)
         totals = []
-        for buffer in buffers:
+        offset = 0
+        for buffer, length in zip(buffers, lengths):
             field = buffer[(RewardPrefix.REWARDS, name)]
+            field.bind_empty_numeric_storage(rewards[offset:offset + length])
             totals.append(signal.evaluate_into(buffer, field))
-            reward_rows.append(native_poca_array(field, dtype=np.float32))
-        rewards = np.concatenate(reward_rows)
+            offset += length
         if not np.isfinite(rewards).all() or not np.isfinite(totals).all():
             raise ValueError(f"native POCA fused rewards overflowed for {name!r}")
         returns = native_poca_batched_lambda_returns(
