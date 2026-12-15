@@ -389,7 +389,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             expected = previous[1] if same_episode else 0
             tick = row["tick"]
             if (type(row["event_sequence"]) is not int or row["event_sequence"] != expected or
-                    type(tick) is not int or tick < 0 or
+                    type(tick) is not int or not 0 <= tick < (1 << 64) or
                     (same_episode and tick < previous[2])):
                 raise ValueError("missing, repeated, or out-of-order world notification")
             world_sequences[world] = (revision, expected + 1, tick)
