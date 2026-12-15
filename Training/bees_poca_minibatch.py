@@ -1,5 +1,6 @@
 """Native POCA minibatch selection, tensor ownership and device transfer."""
 
+import math
 import sys
 import time
 
@@ -8,9 +9,17 @@ from bees_poca_group_cache import (
     _PocaPackedGroupObs, _PocaPackedGroupPosition, _PocaRaggedGroupObs,
     _poca_group_obs_cache_nbytes,
     _poca_group_obs_uses_dedup, _select_poca_ragged_group_obs,
+    _poca_build_observation_dedup_plan, _poca_expand_prepared_group_obs,
+    _poca_group_obs_placeholders, _poca_select_group_prepare_source,
+    _poca_shared_focal_canonical_rows, _poca_shared_focal_dedup_plan,
+    _poca_transfer_prepared_group_obs_compact,
+)
+from bees_poca_tensor_cache import (
+    _poca_current_obs_slot_limits, _poca_build_packed_entity_plan,
 )
 from bees_poca_runtime_state import (
     _POCA_TIMING_STATE, _poca_record_timing, poca_learner_optimization_options,
+    _poca_available_ram_bytes, _poca_rank_ram_headroom_bytes,
 )
 
 def _poca_tensor_cache_nbytes(value) -> int:
@@ -770,3 +779,351 @@ def _promote_poca_update_tensor_cache(cache):
         "shared-device-focal" if shared_focal_on_device else "cpu-resident"
     )
     return promoted, result
+
+
+POCA_CPU_PREPARE_RESERVED_LOGICAL_CPUS = 2
+POCA_CPU_PREPARE_MAX_IN_FLIGHT = 8
+
+
+class _PocaCpuMinibatchPreparer:
+    """Prepare CPU minibatches and stage one ordered device copy ahead."""
+
+    def __init__(self, cache, batch_size=None):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Semaphore
+        from bees_native_policy_contract import default_device
+        import torch
+
+        self.cache = cache
+        self.device = default_device()
+        self.timing_enabled = getattr(_POCA_TIMING_STATE, "cuda_events", None) is not None
+        self.full_minibatch = bool(
+            cache is not None
+            and str(cache.get("storage", "cpu")) == "cpu"
+        )
+        self.group_source = (
+            cache
+            if self.full_minibatch
+            else (
+                cache.get("_cpu_group_source")
+                if cache is not None
+                else None
+            )
+        )
+        # Respect the process affinity and any visible cgroup CPU quota.
+        from bees_cpu_budget import process_cpu_capacity
+        self.effective_cpus = process_cpu_capacity()
+        self.torch_threads = max(1, int(torch.get_num_threads()))
+        self.cpu_budget = min(self.effective_cpus, self.torch_threads)
+        self.workers = max(
+            1,
+            self.cpu_budget - POCA_CPU_PREPARE_RESERVED_LOGICAL_CPUS,
+        )
+        self.enabled = bool(
+            cache is not None
+            and self.group_source is not None
+            and _poca_cpu_group_prepare_requested(cache)
+            and self.device.type == "cuda"
+            and torch.cuda.is_available()
+        )
+        self.shared_focal_rows = (
+            _poca_shared_focal_canonical_rows(self.group_source)
+            if self.enabled else None
+        )
+        if self.enabled:
+            # Selection, deduplication and pinning can temporarily coexist.
+            # Estimate from full-width observations and reserve headroom for
+            # the other learner ranks and the active optimizer minibatch.
+            available = _poca_available_ram_bytes()
+            depth_limit = 1
+            if available is not None and batch_size is not None:
+                row_bytes = sum(
+                    math.prod(tensor.shape[1:]) * tensor.element_size()
+                    for tensor in self.group_source["current_obs"]
+                )
+                counts = self.group_source["groupmate_counts"]
+                max_groupmates = int(counts.max()) if len(counts) else 0
+                estimated_bytes = max(
+                    1, batch_size * row_bytes * (1 + max_groupmates) * 4,
+                )
+                headroom = _poca_rank_ram_headroom_bytes(available)
+                depth_limit = max(1, headroom // (4 * estimated_bytes))
+            self.workers = min(
+                self.workers, POCA_CPU_PREPARE_MAX_IN_FLIGHT, depth_limit,
+            )
+        self.executor = (
+            ThreadPoolExecutor(
+                max_workers=self.workers,
+                thread_name_prefix="bees-poca-cpu-prepare",
+            )
+            if self.enabled
+            else None
+        )
+        # CPU preparation may run several batches ahead. Limit device copies
+        # to one unconsumed batch and submit them in the learner's order.
+        self.transfer_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-transfer")
+            if self.enabled else None
+        )
+        self.transfer_slot = Semaphore(1)
+        self.stopping = Event()
+        self.depth = self.workers if self.enabled else 0
+        self.transfer_stream = (
+            torch.cuda.Stream(device=self.device) if self.enabled else None
+        )
+        if self.transfer_stream is not None:
+            # The resident cache may have just been promoted on the learner
+            # stream. All subsequent transfers only read that cache.
+            self.transfer_stream.wait_stream(torch.cuda.current_stream(self.device))
+
+    def submit(self, indices):
+        if self.stopping.is_set():
+            raise RuntimeError("native POCA minibatch preparer is closed")
+        if not self.enabled:
+            return None
+        import numpy as np
+
+        copied = np.asarray(indices, dtype=np.int64).copy()
+        prepared = self.executor.submit(self._prepare, copied)
+        return self.transfer_executor.submit(self._enqueue_transfer, prepared)
+
+    def _prepare(self, indices):
+        import torch
+
+        # CUDA's current device is thread-local. Pinning on a worker must use
+        # this learner rank's device rather than implicitly initializing GPU 0.
+        with torch.cuda.device(self.device):
+            return self._prepare_cpu(indices)
+
+    def _prepare_cpu(self, indices):
+        import torch
+
+        started = time.perf_counter()
+        observation_source = _poca_select_group_prepare_source(
+            self.group_source,
+            indices,
+            pin_current=self.full_minibatch,
+        )
+        selection_seconds = time.perf_counter() - started
+        dedup_started = time.perf_counter()
+        resident_focal = bool(
+            not self.full_minibatch
+            and self.shared_focal_rows is not None
+            and len(self.cache["current_obs"]) == 1
+            and self.cache["current_obs"][0].device.type == "cuda"
+            and self.cache["current_obs"][0].shape == self.group_source["current_obs"][0].shape
+        )
+        dedup_plan = (
+            _poca_shared_focal_dedup_plan(
+                self.group_source, self.shared_focal_rows, indices,
+                include_focal_indices=resident_focal,
+                pin_unique=True,
+            )
+            if self.shared_focal_rows is not None
+            else _poca_build_observation_dedup_plan(observation_source, pin_unique=True)
+        )
+        dedup_seconds = time.perf_counter() - dedup_started
+        packing_started = time.perf_counter()
+        selected_slot_limits = (
+            _poca_current_obs_slot_limits(
+                observation_source["current_obs"]
+            )
+            if self.cache.get(
+                "factorized_group_obs",
+                False,
+            )
+            else None
+        )
+        effective_slot_limits = (
+            selected_slot_limits
+            if selected_slot_limits is not None
+            else self.cache.get("slot_limits", {})
+        )
+        packed_entity_plan = _poca_build_packed_entity_plan(
+            observation_source["current_obs"],
+            effective_slot_limits,
+        )
+        if dedup_plan is not None:
+            dedup_plan["packed_entity_plan"] = (
+                _poca_build_packed_entity_plan(
+                    dedup_plan["unique_obs"],
+                    effective_slot_limits,
+                )
+            )
+            if resident_focal:
+                # The CPU rows were needed for the packing plan. The
+                # consumer now gathers values from the resident cache.
+                del dedup_plan["unique_obs"]
+        if self.full_minibatch:
+            selected = _select_poca_update_tensor_cache(
+                self.cache,
+                indices,
+                device_override=torch.device("cpu"),
+                non_blocking=False,
+                pin_cpu_output=True,
+                groupmate_obs_override=[],
+                current_obs_override=observation_source["current_obs"],
+            )
+            selected["prepared_groupmate_obs"] = (
+                observation_source["prepared_groupmate_obs"]
+            )
+            selected["observation_dedup"] = dedup_plan
+            selected["packed_entity_plan"] = packed_entity_plan
+            if selected_slot_limits is not None:
+                selected["slot_limits"] = selected_slot_limits
+        else:
+            selected = {
+                "prepared_groupmate_obs": (
+                    observation_source["prepared_groupmate_obs"]
+                ),
+                "observation_dedup": dedup_plan,
+                "packed_entity_plan": packed_entity_plan,
+                "slot_limits": selected_slot_limits,
+            }
+        packing_seconds = time.perf_counter() - packing_started
+        pin_started = time.perf_counter()
+        selected = _poca_pin_selected_minibatch(selected)
+        pin_seconds = time.perf_counter() - pin_started
+        return selected, time.perf_counter() - started, (
+            selection_seconds, dedup_seconds, packing_seconds, pin_seconds,
+        )
+
+    def _enqueue_transfer(self, prepared):
+        import torch
+
+        selected, preparation_seconds, stage_seconds = prepared.result()
+        self.transfer_slot.acquire()
+        if self.stopping.is_set():
+            self.transfer_slot.release()
+            return None
+        plan = selected.get("observation_dedup") or {}
+        dedup_counts = (int(plan.get("input_rows", 0)), int(plan.get("unique_rows", 0)))
+        # Enqueue the transfer as soon as preparation finishes. The learner
+        # can keep running its previous minibatch while this copy is in flight.
+        transfer_started = time.perf_counter()
+        try:
+            with torch.cuda.stream(self.transfer_stream):
+                start = torch.cuda.Event(enable_timing=True) if self.timing_enabled else None
+                end = torch.cuda.Event(enable_timing=self.timing_enabled)
+                if start is not None:
+                    start.record()
+                selected = self._transfer(selected)
+                end.record()
+        except BaseException:
+            self.transfer_slot.release()
+            raise
+        return (
+            selected, end, dedup_counts,
+            ("cpu_prepare_transfer", start, end),
+            time.perf_counter() - transfer_started,
+            preparation_seconds,
+            stage_seconds,
+        )
+
+    def consume(self, future):
+        if future is None:
+            return None
+        wait_started = time.perf_counter()
+        (selected, ready, dedup_counts, marker, transfer_seconds,
+         prepare_seconds, stage_seconds) = future.result()
+        self.transfer_slot.release()
+        _POCA_TIMING_STATE.dedup_input_rows += dedup_counts[0]
+        _POCA_TIMING_STATE.dedup_unique_rows += dedup_counts[1]
+        events = getattr(_POCA_TIMING_STATE, "cuda_events", None)
+        if events is not None and marker[1] is not None:
+            events.append(marker)
+        _poca_record_timing("cpu_prepare_transfer_submit", transfer_seconds)
+        _poca_record_timing(
+            "cpu_prepare_wait",
+            time.perf_counter() - wait_started,
+        )
+        _poca_record_timing("cpu_prepare_work", prepare_seconds)
+        for name, seconds in zip(
+            ("select", "dedup", "packing", "pin"), stage_seconds
+        ):
+            _poca_record_timing(f"cpu_prepare_{name}", seconds)
+
+        import torch
+
+        # Wait only for the transfer submitted by this minibatch's worker.
+        consumer = torch.cuda.current_stream(self.device)
+        consumer.wait_event(ready)
+
+        def record_consumer(tensor):
+            if tensor.device.type == "cuda":
+                tensor.record_stream(consumer)
+            return tensor
+
+        from bees_poca_minibatch import _poca_transform_selected_minibatch
+        return _poca_transform_selected_minibatch(selected, record_consumer)
+
+    def _transfer(self, selected):
+        plan = selected.get("observation_dedup")
+        if plan is not None and "focal_indices" in plan:
+            focal_indices = plan.pop("focal_indices").to(
+                device=self.cache["current_obs"][0].device, non_blocking=True,
+            )
+            plan["unique_obs"] = [self.cache["current_obs"][0].index_select(0, focal_indices)]
+        # Resolve the validity-only surface before moving tensors. A successful
+        # dedup plan owns the critic's exact observation values; copying the
+        # prepared full-width rows too only consumes transfer time and VRAM.
+        prepared_group = selected.pop(
+            "prepared_groupmate_obs",
+            None,
+        )
+        placeholders = (
+            _poca_group_obs_placeholders(
+                prepared_group,
+                self.device,
+                selected.get("observation_dedup"),
+            )
+            if not self.cache.get("factorized_group_obs", False)
+            else None
+        )
+        selected = _poca_move_selected_minibatch(
+            selected,
+            self.device,
+        )
+        if prepared_group is not None:
+            if self.cache.get(
+                "factorized_group_obs",
+                False,
+            ):
+                selected["groupmate_obs"] = (
+                    _poca_transfer_prepared_group_obs_compact(
+                        prepared_group,
+                        self.device,
+                    )
+                )
+            else:
+                selected["groupmate_obs"] = (
+                    placeholders
+                    if placeholders is not None
+                    else _poca_expand_prepared_group_obs(
+                        prepared_group,
+                        self.device,
+                    )
+                )
+        return selected
+
+    def close(self):
+        if self.stopping.is_set():
+            return
+        self.stopping.set()
+        self.transfer_slot.release()
+        try:
+            if self.executor is not None:
+                self.executor.shutdown(wait=True)
+                self.executor = None
+        finally:
+            try:
+                if self.transfer_executor is not None:
+                    self.transfer_executor.shutdown(wait=True)
+                    self.transfer_executor = None
+                    # Finish queued copies before releasing their source cache.
+                    self.transfer_stream.synchronize()
+            finally:
+                self.transfer_stream = None
+                self.cache = None
+                self.group_source = None
+                self.shared_focal_rows = None

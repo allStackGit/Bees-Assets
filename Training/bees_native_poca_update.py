@@ -20,7 +20,7 @@ from bees_native_poca_optimizer import (
 )
 from bees_poca_group_cache import _PocaPackedGroupObs
 from bees_poca_minibatch import (
-    _PocaMinibatchPrefetcher, _poca_release_cached_update_buffer_fields,
+    _PocaMinibatchPrefetcher, _PocaCpuMinibatchPreparer, _poca_release_cached_update_buffer_fields,
     _promote_poca_update_tensor_cache,
 )
 from bees_native_policy_contract import BEES_OBSERVATION_SIZE
@@ -51,7 +51,6 @@ from bees_poca_profiling import (
 from bees_mlagents_ppo_compat import (
     _POCA_GROUP_BATCH_STATE,
     _POLICY_DIMENSION_MASK_STATE,
-    _PocaCpuMinibatchPreparer,
     _build_bees_policy_dimension_mask,
     _poca_cuda_graph_minibatch_eligible,
     _poca_full_cuda_graph_update,

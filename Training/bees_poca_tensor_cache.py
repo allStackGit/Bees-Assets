@@ -594,3 +594,281 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         "reusable_source_fields": tuple(reusable_source_fields),
         "storage": "cpu",
     }
+
+
+def _poca_current_obs_slot_limits(current_obs):
+    """Find exact occupied structured prefixes in selected focal observations."""
+
+    import numpy as np
+    from bees_native_structure import (
+        ALLY_COUNT,
+        ALLY_SIZE,
+        ALLY_START,
+        BEES_OBSERVATION_SIZE,
+        COLLISION_COUNT,
+        COLLISION_SIZE,
+        COLLISION_START,
+        ENEMY_COUNT,
+        ENEMY_SIZE,
+        ENEMY_START,
+        ENTITY_BASE_SIZE,
+        ENTITY_WEAPON_COUNT,
+        MAP_OBJECT_COUNT,
+        MAP_OBJECT_SIZE,
+        MAP_OBJECT_START,
+        MINING_COUNT,
+        MINING_SIZE,
+        MINING_START,
+        OBSERVED_WEAPON_SIZE,
+        PARENT_SIZE,
+        PARENT_START,
+    )
+
+    if len(current_obs) != 1:
+        return None
+    tensor = current_obs[0]
+    if (
+        tensor.device.type != "cpu"
+        or tensor.ndim != 2
+        or int(tensor.shape[1]) != BEES_OBSERVATION_SIZE
+        or int(tensor.shape[0]) <= 0
+    ):
+        return None
+
+    values = np.asarray(
+        tensor.detach().numpy(),
+        dtype=np.float32,
+    )
+    families = {
+        "allies": (ALLY_START, ALLY_COUNT, ALLY_SIZE),
+        "enemies": (ENEMY_START, ENEMY_COUNT, ENEMY_SIZE),
+        "mining": (MINING_START, MINING_COUNT, MINING_SIZE),
+        "map_objects": (
+            MAP_OBJECT_START,
+            MAP_OBJECT_COUNT,
+            MAP_OBJECT_SIZE,
+        ),
+        "collisions": (
+            COLLISION_START,
+            COLLISION_COUNT,
+            COLLISION_SIZE,
+        ),
+    }
+    limits = {}
+    for name, (start, count, width) in families.items():
+        presence = values[
+            :,
+            np.asarray(
+                [
+                    start + slot * width
+                    for slot in range(count)
+                ],
+                dtype=np.int64,
+            ),
+        ]
+        occupied = np.any(
+            np.isfinite(presence) & (presence > 0.0),
+            axis=0,
+        )
+        indices = np.flatnonzero(occupied)
+        limits[name] = max(
+            1,
+            min(
+                count,
+                int(indices[-1]) + 1
+                if indices.size
+                else 1,
+            ),
+        )
+
+    entity_weapon_highest = 0
+    entity_families = (
+        (PARENT_START, 1, PARENT_SIZE),
+        (ALLY_START, limits["allies"], ALLY_SIZE),
+        (ENEMY_START, limits["enemies"], ENEMY_SIZE),
+    )
+    for weapon_index in range(ENTITY_WEAPON_COUNT):
+        indices = []
+        for start, count, width in entity_families:
+            indices.extend(
+                start
+                + slot * width
+                + ENTITY_BASE_SIZE
+                + weapon_index * OBSERVED_WEAPON_SIZE
+                for slot in range(count)
+            )
+        if indices:
+            presence = values[
+                :,
+                np.asarray(indices, dtype=np.int64),
+            ]
+            if np.any(
+                np.isfinite(presence)
+                & (presence > 0.0)
+            ):
+                entity_weapon_highest = weapon_index + 1
+    limits["entity_weapons"] = max(
+        1,
+        min(
+            ENTITY_WEAPON_COUNT,
+            entity_weapon_highest,
+        ),
+    )
+    return limits
+
+
+def _poca_build_packed_entity_plan(current_obs, slot_limits):
+    """Build exact occupied-slot indices on CPU for structured training."""
+
+    import numpy as np
+    import torch
+    from bees_native_structure import (
+        ALLY_COUNT,
+        ALLY_SIZE,
+        ALLY_START,
+        BEES_OBSERVATION_SIZE,
+        COLLISION_COUNT,
+        COLLISION_SIZE,
+        COLLISION_START,
+        ENEMY_COUNT,
+        ENEMY_SIZE,
+        ENEMY_START,
+        FACTION_INDEX,
+        ENTITY_BASE_SIZE,
+        PARENT_SIZE,
+        PARENT_START,
+        MAP_OBJECT_COUNT,
+        MAP_OBJECT_SIZE,
+        MAP_OBJECT_START,
+        MINING_COUNT,
+        MINING_SIZE,
+        MINING_START,
+    )
+
+    if len(current_obs) != 1:
+        return None
+    tensor = current_obs[0]
+    if (
+        tensor.device.type != "cpu"
+        or tensor.ndim != 2
+        or int(tensor.shape[1]) != BEES_OBSERVATION_SIZE
+    ):
+        return None
+
+    values = np.asarray(tensor.detach().numpy(), dtype=np.float32)
+    batch_size = int(values.shape[0])
+    families = {
+        "allies": (ALLY_START, ALLY_COUNT, ALLY_SIZE),
+        "enemies": (ENEMY_START, ENEMY_COUNT, ENEMY_SIZE),
+        "mining": (MINING_START, MINING_COUNT, MINING_SIZE),
+        "map_objects": (
+            MAP_OBJECT_START,
+            MAP_OBJECT_COUNT,
+            MAP_OBJECT_SIZE,
+        ),
+        "collisions": (
+            COLLISION_START,
+            COLLISION_COUNT,
+            COLLISION_SIZE,
+        ),
+    }
+    faction = values[:, FACTION_INDEX]
+    bee_weight = np.clip(
+        (faction + 1.0) * 0.5,
+        0.0,
+        1.0,
+    )
+    scope_rows = {
+        "full": np.arange(batch_size, dtype=np.int64),
+        "bee": np.flatnonzero(bee_weight >= 1.0).astype(
+            np.int64,
+            copy=False,
+        ),
+        "human": np.flatnonzero(bee_weight <= 0.0).astype(
+            np.int64,
+            copy=False,
+        ),
+        "mixed": np.flatnonzero(
+            (bee_weight > 0.0) & (bee_weight < 1.0)
+        ).astype(np.int64, copy=False),
+    }
+
+    plan = {scope: {} for scope in scope_rows}
+    for name, (start, full_count, width) in families.items():
+        slot_count = max(
+            1,
+            min(
+                int(full_count),
+                int(slot_limits.get(name, full_count)),
+            ),
+        )
+        family = values[
+            :,
+            start : start + full_count * width,
+        ].reshape(batch_size, full_count, width)
+        for scope, rows in scope_rows.items():
+            scoped_family = family[
+                rows,
+                :slot_count,
+                :,
+            ]
+            presence = scoped_family[:, :, 0].reshape(-1)
+            active = np.flatnonzero(
+                np.isfinite(presence)
+                & (presence > 0.0)
+            ).astype(np.int64, copy=False)
+            plan[scope][name] = {
+                "batch_size": int(rows.size),
+                "slot_count": slot_count,
+                "active": torch.from_numpy(active.copy()),
+            }
+    # Weapon sets contain observer-independent raw semantic features. Intern their
+    # exact float32 bits in the same parent/ally/enemy order used by the encoder.
+    for scope, rows in scope_rows.items():
+        parent = values[rows, PARENT_START : PARENT_START + PARENT_SIZE]
+        parent_active = np.flatnonzero(parent[:, 0] > 0.0)
+        plan[scope]["parent"] = {
+            "batch_size": int(rows.size),
+            "slot_count": 1,
+            "active": torch.from_numpy(
+                parent_active.astype(np.int64, copy=False)
+            ),
+        }
+        parts = [parent[parent_active, ENTITY_BASE_SIZE:]]
+        for name in ("allies", "enemies"):
+            start, full_count, width = families[name]
+            entry = plan[scope][name]
+            family = values[rows, start : start + full_count * width].reshape(
+                int(rows.size), full_count, width
+            )[:, :entry["slot_count"], :].reshape(-1, width)
+            parts.append(
+                family[entry["active"].numpy(), ENTITY_BASE_SIZE:ENEMY_SIZE]
+            )
+        weapon_sets = np.ascontiguousarray(np.concatenate(parts, axis=0))
+        input_rows = int(weapon_sets.shape[0])
+        if input_rows == 0:
+            continue
+        keys = weapon_sets.view(
+            np.dtype((np.void, weapon_sets.shape[1] * 4))
+        ).reshape(-1)
+        _, first, inverse = np.unique(
+            keys, return_index=True, return_inverse=True
+        )
+        if int(first.size) * 2 <= input_rows:
+            plan[scope]["entity_weapon_sets"] = {
+                "input_rows": input_rows,
+                "unique": torch.from_numpy(
+                    first.astype(np.int64, copy=False)
+                ),
+                "inverse": torch.from_numpy(
+                    inverse.astype(np.int64, copy=False)
+                ),
+                "active": torch.from_numpy(
+                    np.flatnonzero(
+                        weapon_sets[first].reshape(
+                            int(first.size), -1, 5
+                        )[:, :, 0].reshape(-1) > 0.0
+                    ).astype(np.int64, copy=False)
+                ),
+            }
+    return plan
