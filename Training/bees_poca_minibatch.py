@@ -251,61 +251,56 @@ def _select_poca_update_tensor_cache(
 
 
 def _poca_transform_selected_minibatch(value, tensor_transform):
-    """Apply one tensor transform while preserving AgentAction/container shape."""
+    """Transform each tensor once while preserving minibatch container shapes."""
 
     import torch
     from bees_native_poca_optimizer import NativePocaAction
 
-    if isinstance(value, torch.Tensor):
-        return tensor_transform(value)
-    if isinstance(value, _PocaPreparedGroupObs):
-        fields = []
-        for field in value.fields:
-            positions = []
-            for position in field:
-                if position is None:
-                    positions.append(None)
-                else:
-                    positions.append(
-                        _PocaPreparedGroupPosition(
-                            position.valid_rows,
-                            tensor_transform(position.values),
-                        )
-                    )
-            fields.append(tuple(positions))
-        return _PocaPreparedGroupObs(fields, value.batch_size)
     # Legacy actions can only exist after their module has been imported.
-    # Native minibatches must work with the standalone learner dependencies.
     legacy_actions = sys.modules.get("mlagents.trainers.torch_entities.agent_action")
     legacy_action_type = getattr(legacy_actions, "AgentAction", ())
-    if isinstance(value, NativePocaAction) or isinstance(value, legacy_action_type):
-        continuous = (
-            None
-            if value.continuous_tensor is None
-            else tensor_transform(value.continuous_tensor)
-        )
-        discrete = (
-            None
-            if value.discrete_list is None
-            else [tensor_transform(item) for item in value.discrete_list]
-        )
-        return type(value)(continuous, discrete)
-    if isinstance(value, dict):
-        return {
-            key: _poca_transform_selected_minibatch(child, tensor_transform)
-            for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            _poca_transform_selected_minibatch(child, tensor_transform)
-            for child in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            _poca_transform_selected_minibatch(child, tensor_transform)
-            for child in value
-        )
-    return value
+    transformed = {}
+
+    def visit(item):
+        if isinstance(item, torch.Tensor):
+            identity = id(item)
+            if identity not in transformed:
+                transformed[identity] = tensor_transform(item)
+            return transformed[identity]
+        if isinstance(item, _PocaPreparedGroupObs):
+            fields = [
+                tuple(
+                    None if position is None else _PocaPreparedGroupPosition(
+                        position.valid_rows, visit(position.values),
+                    )
+                    for position in field
+                )
+                for field in item.fields
+            ]
+            return _PocaPreparedGroupObs(fields, item.batch_size)
+        if isinstance(item, NativePocaAction) or isinstance(item, legacy_action_type):
+            continuous = (
+                None if item.continuous_tensor is None else visit(item.continuous_tensor)
+            )
+            discrete = (
+                None if item.discrete_list is None else [visit(v) for v in item.discrete_list]
+            )
+            return type(item)(continuous, discrete)
+        if isinstance(item, dict):
+            return {key: visit(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        if isinstance(item, tuple):
+            return tuple(visit(child) for child in item)
+        return item
+
+    try:
+        return visit(value)
+    finally:
+        # Break the recursive closure's cycle and release temporary tensor
+        # references immediately, including on failed transfers.
+        transformed.clear()
+        visit = None
 
 
 def _poca_pin_selected_minibatch(cached):

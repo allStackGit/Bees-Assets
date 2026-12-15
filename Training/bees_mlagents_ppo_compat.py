@@ -3736,6 +3736,13 @@ class _PocaCpuMinibatchPreparer:
             else None
         )
         self.depth = self.workers if self.enabled else 0
+        self.transfer_stream = (
+            torch.cuda.Stream(device=self.device) if self.enabled else None
+        )
+        if self.transfer_stream is not None:
+            # The resident cache may have just been promoted on the learner
+            # stream. All subsequent transfers only read that cache.
+            self.transfer_stream.wait_stream(torch.cuda.current_stream(self.device))
 
     def submit(self, indices):
         if not self.enabled:
@@ -3855,6 +3862,27 @@ class _PocaCpuMinibatchPreparer:
         ):
             _poca_record_timing(f"cpu_prepare_{name}", seconds)
 
+        import torch
+
+        # Submit transfers independently of the learner's queued kernels.
+        # The consumer waits only for this minibatch's transfer event.
+        stream = self.transfer_stream
+        consumer = torch.cuda.current_stream(self.device)
+        with torch.cuda.stream(stream):
+            selected = self._transfer(selected)
+            ready = torch.cuda.Event()
+            ready.record(stream)
+        consumer.wait_event(ready)
+
+        def record_consumer(tensor):
+            if tensor.device.type == "cuda":
+                tensor.record_stream(consumer)
+            return tensor
+
+        from bees_poca_minibatch import _poca_transform_selected_minibatch
+        return _poca_transform_selected_minibatch(selected, record_consumer)
+
+    def _transfer(self, selected):
         plan = selected.get("observation_dedup")
         if plan is not None and "focal_indices" in plan:
             focal_indices = plan.pop("focal_indices").to(
