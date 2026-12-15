@@ -150,6 +150,28 @@ class NativePocaField(list):
     def reset_field(self):
         self.clear()
 
+    def copy_rows_to(self, destination):
+        """Copy numeric rows into the learner's existing dense allocation."""
+        import numpy as np
+
+        if (not isinstance(destination, np.ndarray) or destination.ndim == 0 or
+                destination.shape[0] != len(self)):
+            raise ValueError("native POCA row destination has the wrong length")
+        if not self:
+            return
+        try:
+            np.stack(self, axis=0, out=destination, casting="unsafe")
+            return
+        except (TypeError, ValueError):
+            # Validate rows individually when stack cannot use the destination
+            # or when the installed NumPy does not support its out argument.
+            pass
+        for index, row in enumerate(self):
+            values = np.asarray(row, dtype=destination.dtype)
+            if values.shape != destination.shape[1:]:
+                raise ValueError(f"invalid native POCA row shape at {index}")
+            destination[index] = values
+
     def to_ndarray(self):
         import numpy as np
 
@@ -920,6 +942,10 @@ class NativePocaSegmentedField:
             )
             if rows is not None and rows.shape == (len(field), *row_shape):
                 destination[row_index:end] = rows
+                row_index = end
+                continue
+            if isinstance(field, NativePocaField):
+                field.copy_rows_to(destination[row_index:end])
                 row_index = end
                 continue
             if (isinstance(field, NativePocaPreallocatedField) and
