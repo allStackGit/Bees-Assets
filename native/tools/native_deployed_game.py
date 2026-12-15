@@ -221,7 +221,9 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     checkpoint = Path(policy["learner_checkpoint"])
-    native_manifest = document(Path(policy["manifest"]))
+    manifest_bytes, native_manifest = document_snapshot(Path(policy["manifest"]))
+    if hashlib.sha256(manifest_bytes).hexdigest() != policy["manifest_sha256"]:
+        raise ValueError("champion policy manifest changed during gameplay publication")
     selected = native_manifest["models"][0]
     if len(native_manifest["models"]) != 1 or selected["slot"] != 0:
         raise ValueError("champion deployment must contain one policy")
@@ -230,16 +232,6 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
         "manifest": "manifest.json",
     })
     assets = freeze_playable_physics(playable)
-    # A source run can reference mutable filenames. Include the complete
-    # ordered physical binding, so a new map cannot reuse a prior version.
-    physical_identity = hashlib.sha256(json.dumps(
-        [source_digest, [level["scene"] for level in playable["levels"]],
-         playable.get("collision_matrix"), playable.get("stage_palette")],
-        separators=(",", ":"),
-    ).encode("utf-8")).hexdigest()
-    version = output / f"{record['deployment_id']}-{physical_identity[:24]}"
-    manifest_path = version / "manifest.json"
-    playable["model_manifest"] = str(manifest_path)
     routes = set()
     for level in playable["levels"]:
         slots = level.get("model_slots")
@@ -252,6 +244,16 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
         {**selected, "slot": slot, "path": str(checkpoint)} for slot in sorted(routes)
     ]
     playable["host_recovery_checkpoint"] = None
+    # Bind the publication to every resolved gameplay and policy input.
+    # Identical source JSON can resolve differently after a deployment or
+    # worker installation moves, even when its physical assets are unchanged.
+    publication_identity = hashlib.sha256(json.dumps(
+        [source_digest, playable, native_manifest], sort_keys=True,
+        separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    version = output / f"{record['deployment_id']}-{publication_identity[:24]}"
+    manifest_path = version / "manifest.json"
+    playable["model_manifest"] = str(manifest_path)
     config_path = version / "run.json"
     publish_playable_version(version, native_manifest, playable, assets)
     if file_sha256(run_path) != source_digest:
