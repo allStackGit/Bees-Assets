@@ -5,7 +5,7 @@ def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next
     """Apply the preserved POCA lambda-return recurrence to one signal."""
     import numpy as np
 
-    returns = np.zeros_like(rewards)
+    returns = np.empty_like(rewards)
     returns[-1] = rewards[-1] + gamma * value_next
     for index in reversed(range(rewards.size - 1)):
         returns[index] = (
