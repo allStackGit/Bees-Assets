@@ -50,8 +50,12 @@ impl TextCursor {
         if control && window.is_key_pressed(Key::A, KeyRepeat::No) {
             self.anchor = Some(0);
             self.position = value.len();
-        } else if !control {
-            for ch in typed.chars() {
+        } else {
+            let pasted = if control && window.is_key_pressed(Key::V, KeyRepeat::No) {
+                bees_clipboard::read_text()
+            } else { None };
+            let input = if control { pasted.as_deref().unwrap_or("") } else { typed };
+            for ch in input.chars().filter(|ch| !ch.is_control()) {
                 let selected = self.selection();
                 if value.len() - selected.len() + ch.len_utf8() <= limit {
                     self.replace_selection(value, ch.encode_utf8(&mut [0; 4]));

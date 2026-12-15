@@ -220,9 +220,9 @@ fn connection_form(
         } else if show_error {
             "Enter host:port and either both TLS server files or neither."
         } else if joining {
-            "Tab fields   Ctrl+A select all   Arrows change role   Enter connect"
+            "Tab fields   Ctrl+A select   Ctrl+V paste   Arrows change role   Enter connect"
         } else {
-            "Tab fields   Ctrl+A select all   Enter continue   Esc return"
+            "Tab fields   Ctrl+A select   Ctrl+V paste   Enter continue   Esc return"
         };
         text::draw_centered(&mut pixels, WIDTH, footer_top, footer, 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;

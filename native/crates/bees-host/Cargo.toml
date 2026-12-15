@@ -7,7 +7,7 @@ publish = false
 [features]
 default = []
 # The headless build never links a window system. Linux uses X11.
-client = ["dep:minifb", "dep:rodio"]
+client = ["dep:minifb", "dep:rodio", "dep:bees-clipboard"]
 
 # OS-backed adapters shared by the rendered client and headless worker.
 # Neither gameplay nor the HiveMind protocol crate depends on the host.
@@ -18,6 +18,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 bees-gameplay = { path = "../bees-gameplay" }
 bees-sim = { path = "../bees-sim" }
 bees-private-permissions = { path = "../bees-private-permissions" }
+bees-clipboard = { path = "../bees-clipboard", optional = true }
 
 # Zero-copy byte views for little-endian contiguous v26 model rows.
 bytemuck = "1"

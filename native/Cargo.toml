@@ -4,6 +4,7 @@ members = [
     "crates/bees-hivemind",
     "crates/bees-gameplay",
     "crates/bees-private-permissions",
+    "crates/bees-clipboard",
     "crates/bees-host",
 ]
 resolver = "2"
