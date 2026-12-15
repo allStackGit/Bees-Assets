@@ -7069,7 +7069,9 @@ def _poca_finish_preview_cpu(worker, ready):
     if ready.done():
         return
     if worker.cancelled():
-        ready.cancel()
+        # This manually published milestone has no executor to notify waiters
+        # after cancellation. Publish the absence of a cache as a result.
+        ready.set_result(None)
     else:
         error = worker.exception()
         if error is None:
