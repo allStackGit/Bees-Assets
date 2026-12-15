@@ -33,7 +33,7 @@ from native_mission_contract import (
     level_has_goal, verified_policy_observations, combined_policy_observations,
 )
 from native_training_artifacts import (
-    file_sha256, check_learner, sync_directory, normalized_python_source_sha256,
+    file_sha256, native_file_digests, check_learner, sync_directory, normalized_python_source_sha256,
     read_pinned_rollout_list,
     native_source_contract_sha256,
     verified_source_scene_cache, combined_source_scene_cache,
@@ -1277,8 +1277,9 @@ def optimizer_attempt_identity(args, trainer_config, result):
            if "learner_runtime_sha256" in result else {}),
         "rollout_receipts": [
             [item["sha256"], Path(item["path"]).parent.name]
-            for item in result["rollout_bundles"]
+            for item in result.get("rollout_bundles", [])
         ],
+        **({"physical_result": dict(result)} if "physical_inputs" in result else {}),
         "collection_orders_sha256": result.get("collection_orders_sha256"),
         "device": args.device,
         "learner_gpus": args.learner_gpus,
@@ -1290,6 +1291,33 @@ def optimizer_attempt_identity(args, trainer_config, result):
         "refresh_opponent_slot": args.refresh_opponent_slot,
         "torch_threads": args.torch_threads,
     }
+
+
+def verify_physical_optimizer_inputs(output, result):
+    """Verify the exact local capture and configuration files owned by a round."""
+    root = output.resolve(strict=True)
+    inputs = result.get("physical_inputs")
+    if not isinstance(inputs, list) or not inputs:
+        raise ValueError("native optimizer has no pinned physical rollout inputs")
+    paths = {}
+    for item in inputs:
+        if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
+            raise ValueError("invalid native physical rollout input")
+        path = Path(item["path"])
+        if (not path.is_absolute() or path.resolve(strict=True) != path or
+                not path.is_relative_to(root) or not path.is_file() or path in paths):
+            raise ValueError("native physical rollout input changed")
+        paths[path] = item["sha256"]
+    shards = result.get("rollout_shards") or [result]
+    required = {Path(result["run_config"])}
+    for shard in shards:
+        required.update(Path(shard[key]) for key in ("capture", "journal"))
+        if "run_config" in shard:
+            required.add(Path(shard["run_config"]))
+    if not required <= paths.keys():
+        raise ValueError("native physical rollout input inventory is incomplete")
+    if native_file_digests(paths) != paths:
+        raise ValueError("native physical rollout input changed")
 
 
 def prepare_optimizer_attempt(args, output, trainer_config, result):
@@ -1359,6 +1387,10 @@ def require_optimizer_attempt(output, result, trainer_config):
     for bundle in result.get("rollout_bundles", []):
         if file_sha256(Path(bundle["path"])) != bundle["sha256"]:
             raise ValueError("original optimizer rollout receipts changed during learning")
+    if "physical_inputs" in result:
+        if attempt.get("physical_result", {}).get("physical_inputs") != result["physical_inputs"]:
+            raise ValueError("native physical rollout inventory differs from its attempt")
+        verify_physical_optimizer_inputs(output, result)
 
 
 def optimize(args, output, python, manifest, checkpoint, trainer_config, result, rollout_args):
@@ -1950,6 +1982,23 @@ def main() -> None:
             require_optimizer_attempt(output, record, trainer_config)
             release_completed_round(args, output, trainer_config, record)
             return
+    if args.resume_optimizer and "rollout_bundles" not in run_document:
+        attempt_path = output / "optimizer-attempt.json"
+        if attempt_path.is_symlink() or not attempt_path.is_file():
+            raise ValueError("no immutable physical optimizer attempt to finalize")
+        attempt = load_unique_json(attempt_path.read_text(encoding="utf-8"))
+        saved = attempt.get("physical_result") if isinstance(attempt, dict) else None
+        if (not isinstance(saved, dict) or
+                any(saved.get(key) != value for key, value in result.items()) or
+                "optimizer_attempt_sha256" in saved):
+            raise ValueError("physical optimizer attempt belongs to a different round")
+        verify_physical_optimizer_inputs(output, saved)
+        result = saved
+        prepare_optimizer_attempt(args, output, trainer_config, result)
+        # Recovery only validates and publishes committed outputs. No process
+        # is launched and the captured experience is never collected again.
+        optimize(args, output, sys.executable, manifest, checkpoint, trainer_config, result, [])
+        return
     if "rollout_bundles" in run_document:
         if (args.rollout_workers is not None or args.physics_workers is not None or
                 rollout_gpus is not None or args.rollout_gpu_mask is not None or
@@ -2348,6 +2397,15 @@ def main() -> None:
              "capture": shard["policy_capture"], "journal": shard["notifications"]}
             for shard, path in shards
         ]
+    physical_files = dict.fromkeys(
+        path for shard, run_config in shards
+        for path in (run_config, Path(shard["policy_capture"]), Path(shard["notifications"]))
+    )
+    result["physical_inputs"] = [
+        {"path": str(path), "sha256": digest}
+        for path, digest in native_file_digests(physical_files).items()
+    ]
+    prepare_optimizer_attempt(args, output, trainer_config, result)
     optimize(args, output, config["python"], manifest, checkpoint, trainer_config, result, rollout_args)
 
 
