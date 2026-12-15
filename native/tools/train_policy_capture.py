@@ -46,6 +46,16 @@ from native_mission_contract import (
 # while executing the previously imported implementation.
 _LOADED_LEARNER_SOURCE_SHA = learner_runtime_sha256()
 _RESIDENT_LEARNER = None
+MAX_LEARNER_DOCUMENT_BYTES = 16 * 1024 * 1024
+
+
+def read_learner_document(path):
+    """Read bounded configuration bytes once for parsing and identity."""
+    with Path(path).open("rb") as stream:
+        content = stream.read(MAX_LEARNER_DOCUMENT_BYTES + 1)
+    if not content or len(content) > MAX_LEARNER_DOCUMENT_BYTES:
+        raise ValueError(f"native learner document is empty or oversized: {path}")
+    return content
 _TORCH_THREAD_COUNT = None
 _TORCH_THREAD_CONFIGURATION_SET = False
 
@@ -2225,7 +2235,9 @@ def main(argv=None):
         sync_cleanup=(device.type == "cuda"),
     )
     with native_distributed_stage(torch, learner_workers, "configuration validation"):
-        trainer_config_bytes = args.config.read_bytes()
+        from native_distributed_collection import load_unique_json
+
+        trainer_config_bytes = read_learner_document(args.config)
         trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
         trainer_document = yaml.safe_load(trainer_config_bytes.decode("utf-8"))
         try:
@@ -2243,8 +2255,11 @@ def main(argv=None):
         manifests = {}
         for path in [primary_path, *(path for _, _, path in inputs)]:
             if path not in manifests:
-                content = path.read_bytes()
-                manifests[path] = json.loads(content), hashlib.sha256(content).hexdigest()
+                content = read_learner_document(path)
+                document = load_unique_json(content.decode("utf-8"))
+                if not isinstance(document, dict):
+                    raise ValueError(f"native learner manifest must be an object: {path}")
+                manifests[path] = document, hashlib.sha256(content).hexdigest()
         primary_manifest, primary_manifest_sha = manifests[primary_path]
         if args.refresh_opponent_slot is not None:
             if (args.learner_slot is None or
@@ -2563,7 +2578,7 @@ def main(argv=None):
                 "numerical_environment": numerical_environment,
                 "checkpoint": input_sha,
                 "manifest": primary_manifest_sha,
-                "trainer": file_sha256(args.config),
+                "trainer": trainer_config_sha,
                 "optimizer_group_id": args.learner_group_id,
                 "learner_nodes": args.learner_nodes,
                 "gpus_per_node": args.learner_gpus,
@@ -2733,6 +2748,14 @@ def main(argv=None):
     # Files may change while an update runs on a different worker; refuse
     # to publish learned weights if any input no longer matches its pin.
     with native_distributed_stage(torch, learner_workers, "publication validation"):
+        # Attest to the exact documents used to construct this round. A
+        # changed file must not acquire the identity of the loaded settings.
+        for path, expected in [
+            (args.config, trainer_config_sha),
+            *((path, digest) for path, (_, digest) in manifests.items()),
+        ]:
+            if hashlib.sha256(read_learner_document(path)).hexdigest() != expected:
+                raise ValueError(f"native learner document changed during the round: {path}")
         with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
               if learner_workers == 1 else nullcontext(None)) as verifier:
             for receipt, digest in bundles:
