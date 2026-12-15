@@ -178,7 +178,9 @@ fn write_ship(
 /// not a full O(N log N) ship sort for EACH policy-controlled combatant.
 #[derive(Default)]
 pub struct EntitySlotEncoder {
-    sorted: Vec<ObservedShip>,
+    /// Cache observer-relative distance once per candidate so selection and
+    /// final ordering do not recompute it in every comparator invocation.
+    sorted: Vec<(f32, ObservedShip)>,
 }
 
 impl EntitySlotEncoder {
@@ -194,17 +196,15 @@ impl EntitySlotEncoder {
                 return Err(PerceptionError::InvalidSource);
             }
             if eligible(&ship) {
-                self.sorted.push(ship);
+                self.sorted.push(((ship.position - position).length_squared(), ship));
             }
         }
-        let mut order = |left: &ObservedShip, right: &ObservedShip| {
-            let left_distance = (left.position - position).length_squared();
-            let right_distance = (right.position - position).length_squared();
-            left_distance.total_cmp(&right_distance)
-                .then_with(|| left.ship_type.cmp(&right.ship_type))
-                .then_with(|| left.fleet_ship_id.unwrap_or(i64::MAX)
-                    .cmp(&right.fleet_ship_id.unwrap_or(i64::MAX)))
-                .then_with(|| left.entity_id.cmp(&right.entity_id))
+        let mut order = |left: &(f32, ObservedShip), right: &(f32, ObservedShip)| {
+            left.0.total_cmp(&right.0)
+                .then_with(|| left.1.ship_type.cmp(&right.1.ship_type))
+                .then_with(|| left.1.fleet_ship_id.unwrap_or(i64::MAX)
+                    .cmp(&right.1.fleet_ship_id.unwrap_or(i64::MAX)))
+                .then_with(|| left.1.entity_id.cmp(&right.1.entity_id))
         };
         if self.sorted.len() > slots {
             self.sorted.select_nth_unstable_by(slots, &mut order);
@@ -234,7 +234,7 @@ impl EntitySlotEncoder {
             ship.is_alive && ship.entity_id != own_ship_id && ship.side == own_side
         )?;
         let mut used = 0;
-        for &ship in &self.sorted {
+        for &(_, ship) in &self.sorted {
             let start = ALLIES_START + used * ALLY_LEN;
             write_ship(&mut row[start..start + ENEMY_LEN],
                 ship, observer_position, frame, side_starting_tsv)?;
@@ -266,7 +266,7 @@ impl EntitySlotEncoder {
             ship.is_alive && ship.side != own_side
         )?;
         let mut used = 0;
-        for &ship in &self.sorted {
+        for &(_, ship) in &self.sorted {
             let start = ENEMIES_START + used * ENEMY_LEN;
             write_ship(&mut row[start..start + ENEMY_LEN],
                 ship, observer_position, frame, side_starting_tsv)?;
