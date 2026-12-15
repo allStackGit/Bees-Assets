@@ -21,7 +21,8 @@ import tempfile
 import time
 
 from native_training_artifacts import (
-    check_learner, file_sha256, native_source_contract_sha256, sync_directory, publish_new_file,
+    check_learner_manifest, file_sha256, native_source_contract_sha256, sync_directory,
+    publish_new_file, DigestWriter,
 )
 from transfer_policy_bundle import checked_order
 from native_distributed_collection import load_unique_json
@@ -69,7 +70,8 @@ def source_files(run_path, trainer_path, checkpoint_path, manifest_path, orders)
     checkpoint_path = Path(checkpoint_path).resolve(strict=True)
     manifest_path = Path(manifest_path).resolve(strict=True)
     document = json.loads(run_path.read_text(encoding="utf-8"))
-    models = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_bytes = manifest_path.read_bytes()
+    models = json.loads(manifest_bytes.decode("utf-8"))
     if (not isinstance(models, dict) or
             models.get("format") != "bees-native-model-v1" or
             not isinstance(models.get("models"), list)):
@@ -84,13 +86,13 @@ def source_files(run_path, trainer_path, checkpoint_path, manifest_path, orders)
                                    orders.get("source_run_config_sha256"))
     if contract != expected_contract:
         raise ValueError("native scene or run contract differs from issued collector order")
-    for source, digest in (
-        (checkpoint_path, orders["input_checkpoint_sha256"]),
-        (manifest_path, orders["input_manifest_sha256"]),
-    ):
-        if file_sha256(source) != digest:
-            raise ValueError(f"native model artifact changed from issued order: {source}")
-    check_learner(manifest_path, checkpoint_path, orders["learner_slot"])
+    checkpoint_digest = file_sha256(checkpoint_path)
+    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+    verified_files = {checkpoint_path: checkpoint_digest, manifest_path: manifest_digest}
+    if (checkpoint_digest != orders["input_checkpoint_sha256"] or
+            manifest_digest != orders["input_manifest_sha256"]):
+        raise ValueError("native model artifact changed from issued order")
+    check_learner_manifest(models, checkpoint_digest, orders["learner_slot"])
     source = {
         "orders.json": Path(orders["_orders_file"]),
         "run.json": run_path,
@@ -109,16 +111,15 @@ def source_files(run_path, trainer_path, checkpoint_path, manifest_path, orders)
     # Ship verified bytes under content addresses instead; the resident
     # policy worker resolves these on the collector without rewriting the
     # pinned manifest or its Rust ABI handshake.
-    verified_models = {}
     for model in models["models"]:
         if not isinstance(model, dict):
             raise ValueError("native model manifest contains an invalid slot")
         digest = model.get("sha256")
         name = model_artifact_name(digest)
         artifact = resolve_source(manifest_path.parent, model.get("path"))
-        if artifact not in verified_models:
-            verified_models[artifact] = file_sha256(artifact)
-        if verified_models[artifact] != digest:
+        if artifact not in verified_files:
+            verified_files[artifact] = file_sha256(artifact)
+        if verified_files[artifact] != digest:
             raise ValueError("manifest model weights differ from pinned digest")
         if digest == orders["input_checkpoint_sha256"]:
             continue  # checkpoint.pt already travels once in the archive
@@ -128,7 +129,7 @@ def source_files(run_path, trainer_path, checkpoint_path, manifest_path, orders)
         raise ValueError("portable input bundle exceeds source-file limit")
     if len(source) != len(set(source)):
         raise ValueError("portable input file name collision")
-    return source, contract
+    return source, contract, verified_files
 
 
 def tar_info(name, size):
@@ -177,7 +178,7 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
     # second independently serialized work order.
     orders = dict(orders)
     orders["_orders_file"] = str(orders_path)
-    sources, contract = source_files(run, trainer, checkpoint, manifest, orders)
+    sources, contract, verified_files = source_files(run, trainer, checkpoint, manifest, orders)
     if sources["orders.json"] != orders_path:
         raise ValueError("issued order bytes could not be pinned")
     files = {}
@@ -189,7 +190,9 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
         if size <= 0 or size > MAX_BYTES or total + size > MAX_BYTES:
             raise ValueError("native collector inputs exceed transfer limits")
         total += size
-        files[name] = {"bytes": size, "sha256": file_sha256(source)}
+        if source not in verified_files:
+            verified_files[source] = file_sha256(source)
+        files[name] = {"bytes": size, "sha256": verified_files[source]}
     metadata = {
         "kind": "native_collector_inputs", "schema_version": 1,
         "collector_id": collector_id,
@@ -212,7 +215,8 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
         with tempfile.NamedTemporaryFile(mode="w+b", prefix=".native-inputs-",
                                          suffix=".partial", dir=parent, delete=False) as output:
             temporary = Path(output.name)
-            with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            archive_writer = DigestWriter(output)
+            with tarfile.open(fileobj=archive_writer, mode="w|", format=tarfile.PAX_FORMAT) as archive:
                 archive.addfile(tar_info("inputs.json", len(header)), io.BytesIO(header))
                 for name, source in sorted(sources.items()):
                     expected = files[name]
@@ -230,8 +234,8 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
             temporary.unlink(missing_ok=True)
     return {"kind": "native_collector_inputs_exported", "collector_id": collector_id,
             "archive": str(target), "files": len(files), "source_bytes": total,
-            "archive_bytes": target.stat().st_size,
-            "archive_sha256": file_sha256(target),
+            "archive_bytes": archive_writer.bytes_written,
+            "archive_sha256": archive_writer.digest.hexdigest(),
             "wall_seconds": time.perf_counter() - started}
 
 

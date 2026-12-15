@@ -481,9 +481,15 @@ def native_source_contract_sha256(
 
 def check_learner(manifest: Path, checkpoint: Path, slot: int | None) -> str:
     record = json.loads(manifest.read_text(encoding="utf-8"))
+    digest = file_sha256(checkpoint)
+    check_learner_manifest(record, digest, slot)
+    return digest
+
+
+def check_learner_manifest(record: dict, digest: str, slot: int | None) -> None:
+    """Validate the learner slot against a checkpoint identity."""
     if record.get("format") != "bees-native-model-v1" or not isinstance(record.get("models"), list):
         raise ValueError("native training requires a generated model manifest")
-    digest = file_sha256(checkpoint)
     models = record["models"]
     matching = {
         item["slot"] for item in models
@@ -494,7 +500,6 @@ def check_learner(manifest: Path, checkpoint: Path, slot: int | None) -> str:
             raise ValueError("mixed-checkpoint training requires --learner-slot")
     elif slot not in matching:
         raise ValueError("learner slot must identify the supplied input checkpoint")
-    return digest
 
 
 # Source scenes are parsed only at worker startup. These counters capture
