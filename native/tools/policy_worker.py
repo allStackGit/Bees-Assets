@@ -363,6 +363,32 @@ class OnnxPolicy:
         return continuous, discrete
 
 
+def native_action_outputs_to_numpy(torch, applied, sampled=None, log_probs=None):
+    """Download a GPU batch in one transfer, retaining the wire field types."""
+    continuous, discrete = applied.continuous, applied.discrete
+    if continuous.device.type == "cuda":
+        fields = [continuous, discrete.to(dtype=continuous.dtype)]
+        if sampled is not None:
+            fields.extend((sampled, log_probs))
+        packed = torch.cat(fields, dim=1).detach().cpu().numpy()
+        continuous_width = continuous.shape[1]
+        discrete_end = continuous_width + discrete.shape[1]
+        applied_continuous = packed[:, :continuous_width]
+        applied_discrete = packed[:, continuous_width:discrete_end].astype(np.int64)
+        if sampled is None:
+            return applied_continuous, applied_discrete, None, None
+        sampled_end = discrete_end + sampled.shape[1]
+        return (applied_continuous, applied_discrete,
+                packed[:, discrete_end:sampled_end], packed[:, sampled_end:])
+
+    def array(tensor):
+        return tensor.detach().cpu().numpy()
+
+    return (array(continuous), array(discrete),
+            None if sampled is None else array(sampled),
+            None if log_probs is None else array(log_probs))
+
+
 class MlagentsPolicy:
     """Use the same v26 actor and action sampler as the MA-POCA trainer."""
 
@@ -392,23 +418,14 @@ class MlagentsPolicy:
         torch = self.torch
         observations, allowed = self.input_staging.prepare(observations, allowed)
         with torch.inference_mode():
-            action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
-            applied = stats["env_action"]
-            # ML-Agents versions differ in whether env_action is already a
-            # CPU ActionTuple or contains device tensors. Both native CPU
-            # and CUDA/ROCm workers must publish the same NumPy wire arrays.
-            continuous, discrete = applied.continuous, applied.discrete
-            if isinstance(continuous, torch.Tensor):
-                continuous = continuous.detach().cpu().numpy()
-            if isinstance(discrete, torch.Tensor):
-                discrete = discrete.detach().cpu().numpy()
             if not capture_behavior:
-                # An interactive game or fixed-seed holdout consumes only
-                # applied actions. Do not download 38 PPO behavior floats
-                # per agent or materialize raw samples just to discard them.
+                applied = self.actor.get_applied_action([observations], masks=allowed)
+                continuous, discrete, _, _ = native_action_outputs_to_numpy(torch, applied)
                 return continuous, discrete
-            sampled_continuous = action.continuous_tensor.detach().cpu().numpy()
-            log_probs = stats["log_probs"].flatten().detach().cpu().numpy()
+            action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
+            continuous, discrete, sampled_continuous, log_probs = native_action_outputs_to_numpy(
+                torch, stats["env_action"], action.continuous_tensor, stats["log_probs"].flatten(),
+            )
         if behavior_output is not None:
             sampled_continuous = np.asarray(sampled_continuous, dtype="<f4")
             if (sampled_continuous.shape != (len(observations), CONTINUOUS) or

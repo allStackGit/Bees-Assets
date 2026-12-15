@@ -76,6 +76,13 @@ class NativeBeesActor(nn.Module):
             "entropy": entropy,
         }, memories
 
+    def get_applied_action(self, inputs, masks=None):
+        """Sample an environment action without computing PPO statistics."""
+        encoding, _ = self.network_body(inputs, sequence_length=1)
+        distributions = self.action_model._get_dists(encoding, masks)
+        action = self.action_model._sample(distributions)
+        return action.to_action_tuple(clip=self.action_model.clip_action)
+
     def get_stats(self, inputs, actions, masks=None, memories=None, sequence_length=1):
         encoding, _ = self.network_body(
             inputs, memories=memories, sequence_length=sequence_length,
