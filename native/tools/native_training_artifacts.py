@@ -641,7 +641,7 @@ def publish_new_file(staged: Path, destination: Path) -> None:
         # POSIX rename would replace the destination.
         os.link(staged, destination)
 
-def atomic_json(path: Path, value, *, create_only=False) -> None:
+def atomic_json(path: Path, value, *, create_only=False, private=False) -> None:
     """Publish a derived progress snapshot or a completed output receipt.
 
     The final path appears only after fully writing and syncing its content.
@@ -653,7 +653,7 @@ def atomic_json(path: Path, value, *, create_only=False) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         # Use the normal creation mode so shared receipts retain the
         # platform's umask-controlled permissions.
-        descriptor = os.open(candidate, flags, 0o666)
+        descriptor = os.open(candidate, flags, 0o600 if private else 0o666)
         pending = candidate
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(value, stream, indent=2)

@@ -11,6 +11,7 @@ import sys
 import traceback
 
 from train_policy_capture import clear_resident_learner, main as train_capture
+from native_training_artifacts import atomic_json
 
 
 class _LearnerHandler(socketserver.StreamRequestHandler):
@@ -98,21 +99,9 @@ def main():
     args.ready_file.parent.mkdir(parents=True, exist_ok=True)
     with _LearnerServer(("127.0.0.1", 0), _LearnerHandler) as server:
         server.session_token = token
-        temporary = args.ready_file.with_name(
-            args.ready_file.name + f".{os.getpid()}.pending"
-        )
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_BINARY"):
-            flags |= os.O_BINARY
-        descriptor = os.open(temporary, flags, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps({
-                    "host": "127.0.0.1", "port": server.server_address[1],
-                    "token": token,
-                }) + "\n"
-            )
-        os.replace(temporary, args.ready_file)
+        atomic_json(args.ready_file, {
+            "host": "127.0.0.1", "port": server.server_address[1], "token": token,
+        }, create_only=True, private=True)
         try:
             server.serve_forever(poll_interval=0.25)
         finally:
