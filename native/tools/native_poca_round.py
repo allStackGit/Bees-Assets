@@ -22,6 +22,27 @@ class NativePocaHyperparameters:
 
 
 @dataclass(frozen=True, slots=True)
+class NativePocaNetworkSettings:
+    """Structural network settings shared by the native Bees actor and critic."""
+
+    normalize: bool
+    hidden_units: int
+    num_layers: int
+    vis_encode_type: str
+    memory: None
+    goal_conditioning_type: str
+    deterministic: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NativePocaRewardSignalSettings:
+    """Native-owned settings for the production extrinsic Bees stream."""
+
+    gamma: float
+    strength: float
+
+
+@dataclass(frozen=True, slots=True)
 class NativePocaOptimizerConfig:
     """Minimal settings consumed by the POCA optimizer implementation."""
 
@@ -45,10 +66,6 @@ class NativePocaSettings:
     @classmethod
     def from_document(cls, document):
         """Build native round settings from the supported Bees YAML contract."""
-        from mlagents.trainers.settings import (
-            NetworkSettings, RewardSignalSettings, ScheduleType, strict_to_cls,
-        )
-
         if not isinstance(document, dict):
             raise ValueError("native learner configuration must be a mapping")
         behaviors = document.get("behaviors")
@@ -68,10 +85,28 @@ class NativePocaSettings:
             network.get("memory") is not None
         ):
             raise ValueError("native learner requires the normalized feed-forward v26 network")
-        try:
-            network_settings = strict_to_cls(network, NetworkSettings)
-        except Exception as error:
-            raise ValueError("native v26 network settings are invalid") from error
+        network_keys = {
+            "normalize", "hidden_units", "num_layers", "vis_encode_type",
+            "memory", "goal_conditioning_type", "deterministic",
+        }
+        if set(network).difference(network_keys):
+            raise ValueError("native v26 network settings contain unsupported fields")
+        vis_encode_type = network.get("vis_encode_type", "simple")
+        goal_conditioning_type = network.get("goal_conditioning_type", "hyper")
+        deterministic = network.get("deterministic", False)
+        if (vis_encode_type not in ("simple", "nature_cnn", "resnet") or
+            goal_conditioning_type not in ("hyper", "none") or
+            type(deterministic) is not bool):
+            raise ValueError("native v26 network settings are invalid")
+        network_settings = NativePocaNetworkSettings(
+            normalize=True,
+            hidden_units=128,
+            num_layers=3,
+            vis_encode_type=vis_encode_type,
+            memory=None,
+            goal_conditioning_type=goal_conditioning_type,
+            deterministic=deterministic,
+        )
 
         values = behavior.get("hyperparameters")
         if not isinstance(values, dict):
@@ -102,6 +137,11 @@ class NativePocaSettings:
         values.setdefault("epsilon_schedule", learning_rate_schedule)
         values = {name: values.get(name, default)
                   for name, default in defaults.items()}
+        schedules = (
+            "learning_rate_schedule", "beta_schedule", "epsilon_schedule",
+        )
+        if any(values[name] not in ("constant", "linear") for name in schedules):
+            raise ValueError("native POCA schedules must be constant or linear")
         numeric = ("learning_rate", "beta", "epsilon", "lambd")
         if any(type(values[name]) not in (int, float) or
                not isfinite(values[name]) for name in numeric):
@@ -116,11 +156,11 @@ class NativePocaSettings:
             batch_size=values["batch_size"],
             buffer_size=values["buffer_size"],
             learning_rate=float(values["learning_rate"]),
-            learning_rate_schedule=ScheduleType(values["learning_rate_schedule"]),
+            learning_rate_schedule=values["learning_rate_schedule"],
             beta=float(values["beta"]),
-            beta_schedule=ScheduleType(values["beta_schedule"]),
+            beta_schedule=values["beta_schedule"],
             epsilon=float(values["epsilon"]),
-            epsilon_schedule=ScheduleType(values["epsilon_schedule"]),
+            epsilon_schedule=values["epsilon_schedule"],
             lambd=float(values["lambd"]),
             num_epoch=values["num_epoch"],
         )
@@ -130,10 +170,36 @@ class NativePocaSettings:
         })
         if not isinstance(signals, dict) or not signals:
             raise ValueError("native POCA requires at least one reward signal")
-        try:
-            reward_signals = RewardSignalSettings.structure(signals, dict)
-        except Exception as error:
-            raise ValueError("native POCA reward signal settings are invalid") from error
+        if set(signals) == {"extrinsic"} and isinstance(signals["extrinsic"], dict):
+            extrinsic = signals["extrinsic"]
+            if set(extrinsic).difference({"gamma", "strength"}):
+                from mlagents.trainers.settings import RewardSignalSettings
+
+                try:
+                    reward_signals = RewardSignalSettings.structure(signals, dict)
+                except Exception as error:
+                    raise ValueError(
+                        "native POCA reward signal settings are invalid"
+                    ) from error
+            else:
+                gamma = extrinsic.get("gamma", 0.99)
+                strength = extrinsic.get("strength", 1.0)
+                if (type(gamma) not in (int, float) or
+                    type(strength) not in (int, float) or
+                    not isfinite(gamma) or not isfinite(strength)):
+                    raise ValueError("native POCA extrinsic settings must be finite numbers")
+                reward_signals = {
+                    "extrinsic": NativePocaRewardSignalSettings(
+                        gamma=float(gamma), strength=float(strength),
+                    ),
+                }
+        else:
+            from mlagents.trainers.settings import RewardSignalSettings
+
+            try:
+                reward_signals = RewardSignalSettings.structure(signals, dict)
+            except Exception as error:
+                raise ValueError("native POCA reward signal settings are invalid") from error
 
         max_steps = behavior.get("max_steps", 500000)
         time_horizon = behavior.get("time_horizon", 64)
