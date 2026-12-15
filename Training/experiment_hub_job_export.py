@@ -745,19 +745,49 @@ def export(spec: dict, output: Path) -> dict:
                              (d == "policy-candidate" or d.startswith("policy-candidate-")))
                     and (bool(spec.get("include_replays", False)) or d.lower() != "replays")
                     and not (current / d).is_symlink())
+                file_names = set(files)
                 for filename in sorted(files):
-                    source = current / filename
-                    if not safe_source(folder, source, bool(spec.get("include_replays", False))):
+                    episode = (project in ("bees_native", "bees_rollout") and
+                               filename.startswith("BeesEpisode-") and
+                               (filename.endswith(".jsonl") or
+                                filename.endswith(".jsonl.gz")))
+                    # Compression publishes the gzip before retiring its raw
+                    # sibling. Select one version when both were in the walk.
+                    if (episode and filename.endswith(".jsonl.gz") and
+                            filename[:-3] in file_names):
                         continue
-                    if (compact_episode_logs and project in ("bees_native", "bees_rollout") and
-                            filename.startswith("BeesEpisode-") and
-                            (filename.endswith(".jsonl") or
-                             filename.endswith(".jsonl.gz"))):
+                    source = current / filename
+                    replay = bool(spec.get("include_replays", False))
+                    # A completed segment can be retired while the export is
+                    # walking the tree. Prefer the original snapshot, but
+                    # fall back to its lossless gzip without dropping evidence.
+                    alternate = (current / (filename + ".gz")
+                                 if episode and filename.endswith(".jsonl") else None)
+                    try:
+                        approved = safe_source(folder, source, replay)
+                    except FileNotFoundError:
+                        approved = False
+                    if not approved and alternate is not None:
+                        source = alternate
+                        try:
+                            approved = safe_source(folder, source, replay)
+                        except FileNotFoundError:
+                            approved = False
+                    if not approved:
+                        continue
+                    if compact_episode_logs and episode:
                         manifest["episode_logs_omitted"] += 1
                         manifest["episode_bytes_omitted"] += source.stat().st_size
                         continue
-                    add_file(source, name_prefix + "/" +
-                             source.relative_to(folder).as_posix())
+                    try:
+                        add_file(source, name_prefix + "/" +
+                                 source.relative_to(folder).as_posix())
+                    except FileNotFoundError:
+                        if alternate is None or source == alternate or not safe_source(folder, alternate, replay):
+                            raise
+                        source = alternate
+                        add_file(source, name_prefix + "/" +
+                                 source.relative_to(folder).as_posix())
                     if any(part.lower() == "replays" for part in (
                             *folder.parts, *source.relative_to(folder).parts)):
                         manifest["replay_files_included"] += 1
