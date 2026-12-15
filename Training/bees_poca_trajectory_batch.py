@@ -10,7 +10,7 @@ from bees_native_poca_buffer import (
 )
 from bees_poca_runtime_state import (
     _POCA_GROUP_BATCH_STATE, _poca_bounded_observation_tensor, _poca_cpu_tensor,
-    _poca_groupmate_valid_row_indices,
+    _poca_groupmate_valid_row_indices, poca_empty_host_tensor,
 )
 from bees_poca_tensor_cache import _poca_groupmate_counts, _structured_training_slot_limits
 from bees_poca_profiling import _record_poca_trajectory_batch_timing
@@ -64,7 +64,15 @@ def _poca_packed_group_obs_tensors(field, counts, shape, device):
                 break
             selected.append(rows)
             total += len(rows)
-        packed = np.empty((total, *shape), dtype=np.float32)
+        # Fill pinned storage directly for CUDA transfers. The transfer stays
+        # on the critic's current stream, and PyTorch tracks the host allocation
+        # until the asynchronous copy completes.
+        host = None
+        if torch.device(device).type == "cuda":
+            host = poca_empty_host_tensor((total, *shape), torch.float32, pin_memory=True)
+            packed = host.numpy()
+        else:
+            packed = np.empty((total, *shape), dtype=np.float32)
         offset = 0
         for slot, rows in enumerate(selected, position):
             end = offset + len(rows)
@@ -78,7 +86,8 @@ def _poca_packed_group_obs_tensors(field, counts, shape, device):
                 # source shape before copying into the bounded allocation.
                 packed[offset:end] = np.stack(values, axis=0)
             offset = end
-        values = torch.as_tensor(packed, device=device)
+        values = (host.to(device=device, non_blocking=host.is_pinned())
+                  if host is not None else torch.as_tensor(packed, device=device))
         all_full = all(len(rows) == size for rows in selected)
         indices = (None if all_full else
                    torch.as_tensor(np.concatenate(selected), dtype=torch.long, device=device))
