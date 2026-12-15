@@ -6,12 +6,12 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
-from bees_mlagents_structured_policy import (
+from bees_native_structure import (
     BEES_CONTINUOUS_ACTIONS, BEES_DISCRETE_BRANCHES,
     BEES_WEAPON_SLOTS, FACTION_TRUNK_SIZE, WEAPON_SLOT_EMBED,
     BeesStructuredNetworkBody,
     _is_bees_action_spec,
-    _is_bees_observation_specs,
+    _is_bees_observation_specs, Initialization, linear_layer,
 )
 
 
@@ -151,20 +151,6 @@ class NativeCategorical:
 
     def deterministic_sample(self):
         return torch.argmax(self.probs, dim=1, keepdim=True)
-
-
-def linear_layer(input_size, output_size, *, kernel_init, kernel_gain, bias_init):
-    layer = nn.Linear(input_size, output_size)
-    nn.init.kaiming_normal_(layer.weight, nonlinearity="linear")
-    with torch.no_grad():
-        layer.weight.mul_(kernel_gain)
-    nn.init.zeros_(layer.bias)
-    return layer
-
-
-class Initialization:
-    KaimingHeNormal = 0
-    Zero = 1
 
 
 class NativeGaussianDistribution(nn.Module):
