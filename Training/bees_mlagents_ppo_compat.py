@@ -2023,8 +2023,9 @@ def _merge_agent_buffers(buffers):
 def _build_poca_next_observation_buffer(trajectories, n_obs):
     """Represent bootstrap rows with the native learner's buffer."""
 
-    from bees_native_poca_buffer import NativePocaBuffer
-    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
 
     if n_obs != 1:
         raise ValueError(
@@ -2033,8 +2034,10 @@ def _build_poca_next_observation_buffer(trajectories, n_obs):
 
     buffer = NativePocaBuffer()
     for trajectory in trajectories:
-        buffer[ObsUtil.get_name_at(0)].append(trajectory.next_obs)
-        buffer[GroupObsUtil.get_name_at(0)].append(
+        buffer[(NativePocaObservationPrefix.OBSERVATION, 0)].append(
+            trajectory.next_obs
+        )
+        buffer[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)].append(
             list(trajectory.next_group_obs)
         )
     return buffer
