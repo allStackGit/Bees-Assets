@@ -3819,7 +3819,8 @@ class _PocaPreparedUpdateBuffer:
     vendor fallback. Reconstruct optimizer fields from the same numerical
     data only if the cached consumer cannot accept the frozen update.
     """
-    def __init__(self, keys, *, defer_registration=False, target_capacity=0):
+    def __init__(self, keys, *, defer_registration=False, target_capacity=0,
+                 target_tensor=None):
         from bees_poca_compact_observations import PreparedObservationChunks
 
         self._keys = set(keys)
@@ -3827,8 +3828,8 @@ class _PocaPreparedUpdateBuffer:
         # trajectory-fragmented representation is expensive to rejoin.
         # Allocate only for the admitted buffer, not speculative lookahead.
         self._target_capacity = int(target_capacity)
-        self._target_storage = None
-        self._target_tensor = None
+        self._target_tensor = target_tensor
+        self._target_storage = None if target_tensor is None else target_tensor.numpy()
         self._target_rows = 0
         self._records = []
         self._stock = None
@@ -4098,17 +4099,21 @@ class _PocaPreparedUpdateBuffer:
 
 def _new_poca_prepared_buffer(trainer, keys, parts):
     plan = getattr(trainer,"_bees_poca_next_cache",None)
-    # Shared native cohorts are already registered against immutable
-    # upload rows. Preserve them until final FIFO admission. Other paths
-    # retain their existing incremental memory behavior.
+    # The last whole trajectory can cross the nominal PPO threshold.
+    capacity = int(trainer.hyperparameters.buffer_size) + max(
+        1, int(getattr(trainer.trainer_settings, "time_horizon", 1)))
+    spare = getattr(trainer, "_bees_idle_target_tensor", None)
+    trainer._bees_idle_target_tensor = None
+    if (spare is not None and (spare.ndim != 2 or spare.shape[0] != 7
+            or not capacity <= spare.shape[1] <= capacity * 5 // 4)):
+        spare = None
+    # Only the completed optimizer can publish an idle pinned target pack.
+    # Reuse its allocation without reusing any previous update's values.
     return _PocaPreparedUpdateBuffer(keys,
         defer_registration=(bool(plan and plan[0] is not None)
                             or any(part.get("_bees_native_cohort") is not None
                                    for part in parts)),
-        # The last whole trajectory can cross the nominal PPO threshold.
-        # Reserve that ordinary overflow without a second allocation.
-        target_capacity=int(trainer.hyperparameters.buffer_size) +
-        max(1, int(getattr(trainer.trainer_settings, "time_horizon", 1))))
+        target_capacity=capacity,target_tensor=spare)
 
 
 def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
@@ -15689,6 +15694,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if (completed_storage.cursor == end
                     and trainer._bees_staged_action_storage is not completed_storage):
                 trainer._bees_idle_action_storage = completed_storage
+        if updated:
+            target = getattr(future, "_bees_frozen_target_tensor", None)
+            if target is not None:
+                trainer._bees_idle_target_tensor = target
         if updated and _POCA_OPTIMIZATIONS.diagnostics_enabled:
             from bees_hub_live_metrics import native_heap_profile_boundary
             native_heap_profile_boundary()
@@ -15785,6 +15794,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Snapshot the authoritative span before the update worker can
         # detach its source descriptors.
         frozen_actions = _poca_buffer_action_span(frozen_buffer, frozen_experiences)
+        frozen_target = (frozen_buffer._target_tensor
+                         if isinstance(frozen_buffer, _PocaPreparedUpdateBuffer)
+                         and frozen_buffer._target_rows == frozen_experiences else None)
         future = trainer._bees_poca_update_executor.submit(
             _run_poca_async_update,
             trainer,
@@ -15792,6 +15804,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         future._bees_optimizer_ready = ready
         future._bees_preload_gate = gate
+        future._bees_frozen_target_tensor = frozen_target
         if frozen_actions is not None and frozen_actions[1].start == 0:
             future._bees_frozen_action_storage = (
                 frozen_actions[0], frozen_actions[1].stop)
