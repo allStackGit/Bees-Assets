@@ -22,11 +22,11 @@ pub(crate) struct PolicyCaptureCheckpoint {
     sha256: [u8; 32],
 }
 
-/// Digest the same binary bytes that the learner consumes, including the
-/// header. Buffered writes update the hash as accepted by the buffer;
-/// checkpoint() first flushes and fsyncs before publishing that digest.
+/// Hash the bytes accepted by the file, including the header. The outer
+/// buffer combines small writes before hashing. Checkpoints flush and fsync
+/// before publishing the digest.
 struct CaptureWriter {
-    inner: BufWriter<File>,
+    inner: File,
     digest: Sha256,
 }
 
@@ -41,17 +41,17 @@ impl Write for CaptureWriter {
 }
 
 pub(crate) struct PolicyCapture {
-    writer: CaptureWriter,
+    writer: BufWriter<CaptureWriter>,
     rows: u64,
 }
 
 impl PolicyCapture {
     pub(crate) fn create(path: &Path, journal_id: &str) -> io::Result<Self> {
         let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-        let mut writer = CaptureWriter {
-            inner: BufWriter::with_capacity(256 * 1024, file),
+        let mut writer = BufWriter::with_capacity(256 * 1024, CaptureWriter {
+            inner: file,
             digest: Sha256::new(),
-        };
+        });
         writer.write_all(b"BEESACT3")?;
         writer.write_all(journal_id.as_bytes())?;
         Ok(Self { writer, rows: 0 })
@@ -106,23 +106,22 @@ impl PolicyCapture {
             trimmed.sync_all()?;
         }
         Ok(Self {
-            writer: CaptureWriter {
-                inner: BufWriter::with_capacity(256 * 1024,
-                    OpenOptions::new().append(true).open(path)?),
+            writer: BufWriter::with_capacity(256 * 1024, CaptureWriter {
+                inner: OpenOptions::new().append(true).open(path)?,
                 digest,
-            },
+            }),
             rows: saved.rows,
         })
     }
 
     pub(crate) fn checkpoint(&mut self) -> io::Result<PolicyCaptureCheckpoint> {
         self.writer.flush()?;
-        self.writer.inner.get_ref().sync_all()?;
+        self.writer.get_ref().inner.sync_all()?;
         Ok(PolicyCaptureCheckpoint {
             schema_version: 1,
-            bytes: self.writer.inner.get_ref().metadata()?.len(),
+            bytes: self.writer.get_ref().inner.metadata()?.len(),
             rows: self.rows,
-            sha256: self.writer.digest.clone().finalize().into(),
+            sha256: self.writer.get_ref().digest.clone().finalize().into(),
         })
     }
 
@@ -130,8 +129,9 @@ impl PolicyCapture {
         &self, saved: &PolicyCaptureCheckpoint,
     ) -> io::Result<()> {
         if saved.schema_version != 1 || saved.rows != self.rows ||
-            saved.bytes != self.writer.inner.get_ref().metadata()?.len() ||
-            saved.sha256 != <[u8; 32]>::from(self.writer.digest.clone().finalize())
+            !self.writer.buffer().is_empty() ||
+            saved.bytes != self.writer.get_ref().inner.metadata()?.len() ||
+            saved.sha256 != <[u8; 32]>::from(self.writer.get_ref().digest.clone().finalize())
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 "native policy capture checkpoint changed"));
@@ -202,7 +202,7 @@ impl PolicyCapture {
         self.writer.write_all(&0_u32.to_le_bytes())?;
         self.writer.write_all(&self.rows.to_le_bytes())?;
         self.writer.flush()?;
-        self.writer.inner.get_ref().sync_all()?;
+        self.writer.get_ref().inner.sync_all()?;
         Ok(self.rows)
     }
 }
