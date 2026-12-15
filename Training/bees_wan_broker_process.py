@@ -91,6 +91,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
     """Own shared-memory buffers until the learner acknowledges consumption."""
 
     preserve_compact_admission = True
+    numeric_ingress = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -109,7 +110,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                                             backlog=32)
             threading.Thread(target=self._accept_local_uploads,
                              name="bees-local-upload-listener",daemon=True).start()
-        if getattr(self,"retain_decoded_trajectories",False):
+        if self.numeric_ingress:
             from bees_wan_transport import available_trajectory_codecs
             codecs = available_trajectory_codecs()
             print("[Bees WAN broker] codecs="+",".join(codecs)+
@@ -121,9 +122,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
 
     def session_payload(self):
         from bees_wan_transport import LocalExperienceMailbox,available_trajectory_codecs
-        scatter = (self._local_listener is not None
-                   and getattr(self,"retain_decoded_trajectories",False)
-                   and getattr(self,"_experience_slabs",None) is not None)
+        scatter = self._local_listener is not None and self.numeric_ingress
         return dict(super().session_payload(),
                     local_shared_trajectory_upload=self._local_listener is not None,
                     local_shared_slab_upload=(self._local_listener is not None
@@ -136,10 +135,10 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     local_numeric_publication=scatter,
                     local_segmented_group_actions=scatter,
                     local_scatter_mailbox=scatter and LocalExperienceMailbox.supported(),
-                    network_numeric_publication=bool(getattr(self,"retain_decoded_trajectories",False)),
-                    network_direct_receive=bool(getattr(self,"retain_decoded_trajectories",False)),
-                    network_upload_credits=bool(getattr(self,"retain_decoded_trajectories",False)),
-                    network_trajectory_codecs=available_trajectory_codecs() if getattr(self,"retain_decoded_trajectories",False) else ())
+                    network_numeric_publication=self.numeric_ingress,
+                    network_direct_receive=self.numeric_ingress,
+                    network_upload_credits=self.numeric_ingress,
+                    network_trajectory_codecs=available_trajectory_codecs() if self.numeric_ingress else ())
 
     def _accept_local_uploads(self):
         from multiprocessing import AuthenticationError
@@ -176,8 +175,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                                 and request[0]=="slab")
                 scatter_parts = None
                 if scatter_request:
-                    if not getattr(self,"retain_decoded_trajectories",False):
-                        raise ValueError("Scatter upload requires direct experience ingress.")
+                    if not self.numeric_ingress:
+                        raise ValueError("Scatter upload requires numerical experience ingress.")
                     scatter_parts = request[4:]
                     request = request[1:4]
                 elif slab_request:
@@ -251,7 +250,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                             self.observe_upload_rejection(reason)
                             outcome=("backpressure",reason)
                         else:
-                            direct = getattr(self,"retain_decoded_trajectories",False)
+                            direct = self.numeric_ingress
                             decode_started = time.perf_counter()
                             mapping = (frame if scatter_request else frame.borrow()
                                        if slab_request else frame.map(private=direct))
@@ -334,7 +333,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         started = time.perf_counter()
         multiple = isinstance(batches, (list, tuple))
         records = batches if multiple else (batches,)
-        from bees_wan_transport import LocalTrajectoryFrame
+        from bees_wan_transport import LocalTrajectoryFrame,LocalScatterFrame,NumericIngressMapping
         fragments = []
         retained = []
         frames = []
@@ -353,7 +352,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                     if key not in ("serialized_payload", "_generation_key")
                 }
                 is_worker_payload = True
-            if (is_worker_payload and isinstance(serialized, bytes)
+            if (is_worker_payload and isinstance(serialized, (bytes,bytearray))
                     and self._pool_memory is not None
                     and self._pool_fd_capacity >= 8192
                     and hasattr(os, "memfd_create")):
@@ -365,15 +364,22 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 except OSError:
                     # Keep the existing copied transport on resource failure.
                     pass
-            if isinstance(serialized,LocalTrajectoryFrame):
-                # Pass only a broker-owned descriptor to the learner.
-                # Keep the FD alive until the learner acknowledges its
-                # read-only mapping; do not copy local payloads again.
-                frames.append((True,metadata,serialized.reader_path(),len(serialized)))
+            if isinstance(serialized,LocalScatterFrame):
+                frames.append((True,metadata,("scatter",serialized.export_descriptor()),
+                               len(serialized)))
+                retained.append(serialized)
+                local_payload_bytes += len(serialized)
+            elif isinstance(serialized,(LocalTrajectoryFrame,NumericIngressMapping)):
+                # Keep the backing file alive until the learner maps it.
+                path = serialized.reader_path()
+                location = ("numeric",path) if self.numeric_ingress else path
+                frames.append((True,metadata,location,len(serialized)))
                 retained.append(serialized)
                 local_payload_bytes += len(serialized)
             else:
-                frames.append((is_worker_payload,metadata,total_payload_bytes,len(serialized)))
+                location = (("numeric",total_payload_bytes)
+                            if is_worker_payload and self.numeric_ingress else total_payload_bytes)
+                frames.append((is_worker_payload,metadata,location,len(serialized)))
                 fragments.append(serialized)
                 total_payload_bytes += len(serialized)
 
@@ -471,9 +477,6 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 available = self._condition.wait_for(
                     ready, timeout=max(0.0,wait_seconds))
                 if not available or self._closed:
-                    if getattr(self,"retain_decoded_trajectories",False):
-                        self.observe_direct_drain(time.perf_counter()-released, 0.0, ())
-                        return ()
                     return {"empty":True,"batches":0,"bytes":0}
         elif wait_seconds > 0:
             # Wait for data without holding the broker's policy/control lock.
@@ -511,9 +514,6 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         waited = time.perf_counter()
         batches = self.drain_current_batches(maximum)
         selected = time.perf_counter()
-        if getattr(self,"retain_decoded_trajectories",False):
-            self.observe_direct_drain(waited-released, selected-waited, batches)
-            return batches
         descriptor = self._export_to_shared_memory(batches)
         descriptor.update(
             release_seconds=released-release_started,
@@ -576,8 +576,10 @@ def _quiesce_when_learner_stops(broker):
     broker.begin_graceful_shutdown()
 
 
-def _new_broker(options, run_options, auth_token, local_envs, threaded_mode, policy_lag):
-    broker = _SharedMemoryWanBroker(
+def _new_broker(options, run_options, auth_token, local_envs, threaded_mode, policy_lag,
+                numeric_ingress=False):
+    broker_type = _NumericExperienceWanBroker if numeric_ingress else _SharedMemoryWanBroker
+    broker = broker_type(
         options,
         run_options,
         auth_token,
@@ -663,65 +665,28 @@ _BrokerManager.register(
 )
 
 
-class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
-    """Single admission/learner ownership domain for compact full-team PPO.
-
-    Upload handlers still run concurrently under the existing decoder
-    admission limit; the trainer never receives another serialized frame.
-    """
-    retain_decoded_trajectories = True
+class _NumericExperienceWanBroker(_SharedMemoryWanBroker):
+    """Broker-owned admission, original numerical extents handed off by lease."""
 
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
-        from bees_wan_transport import LocalExperienceSlabPool
-        self._experience_slabs = (LocalExperienceSlabPool()
-            if self._pool_memory is not None and LocalExperienceSlabPool.supported() else None)
+        self.numeric_ingress = self._pool_memory is not None
         self._direct_ingress_lock = threading.Lock()
         self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
         self._direct_ingress_started = time.perf_counter()
-        # Exactly one threaded learner receiver owns this drain window.
-        self._direct_drain_started = time.perf_counter()
-        self._direct_drain = {"calls":0,"empty":0,"wait":0.0,"select":0.0,"batches":0}
-
-    def observe_direct_drain(self, wait, selection, batches):
-        if not self.options.worker_diagnostics:
-            return
-        metrics = self._direct_drain
-        metrics["calls"] += 1
-        metrics["empty"] += int(not batches)
-        metrics["batches"] += len(batches)
-        metrics["wait"] += wait
-        metrics["select"] += selection
-        now = time.perf_counter()
-        if now-self._direct_drain_started >= 30:
-            log_category("wan-pipeline",
-                "[Bees direct learner drain] "
-                f"window={now-self._direct_drain_started:.3f}s "
-                f"calls={metrics['calls']} empty={metrics['empty']} batches={metrics['batches']} "
-                f"queue_wait_s={metrics['wait']:.3f} selection_s={metrics['select']:.3f}",
-                flush=True)
-            self._direct_drain_started = now
-            self._direct_drain = {"calls":0,"empty":0,"wait":0.0,"select":0.0,"batches":0}
 
     def allocate_direct_experience(self,size):
-        # Receive into the same allocation retained by decoded PPO arrays.
-        from bees_wan_transport import LOCAL_EXPERIENCE_SLAB_BYTES
-        pool = self._experience_slabs
-        if pool is not None and 0<size<=LOCAL_EXPERIENCE_SLAB_BYTES:
-            try:
-                lease = pool.reserve(size)
-            except OSError:
-                return bytearray(size)
-            try:
-                return lease.borrow()
-            finally:
-                lease.cancel()
-        return bytearray(size)
+        from bees_wan_transport import NumericIngressMapping
+        try:
+            return NumericIngressMapping.allocate(size)
+        except OSError:
+            # Resource pressure retains the bounded shared-frame fallback.
+            return bytearray(size)
 
     def store_direct_experience(self,raw):
-        view = self.allocate_direct_experience(len(raw))
-        view[:] = raw
-        return view
+        destination = self.allocate_direct_experience(len(raw))
+        destination[:] = raw
+        return destination
 
     def observe_direct_ingress(self,seconds,*,local):
         with self._direct_ingress_lock:
@@ -730,30 +695,13 @@ class _DirectExperienceWanBroker(_SharedMemoryWanBroker):
             metrics["decode_seconds"] += seconds
             now = time.perf_counter()
             if now-self._direct_ingress_started>=30:
-                slabs = (self._experience_slabs.snapshot()
-                         if self._experience_slabs is not None else {})
                 log_category("wan-pipeline",
-                    "[Bees direct experience ingress] "
+                    "[Bees isolated numerical ingress] "
                     f"window={now-self._direct_ingress_started:.3f}s "
                     f"local_calls={metrics['local_calls']} remote_calls={metrics['remote_calls']} "
-                    f"decode_worker_seconds={metrics['decode_seconds']:.3f} "
-                    + " ".join(f"{key}={value}" for key,value in slabs.items()),flush=True)
+                    f"decode_worker_seconds={metrics['decode_seconds']:.3f}",flush=True)
                 self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
                 self._direct_ingress_started = now
-
-    def _pool_metrics_locked(self):
-        metrics = super()._pool_metrics_locked()
-        pool = self._experience_slabs
-        if pool is not None:
-            metrics.update(pool.snapshot())
-        return metrics
-
-    def close(self):
-        try:
-            super().close()
-        finally:
-            if self._experience_slabs is not None:
-                self._experience_slabs.close()
 
 
 class IsolatedElasticWanBroker:
@@ -787,29 +735,14 @@ class IsolatedElasticWanBroker:
         self._worker_diagnostics = bool(options.worker_diagnostics)
         self._drain_ack = threading.local()
         self._drain_metrics = self._new_drain_metrics(time.perf_counter())
-        # The full-team compact pool can share its typed arrays directly
-        # with PPO. Keep the isolated implementation for other contracts
-        # and systems without the Linux local shared-memory transport.
-        self._manager = None
-        if (self._compact_learner_rows and int(local_envs)==0
+        # The fast full-team path retains the collector's existing numerical
+        # extents across the process boundary. Never host upload workers in
+        # the PPO interpreter merely to avoid copying their arrays.
+        numeric_ingress = bool(self._compact_learner_rows and int(local_envs)==0
                 and sys.platform.startswith("linux")
                 and (os.environ.get("BEES_LOCAL_UPLOAD_SOCKET")
                      or os.environ.get("BEES_WAN_TAILNET_BIND"))
-                and self._retain_local_mappings):
-            direct = _DirectExperienceWanBroker(
-                options,run_options,auth_token,int(local_envs),
-                threaded_mode=threaded_mode,max_policy_lag=self.max_policy_lag)
-            if direct._pool_memory is not None:
-                self._broker = direct
-                direct.start()
-                threading.Thread(target=_quiesce_when_learner_stops,args=(direct,),
-                                 name="bees-wan-ingest-shutdown",daemon=True).start()
-                log_category("wan-other",
-                    f"[Bees WAN] direct compact experience admission learner_pid={os.getpid()}.",
-                    flush=True)
-                return
-            direct.close()
-        # spawn is mandatory for the remaining isolated contracts.
+                and self._retain_local_mappings)
         manager = _BrokerManager(
             address=None,
             authkey=secrets.token_bytes(32),
@@ -820,7 +753,7 @@ class IsolatedElasticWanBroker:
         try:
             self._broker = manager.create_broker(
                 options, run_options, auth_token, int(local_envs),
-                bool(threaded_mode), self.max_policy_lag,
+                bool(threaded_mode), self.max_policy_lag, numeric_ingress,
             )
             self._broker.start()
         except BaseException:
@@ -949,7 +882,17 @@ class IsolatedElasticWanBroker:
                 frame_started = time.perf_counter()
                 local_mapping = None
                 verified_local = False
-                if isinstance(offset,str):
+                numeric = scatter = False
+                if isinstance(offset,tuple):
+                    kind,offset = offset
+                    if not is_worker_payload or kind not in ("numeric","scatter"):
+                        raise ValueError("Invalid numerical trajectory descriptor.")
+                    numeric = True
+                    scatter = kind=="scatter"
+                if scatter:
+                    from bees_wan_transport import LocalScatterFrame
+                    fragment = LocalScatterFrame.from_descriptor(offset,length)
+                elif isinstance(offset,str):
                     # This path is generated by the trusted broker, never
                     # supplied by the remote actor. Its retained memfd is
                     # immutable and remains open through our acknowledgment.
@@ -961,7 +904,7 @@ class IsolatedElasticWanBroker:
                             raise ValueError("Local trajectory frame changed size.")
                         # A private mapping of the sealed memfd provides
                         # writable NumPy storage without eager copies.
-                        verified_local = retain_local
+                        verified_local = numeric or retain_local
                         local_mapping=mmap.mmap(
                             fd,length,access=mmap.ACCESS_COPY if verified_local else mmap.ACCESS_READ)
                     finally:
@@ -972,20 +915,24 @@ class IsolatedElasticWanBroker:
                     last = first + length
                     if view is None or length <= 0 or offset < 0 or last > size:
                         raise ValueError("WAN shared-memory trajectory frame is invalid")
-                    fragment = view[first:last]
+                    # The rare numeric allocation fallback must own its
+                    # writable bytes before the reusable segment is released.
+                    fragment = (memoryview(bytearray(view[first:last])) if numeric
+                                else view[first:last])
                 mapped = time.perf_counter()
                 try:
                     if is_worker_payload:
                         from bees_wan_transport import decode_trajectory_frame
                         decoded = decode_trajectory_frame(
-                            fragment, own_buffers=not verified_local,
+                            fragment, own_buffers=not verified_local and not numeric,
                             preserve_compact=self._compact_learner_rows,
-                            verified_local=verified_local)
+                            verified_local=verified_local,borrow_local=numeric)
                     else:
                         decoded = pickle.loads(fragment)
                 finally:
                     decoded_at = time.perf_counter()
-                    fragment.release()
+                    if not scatter:
+                        fragment.release()
                     if local_mapping is not None and not verified_local:
                         local_mapping.close()
                     # NumPy owns the exported mapping through its buffer
@@ -1070,18 +1017,13 @@ class IsolatedElasticWanBroker:
         return result
 
     def drain_current_batches(self, maximum: int, wait_seconds: float = 0.0) -> Any:
-        if self._manager is None:
-            return self._broker.drain_to_shared_memory(maximum,wait_seconds)
         return self._transfer("drain_to_shared_memory", maximum, wait_seconds)
 
     def next_consumable_batch(self, timeout_seconds: float) -> Any:
-        if self._manager is None:
-            return self._broker.next_consumable_batch(timeout_seconds)
         return self._transfer("next_to_shared_memory", timeout_seconds)
 
     def close(self) -> None:
         try:
             self._broker.close()
         finally:
-            if self._manager is not None:
-                self._manager.shutdown()
+            self._manager.shutdown()
