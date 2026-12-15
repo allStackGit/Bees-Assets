@@ -1860,18 +1860,38 @@ def synchronized_native_model_digest(modules, torch):
         tagged_header(tag, len(value))
         digest.update(value)
 
+    def tensor_blocks(value, max_elements):
+        """Yield bounded blocks in logical row-major order, including strided tensors."""
+        if not value.numel():
+            return
+        if value.is_contiguous():
+            flat = value.view(-1)
+            for start in range(0, flat.numel(), max_elements):
+                yield flat[start:start + max_elements]
+        elif value.numel() <= max_elements:
+            yield value.contiguous().view(-1)
+        else:
+            row_elements = value.numel() // value.shape[0]
+            if row_elements > max_elements:
+                for index in range(value.shape[0]):
+                    yield from tensor_blocks(value[index], max_elements)
+            else:
+                rows = max(1, max_elements // row_elements)
+                for start in range(0, value.shape[0], rows):
+                    yield value[start:start + rows].contiguous().view(-1)
+
     def feed(value):
         if isinstance(value, torch.Tensor):
             tagged(b"T", str(value.dtype).encode())
             tagged(b"S", repr(tuple(value.shape)).encode())
-            flat = value.detach().contiguous().reshape(-1)
-            item_size = flat.element_size()
-            tagged_header(b"V", flat.numel() * item_size)
-            # Bound host staging even for large GPU tensors. The single
-            # length prefix and byte order match the full tensor encoding.
+            value = value.detach()
+            item_size = value.element_size()
+            tagged_header(b"V", value.numel() * item_size)
+            # Bound both device compaction and host staging. The single
+            # length prefix and logical byte order match the full encoding.
             chunk_elements = max(1, (8 * 1024 * 1024) // item_size)
-            for start in range(0, flat.numel(), chunk_elements):
-                cpu = flat[start:start + chunk_elements].to(device="cpu")
+            for block in tensor_blocks(value, chunk_elements):
+                cpu = block.to(device="cpu")
                 digest.update(memoryview(cpu.view(torch.uint8).numpy()))
         elif isinstance(value, dict):
             tagged(b"D", str(len(value)).encode())
