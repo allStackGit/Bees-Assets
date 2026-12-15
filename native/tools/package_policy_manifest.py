@@ -12,7 +12,9 @@ import os
 from pathlib import Path
 import tempfile
 
-from native_training_artifacts import read_json_snapshot
+from native_training_artifacts import (
+    file_sha256 as digest_file, publish_verified_snapshot, read_json_snapshot,
+)
 
 
 # Both standalone releases and portable trained-game publications must
@@ -22,14 +24,6 @@ from native_training_artifacts import read_json_snapshot
 _RUNTIME_SOURCES = json.loads(Path(__file__).with_name("policy_runtime_sources.json").read_text(encoding="utf-8"))
 POLICY_WORKER_SOURCES = tuple(_RUNTIME_SOURCES["worker"])
 MLAGENTS_ACTOR_SOURCES = tuple(_RUNTIME_SOURCES["mlagents"])
-
-
-def digest_file(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def write_json(path, document):
@@ -110,17 +104,7 @@ def _write_model_package(source_manifest, destination, target_device):
     for model, source, expected, relative in planned:
         output = destination / relative
         if relative not in written:
-            actual = hashlib.sha256()
-            with source.open("rb") as stream, output.open("xb") as sink:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    actual.update(chunk)
-                    sink.write(chunk)
-                sink.flush()
-                os.fsync(sink.fileno())
-            if actual.hexdigest() != expected:
-                raise ValueError(
-                    "source artifact changed or disagrees with its manifest: " + str(source)
-                )
+            publish_verified_snapshot(source, output, expected)
             written.add(relative)
         model["path"] = relative.as_posix()
         if target_device is not None:
