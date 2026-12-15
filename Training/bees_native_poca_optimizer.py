@@ -1123,7 +1123,7 @@ class NativePocaOptimizer:
     def critic(self):
         return self._critic
 
-    def update(self, batch, num_sequences):
+    def update(self, batch, num_sequences, *, collect_stats=True):
         from bees_native_poca_update import masked_poca_update
 
-        return masked_poca_update(self, batch, num_sequences)
+        return masked_poca_update(self, batch, num_sequences, collect_stats=collect_stats)

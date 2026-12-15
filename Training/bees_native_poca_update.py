@@ -12,7 +12,9 @@ from bees_poca_runtime_state import (
     _poca_communication_activity, _POCA_ASYNC_UPDATE_STATE,
     poca_learner_optimization_options,
 )
-from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
+from bees_native_poca_optimizer import (
+    NativePocaOptimizer, native_poca_normalize_buffer_advantages,
+)
 from bees_poca_group_cache import _PocaPackedGroupObs
 from bees_poca_minibatch import _PocaMinibatchPrefetcher
 from bees_learner_stall_diagnostics import learner_stage
@@ -293,6 +295,7 @@ def native_poca_update_policy(self):
     num_epoch = self.hyperparameters.num_epoch
     batch_update_stats = defaultdict(list)
     stats_reporter = getattr(self, "_stats_reporter", None)
+    native_optimizer = isinstance(self.optimizer, NativePocaOptimizer)
     # One optimizer update per minibatch per epoch: actor and critic both
     # train in all configured epochs. Do not count minibatches based on
     # retired factorized-critic logic.
@@ -615,10 +618,15 @@ def native_poca_update_policy(self):
                         flush=True,
                     )
                 try:
-                    update_stats = self.optimizer.update(
-                        minibatch,
-                        current_n_sequences,
-                    )
+                    if native_optimizer:
+                        update_stats = self.optimizer.update(
+                            minibatch, current_n_sequences,
+                            collect_stats=stats_reporter is not None,
+                        )
+                    else:
+                        update_stats = self.optimizer.update(
+                            minibatch, current_n_sequences,
+                        )
                 finally:
                     _POCA_UPDATE_CACHE_STATE.indices = None
                     _POCA_UPDATE_CACHE_STATE.minibatch = None
@@ -998,7 +1006,7 @@ def _set_dimension_mask(
     return action_masks
 
 
-def profiled_poca_update(self, batch, num_sequences):
+def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
     """Execute the POCA minibatch losses and optimizer step."""
 
     from bees_native_poca_buffer import (
@@ -1491,6 +1499,8 @@ def profiled_poca_update(self, batch, num_sequences):
     _poca_record_timing("optimizer_step", time.perf_counter() - started)
     _POCA_TIMING_STATE.parallel_streams = ()
 
+    if not collect_stats:
+        return {}
     started = time.perf_counter()
     # These values are only reported after the PPO update. Keep the
     # detached scalars on-device so metric collection cannot synchronize
@@ -1510,7 +1520,7 @@ def profiled_poca_update(self, batch, num_sequences):
     return update_stats
 
 
-def masked_poca_update(self, batch, num_sequences):
+def masked_poca_update(self, batch, num_sequences, *, collect_stats=True):
     execution_options = poca_learner_optimization_options()
     prepare_started = time.perf_counter()
     tensor_cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
@@ -1635,7 +1645,9 @@ def masked_poca_update(self, batch, num_sequences):
     cuda_timing = _poca_cuda_timing_begin("optimizer_total")
 
     try:
-        return profiled_poca_update(self, batch, num_sequences)
+        return profiled_poca_update(
+            self, batch, num_sequences, collect_stats=collect_stats,
+        )
     finally:
         _poca_cuda_timing_end(cuda_timing)
         _poca_record_timing(
