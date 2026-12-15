@@ -2297,17 +2297,27 @@ def main(argv=None):
     trajectory_batch_max_experiences = 0
     trajectory_batch_wall_seconds = 0.0
     trajectory_batch_cpu_seconds = 0.0
+    trajectory_materialization_wall_seconds = 0.0
+    trajectory_materialization_cpu_seconds = 0.0
+    trajectory_materialization_wait_seconds = 0.0
+    trajectory_learner_evaluation_wall_seconds = 0.0
 
     def process_queued_trajectories():
         nonlocal queued_trajectory_batch, terminal_steps, trajectory_ingest_cpu_seconds
         nonlocal trajectory_batch_count, trajectory_batch_trajectories
         nonlocal trajectory_batch_experiences, trajectory_batch_max_experiences
         nonlocal trajectory_batch_wall_seconds, trajectory_batch_cpu_seconds
+        nonlocal trajectory_materialization_wall_seconds, trajectory_materialization_cpu_seconds
+        nonlocal trajectory_materialization_wait_seconds, trajectory_learner_evaluation_wall_seconds
         if queued_trajectory_batch is None:
             return
         batch, batch_experiences, prepared = queued_trajectory_batch
         trainer.ensure_trajectory_batch_capacity(batch)
+        wait_started = time.perf_counter()
         buffers, materialize_seconds, materialize_cpu_seconds = prepared.result()
+        trajectory_materialization_wait_seconds += time.perf_counter() - wait_started
+        trajectory_materialization_wall_seconds += materialize_seconds
+        trajectory_materialization_cpu_seconds += materialize_cpu_seconds
         trajectory_ingest_cpu_seconds += materialize_cpu_seconds
         batch_wall_started = time.perf_counter()
         batch_cpu_started = time.thread_time()
@@ -2317,9 +2327,9 @@ def main(argv=None):
         queued_trajectory_batch = None
         # Sum the two stages for per-batch service metrics. They may overlap
         # work on another batch, so these totals are not elapsed round time.
-        trajectory_batch_wall_seconds += (
-            materialize_seconds + time.perf_counter() - batch_wall_started
-        )
+        evaluation_seconds = time.perf_counter() - batch_wall_started
+        trajectory_learner_evaluation_wall_seconds += evaluation_seconds
+        trajectory_batch_wall_seconds += materialize_seconds + evaluation_seconds
         trajectory_batch_cpu_seconds += (
             materialize_cpu_seconds + time.thread_time() - batch_cpu_started
         )
@@ -2871,6 +2881,10 @@ def main(argv=None):
         "trajectory_value_batch_trajectories": trajectory_batch_trajectories,
         "trajectory_value_batch_experiences": trajectory_batch_experiences,
         "trajectory_value_batch_max_experiences": trajectory_batch_max_experiences,
+        "trajectory_materialization_wall_seconds": trajectory_materialization_wall_seconds,
+        "trajectory_materialization_cpu_seconds": trajectory_materialization_cpu_seconds,
+        "trajectory_materialization_wait_seconds": trajectory_materialization_wait_seconds,
+        "trajectory_learner_evaluation_wall_seconds": trajectory_learner_evaluation_wall_seconds,
         "trajectory_value_batch_wall_seconds": trajectory_batch_wall_seconds,
         "trajectory_value_batch_cpu_seconds": trajectory_batch_cpu_seconds,
         "trajectory_value_batch_experiences_per_second": (
