@@ -33,7 +33,7 @@ from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
 from native_training_artifacts import (
     DigestWriter, sync_directory, read_pinned_rollout_list, publish_new_file, learner_runtime_sha256,
-    publish_verified_snapshot, load_unique_json,
+    publish_verified_snapshot, load_unique_json, open_regular_artifact,
 )
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
@@ -2070,7 +2070,7 @@ def _verified_capture_pair(files):
 def verified_training_inputs(inputs, pins):
     """Keep each pair open while its bytes are decoded and verified."""
     for capture_path, journal_path, manifest in inputs:
-        with capture_path.open("rb") as capture, journal_path.open("rb") as journal:
+        with open_regular_artifact(capture_path) as capture, open_regular_artifact(journal_path) as journal:
             def identities():
                 return tuple((stat.st_dev, stat.st_ino, stat.st_size,
                               stat.st_mtime_ns, stat.st_ctime_ns)
@@ -2482,7 +2482,7 @@ def main(argv=None):
                 raise ValueError("refreshed opponent must be an existing native opponent slot")
     with native_distributed_stage(torch, learner_workers, "checkpoint validation"):
         resident = _RESIDENT_LEARNER
-        with args.checkpoint.open("rb") as source:
+        with open_regular_artifact(args.checkpoint) as source:
             input_sha = stream_sha256(source)
             reuse_resident = (
                 resident is not None and

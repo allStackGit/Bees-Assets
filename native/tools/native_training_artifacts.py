@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -38,6 +39,26 @@ def load_unique_json(data):
         data, object_pairs_hook=object_from_pairs,
         parse_constant=reject_nonstandard_number, parse_float=parse_finite_float,
     )
+
+
+@contextmanager
+def open_regular_artifact(path: Path):
+    """Open a regular artifact without blocking on a substituted pipe."""
+    import stat
+
+    # Explicit caller paths may be aliases. Resolve them once, then reject a
+    # replacement of the resolved file between inspection and opening.
+    path = Path(path).resolve(strict=True)
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError(f"native artifact must be a regular file: {path}")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+             getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(original, opened):
+            raise ValueError(f"native artifact changed before opening: {path}")
+        yield stream
 
 
 def read_bounded_snapshot(path: Path, max_bytes: int):
@@ -136,7 +157,7 @@ def combined_physics_collision_work(shards):
 
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    with open_regular_artifact(path) as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()

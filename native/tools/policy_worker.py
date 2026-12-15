@@ -26,6 +26,7 @@ if __name__ == "__main__":
 import numpy as np
 
 from native_device_config import TORCH_DEVICE_CHOICES
+from native_training_artifacts import file_sha256, open_regular_artifact
 from native_gpu_allocation import (
     rocm_visible_gpu_pci, cuda_visible_gpu_pci, cuda_visible_gpu_uuid,
 )
@@ -664,14 +665,9 @@ def stream_sha256(artifact) -> str:
     return digest.hexdigest()
 
 
-def file_sha256(path: Path) -> str:
-    with path.open("rb") as artifact:
-        return stream_sha256(artifact)
-
-
 def checked_manifest(path: Path, expected_digest: bytes | None = None,
                      resident_models: dict | None = None):
-    with path.open("rb") as stream:
+    with open_regular_artifact(path) as stream:
         manifest_bytes = stream.read(MAX_MANIFEST_BYTES + 1)
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise ValueError("native policy manifest exceeds the 1 MiB limit")
