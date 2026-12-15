@@ -96,16 +96,44 @@ fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
     let typed = Rc::new(RefCell::new(String::new()));
     window.set_input_callback(Box::new(TypedText(Rc::clone(&typed))));
     let mut value = String::new();
+    // Byte offsets always remain on UTF-8 character boundaries.
+    let mut cursor = 0;
     let mut invalid_folder = false;
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
         for character in typed.borrow_mut().drain(..) {
-            if value.len() + character.len_utf8() <= 4096 { value.push(character); }
+            if value.len() + character.len_utf8() <= 4096 {
+                value.insert(cursor, character);
+                cursor += character.len_utf8();
+            }
             invalid_folder = false;
         }
         for key in window.get_keys_pressed(KeyRepeat::Yes) {
             match key {
-                Key::Backspace => { value.pop(); invalid_folder = false; }
+                Key::Home => cursor = 0,
+                Key::End => cursor = value.len(),
+                Key::Left => {
+                    cursor = value[..cursor].char_indices().next_back()
+                        .map_or(0, |(index, _)| index);
+                }
+                Key::Right => {
+                    if let Some(character) = value[cursor..].chars().next() {
+                        cursor += character.len_utf8();
+                    }
+                }
+                Key::Backspace if cursor > 0 => {
+                    let previous = value[..cursor].char_indices().next_back()
+                        .map_or(0, |(index, _)| index);
+                    value.drain(previous..cursor);
+                    cursor = previous;
+                    invalid_folder = false;
+                }
+                Key::Delete if cursor < value.len() => {
+                    let next = cursor + value[cursor..].chars().next()
+                        .expect("cursor is on a character boundary").len_utf8();
+                    value.drain(cursor..next);
+                    invalid_folder = false;
+                }
                 Key::Enter if !value.trim().is_empty() => {
                     let path = current.join(value.trim());
                     match path.canonicalize().and_then(|path| {
@@ -122,7 +150,15 @@ fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
         text::draw_centered(&mut pixels, WIDTH, 76, "Open a folder", 2, TEXT);
         let current_path = current.to_string_lossy();
         text::draw_centered(&mut pixels, WIDTH, 130, text::fit_tail(&current_path, WIDTH - 100), 1, MUTED);
-        text::draw_centered(&mut pixels, WIDTH, 230, text::fit_tail(&value, WIDTH - 100), 1, TEXT);
+        let before = text::fit_tail(&value[..cursor], WIDTH - 100);
+        let remaining = (WIDTH - 100).saturating_sub(text::width(before, 1));
+        let after = text::fit(&value[cursor..], remaining);
+        text::draw_at(&mut pixels, WIDTH, 50, 230, before, 1, TEXT);
+        let caret_x = 50 + text::width(before, 1);
+        text::draw_at(&mut pixels, WIDTH, caret_x, 230, after, 1, TEXT);
+        for y in 230..230 + text::HEIGHT {
+            pixels[y * WIDTH + caret_x] = 0xe8f0fa;
+        }
         if invalid_folder {
             text::draw_centered(&mut pixels, WIDTH, 288, "Choose an existing folder", 1, TEXT);
         }
