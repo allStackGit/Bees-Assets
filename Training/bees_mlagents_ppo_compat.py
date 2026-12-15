@@ -2493,7 +2493,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
     import numpy as np
-    from mlagents.trainers.trajectory import ObsUtil
+    from bees_native_poca_buffer import NativePocaBuffer
     batch_started = time.perf_counter()
     prepare_started = batch_started
     with learner_stage("trajectory.merge_and_normalize"):
@@ -2503,8 +2503,14 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             # Both structured actor and stock POCA critic normalize the same
             # observations. Reuse one bounded CPU copy instead of repeatedly
             # materializing this ~2,048 x 7,743 field with to_ndarray().
+            if isinstance(merged, NativePocaBuffer):
+                observation_field = merged.observation_fields(1)[0]
+            else:
+                from mlagents.trainers.trajectory import ObsUtil
+
+                observation_field = ObsUtil.from_buffer(merged, 1)[0]
             current_observations_cpu = _poca_bounded_observation_tensor(
-                ObsUtil.from_buffer(merged, 1)[0],
+                observation_field,
                 (BEES_OBSERVATION_SIZE,),
             )
         if trainer.is_training:
