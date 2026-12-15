@@ -353,7 +353,10 @@ class _PocaMinibatchPrefetcher:
             max_workers=1,
             thread_name_prefix="bees-poca-prefetch",
         ) if self.enabled else None
-        self.stream = torch.cuda.Stream() if self.enabled else None
+        self.stream = torch.cuda.Stream(device=self.device) if self.enabled else None
+        if self.stream is not None:
+            # Cache promotion may still be queued on the learner stream.
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
 
     def submit(self, indices):
         if not self.enabled:
@@ -384,6 +387,8 @@ class _PocaMinibatchPrefetcher:
     def consume(self, future):
         if future is None:
             return None
+        import torch
+
         wait_started = time.perf_counter()
         selected, marker = future.result()
         _poca_record_timing(
@@ -393,7 +398,16 @@ class _PocaMinibatchPrefetcher:
         events = getattr(_POCA_TIMING_STATE, "cuda_events", None)
         if events is not None:
             events.append(marker)
-        return selected
+        stream = torch.cuda.current_stream(self.device)
+
+        def record_consumer(tensor):
+            if tensor.device.type == "cuda":
+                # The allocator owns these tensors on the copy stream.
+                # Keep their storage live until learner-stream work finishes.
+                tensor.record_stream(stream)
+            return tensor
+
+        return _poca_transform_selected_minibatch(selected, record_consumer)
 
     def close(self):
         if self.executor is not None:
