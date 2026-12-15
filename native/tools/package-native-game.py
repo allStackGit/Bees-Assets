@@ -1217,6 +1217,34 @@ def verify_original_release(manifest: dict, games: list[dict], catalogs: dict,
     return source
 
 
+def verify_workspace_embedded_inputs(directory: Path, inventory: dict) -> None:
+    """Check the Rust workspace's compile-time inputs in a portable release."""
+    workspace = directory / "native"
+    crates = workspace / "crates"
+    literal = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)')
+    manifest_relative = re.compile(
+        r'include_(?:str|bytes)!\(concat!\(\s*env!\("CARGO_MANIFEST_DIR"\),\s*"([^"]+)"\s*\)\)'
+    )
+    for source in crates.rglob("*.rs"):
+        crate = crates / source.relative_to(crates).parts[0]
+        text = source.read_text(encoding="utf-8")
+        for include in re.finditer(r'\binclude_(?:str|bytes)!\(', text):
+            direct = literal.match(text, include.start())
+            rooted = manifest_relative.match(text, include.start())
+            if direct:
+                target = (source.parent / direct.group(1)).resolve()
+            elif rooted:
+                target = (crate / rooted.group(1).lstrip("/")).resolve()
+            else:
+                raise ValueError(f"unsupported native embedded input in {source}")
+            try:
+                relative = target.relative_to(directory).as_posix()
+            except ValueError as error:
+                raise ValueError(f"native workspace depends on an external file: {source}") from error
+            if relative not in inventory or not target.is_file():
+                raise ValueError(f"native workspace embedded input is missing: {relative}")
+
+
 def verify_native_package(directory: Path) -> dict:
     """Verify every released byte and that game/model links are self-contained.
 
@@ -1389,6 +1417,7 @@ def verify_native_package(directory: Path) -> dict:
         )
         if any(name not in expected for name in required):
             raise ValueError("native training release lacks canonical runtime inputs")
+        verify_workspace_embedded_inputs(directory, expected)
         optional_rollout = "policy_rollout.exe" if (
             directory / "bees.exe").is_file() else "policy_rollout"
         if optional_rollout in expected and not (directory / optional_rollout).is_file():
