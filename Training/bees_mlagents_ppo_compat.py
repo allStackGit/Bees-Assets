@@ -6504,6 +6504,8 @@ def install_inactive_continuous_action_masking(
     from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
+    from mlagents.trainers.torch_entities.networks import Critic
+    from mlagents.trainers.torch_entities.decoders import ValueHeads
     from mlagents.trainers.torch_entities.utils import ModelUtils
     if trainer_hooks:
         from mlagents.trainers.poca.trainer import POCATrainer
@@ -9299,10 +9301,16 @@ def install_inactive_continuous_action_masking(
         POCATrainer._update_policy = weighted_poca_update_policy
     _NATIVE_POCA_UPDATE_POLICY = weighted_poca_update_policy
 
-    from bees_native_poca_optimizer import create_native_poca_optimizer_type
+    from bees_native_poca_optimizer import (
+        create_native_poca_critic_type,
+        create_native_poca_optimizer_type,
+    )
 
+    native_critic_type = create_native_poca_critic_type(
+        Critic, MultiAgentNetworkBody, ValueHeads,
+    )
     _NATIVE_POCA_OPTIMIZER_TYPE = create_native_poca_optimizer_type(
-        TorchPOCAOptimizer.POCAValueNetwork,
+        native_critic_type,
         masked_poca_update,
     )
     if trainer_hooks:
