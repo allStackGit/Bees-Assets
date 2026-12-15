@@ -10638,12 +10638,7 @@ def _poca_dual_device_forward(
                                 event = torch.cuda.Event()
                                 event.record(pcopy)
                                 source_ready.set_result(event)
-                            try:
-                                refresh_replica(publish_snapshot)
-                            except BaseException as exc:
-                                if not source_ready.done():
-                                    source_ready.set_exception(exc)
-                                raise
+                            refresh_replica(publish_snapshot)
                             prepared[split],_ = prepare_shard(split,size,secondary,secondary_stream)
                             secondary_stream.wait_stream(scopy)
                         output = run(split,size,secondary,True,replica,state)
@@ -10652,6 +10647,18 @@ def _poca_dual_device_forward(
                 return output, increments
 
             future = executor.submit(submit_secondary)
+            if source_ready is not None:
+                def retire_snapshot(completed):
+                    # Covers cancellation and errors even before the
+                    # secondary worker enters its CUDA stream contexts.
+                    if not source_ready.done():
+                        try:
+                            completed.result()
+                        except BaseException as exc:
+                            source_ready.set_exception(exc)
+                        else:
+                            source_ready.set_exception(RuntimeError("Replica snapshot was not published."))
+                future.add_done_callback(retire_snapshot)
             try:
                 if independent_preparation:
                     prepared[0],_ = prepare_shard(0,split,primary,primary_stream)
