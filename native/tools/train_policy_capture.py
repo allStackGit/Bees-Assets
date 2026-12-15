@@ -1460,6 +1460,7 @@ def _dynamic_trajectories(
         NativeActionLogProbs,
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
+        NativeGroupMembers,
         NativeGroupObservationView,
         NativeGroupStatusRows,
         NativeGroupStatusView,
@@ -1686,7 +1687,7 @@ def _dynamic_trajectories(
                     if observation is not None:
                         next_members.append(mate)
                         observations.append(observation)
-                cached_observations = tuple(next_members), tuple(observations)
+                cached_observations = NativeGroupMembers(tuple(next_members)), tuple(observations)
                 next_group_observation_cache[observation_key] = cached_observations
                 if measurements is not None:
                     measurements["dynamic_next_group_observation_cache_builds"] = (
@@ -1748,6 +1749,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
         NativeActionLogProbs,
         NativeAgentExperience as AgentExperience,
         NativeAgentStatus as AgentStatus,
+        NativeGroupMembers,
         NativeGroupObservationView,
         NativeGroupStatusRows,
         NativeGroupStatusView,
@@ -1876,7 +1878,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
                                 observation_frame[mate]["observations"]
                                 for mate in next_members
                             )
-                            cached_next = next_members, observations
+                            cached_next = NativeGroupMembers(next_members), observations
                             next_group_observation_cache[interval] = cached_next
                         next_members, observations = cached_next
                         next_group = NativeGroupObservationView(

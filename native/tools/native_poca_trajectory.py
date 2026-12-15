@@ -300,6 +300,27 @@ class NativeGroupStatusColumn(Sequence):
         return (self._value(status) for status in self._statuses)
 
 
+class NativeGroupMembers:
+    """Shared ordered agent IDs with an index built only when needed."""
+
+    __slots__ = ("_members", "_indices")
+
+    def __init__(self, members):
+        self._members = members
+        self._indices = None
+
+    def __len__(self):
+        return len(self._members)
+
+    def __iter__(self):
+        return iter(self._members)
+
+    def index(self, agent):
+        if self._indices is None:
+            self._indices = {member: i for i, member in enumerate(self._members)}
+        return self._indices[agent]
+
+
 class NativeGroupObservationView:
     """Read cached teammate observations without copying a whole group row."""
 
