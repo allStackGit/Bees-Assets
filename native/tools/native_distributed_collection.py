@@ -53,7 +53,8 @@ def derive_hub_resource_plan(hub_plan, total_worlds):
         raise ValueError("Hub resource plan must be a JSON object")
     entries = hub_plan.get("collectors")
     if (hub_plan.get("kind") != "native_hub_round_dispatch" or
-            hub_plan.get("schema_version") != 1 or
+            type(hub_plan.get("schema_version")) is not int or
+            hub_plan["schema_version"] != 1 or
             hub_plan.get("schedule_start") is not True or
             hub_plan.get("confirm_unattended_start") is not True or
             not isinstance(entries, list) or not 1 <= len(entries) <= 16 or
@@ -139,7 +140,8 @@ def _issued_allocations(path, baseline):
     """Recover the immutable allocations of an issued round, including on resume."""
     orders = json.loads(path.read_text(encoding="utf-8"))
     if (orders.get("kind") != "native_distributed_collection_orders" or
-            orders.get("schema_version") != 1 or
+            type(orders.get("schema_version")) is not int or
+            orders["schema_version"] != 1 or
             not isinstance(orders.get("jobs"), list)):
         raise ValueError(f"invalid issued native collection order: {path}")
     keys = ("id", "world_start", "world_count", "rollout_workers", "physics_workers",
@@ -482,6 +484,23 @@ def read_bundle_receipt(path):
     return raw
 
 
+def _same_json_value(actual, expected):
+    """Compare receipt values without Python's bool-as-int equivalence."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_json_value(actual[key], value)
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_json_value(left, right)
+            for left, right in zip(actual, expected)
+        )
+    return actual == expected
+
+
 def verify_bundle(path, job, orders):
     # A partially delivered receipt can be arbitrarily large; limit memory
     # before JSON parsing or admitting any optimizer work item.
@@ -510,25 +529,27 @@ def verify_bundle(path, job, orders):
             receipt.get("source_run_contract_sha256"),
         ) == orders["source_run_contract_sha256"]
     expected = (
-        receipt.get("schema_version") == 1 and
+        _same_json_value(receipt.get("schema_version"), 1) and
         receipt.get("kind") == "native_rollout_bundle" and
         receipt.get("collection_id") == job["collection_id"] and
         receipt.get("input_manifest_sha256") == orders["input_manifest_sha256"] and
         receipt.get("input_checkpoint_sha256") == orders["input_checkpoint_sha256"] and
         source_matches and
-        receipt.get("seed_offset") == orders["seed_offset"] and
-        receipt.get("learner_slot") == orders["learner_slot"] and
-        receipt.get("rollout_worlds") == job["world_count"] and
-        receipt.get("rollout_processes") == job["rollout_workers"] and
-        receipt.get("gpu_allocation") == expected_gpu_allocation(job) and
+        _same_json_value(receipt.get("seed_offset"), orders["seed_offset"]) and
+        _same_json_value(receipt.get("learner_slot"), orders["learner_slot"]) and
+        _same_json_value(receipt.get("rollout_worlds"), job["world_count"]) and
+        _same_json_value(receipt.get("rollout_processes"), job["rollout_workers"]) and
+        _same_json_value(receipt.get("gpu_allocation"), expected_gpu_allocation(job)) and
         # Resource constraints belong to the signed work order. Verify
         # explicit allocations rather than trusting collector assertions.
         ("physics_workers" not in job or
-         receipt.get("physics_workers_per_process") == job["physics_workers"]) and
+         _same_json_value(
+             receipt.get("physics_workers_per_process"), job["physics_workers"],
+         )) and
         isinstance(partition, dict) and
         partition.get("source_run_id") == orders["source_run_id"] and
-        partition.get("world_start") == job["world_start"] and
-        partition.get("world_count") == job["world_count"] and
+        _same_json_value(partition.get("world_start"), job["world_start"]) and
+        _same_json_value(partition.get("world_count"), job["world_count"]) and
         isinstance(receipt.get("captures"), list) and receipt["captures"]
     )
     if not expected:
