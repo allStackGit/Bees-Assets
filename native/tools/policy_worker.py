@@ -860,6 +860,37 @@ def share_device_input_staging(policy_map, previous_models=()):
             model.input_staging = existing
 
 
+class _InferenceInputGather:
+    """Reusable host rows for one in-flight model route."""
+
+    def __init__(self):
+        self.observations = None
+        self.allowed = None
+
+    def gather(self, observations, allowed, indices):
+        rows = len(indices)
+        obs, mask = self.observations, self.allowed
+        compatible = (
+            obs is not None and obs.shape[1:] == observations.shape[1:] and
+            obs.dtype == observations.dtype and mask.shape[1:] == allowed.shape[1:] and
+            mask.dtype == allowed.dtype
+        )
+        if not compatible or obs.shape[0] < rows:
+            capacity = rows
+            if compatible:
+                row_bytes = max(1, observations[0:1].nbytes + allowed[0:1].nbytes)
+                growth = min(max(1, obs.shape[0] // 2), max(1, (64 << 20) // row_bytes))
+                capacity = max(rows, min(MAX_BATCH_ROWS, len(observations), obs.shape[0] + growth))
+            self.observations = self.allowed = None
+            obs = np.empty((capacity, *observations.shape[1:]), dtype=observations.dtype)
+            mask = np.empty((capacity, *allowed.shape[1:]), dtype=allowed.dtype)
+            self.observations, self.allowed = obs, mask
+        # The route indices come from flatnonzero on the current batch.
+        np.take(observations, indices, axis=0, out=obs[:rows], mode="clip")
+        np.take(allowed, indices, axis=0, out=mask[:rows], mode="clip")
+        return obs[:rows], mask[:rows]
+
+
 class InferenceOutputBuffers:
     """Retain action and mask arrays across batches, not model-owned state.
 
@@ -874,8 +905,8 @@ class InferenceOutputBuffers:
         self.discrete = np.empty((0, DISCRETE), dtype=np.uint8)
         self.allowed = np.empty((0, MASK_WIDTH), dtype="<f4")
         self.row_indices = np.empty(0, dtype=np.intp)
-        self.gathered_observations = None
-        self.gathered_allowed = None
+        self.input_gather = _InferenceInputGather()
+        self.routed_gathers = {}
         self.behavior = None
         self.action_growths = 0
         self.behavior_allocations = 0
@@ -925,34 +956,45 @@ class InferenceOutputBuffers:
             current.fill(0)
         return current
 
-    def gather_inputs(self, observations, allowed, indices):
-        """Reuse host storage for noncontiguous model routes until readback."""
-        rows = len(indices)
-        obs = self.gathered_observations
-        mask = self.gathered_allowed
-        compatible = (
-            obs is not None and obs.shape[1:] == observations.shape[1:] and
-            obs.dtype == observations.dtype and mask.shape[1:] == allowed.shape[1:] and
-            mask.dtype == allowed.dtype
-        )
-        if not compatible or obs.shape[0] < rows:
-            capacity = rows
-            if compatible:
-                # Grow gradually for fluctuating routes, while limiting
-                # spare storage for the wide observation rows to 64 MiB.
-                row_bytes = max(1, observations[0:1].nbytes + allowed[0:1].nbytes)
-                growth = min(max(1, obs.shape[0] // 2), max(1, (64 << 20) // row_bytes))
-                capacity = max(rows, min(MAX_BATCH_ROWS, len(observations), obs.shape[0] + growth))
-            self.gathered_observations = self.gathered_allowed = None
-            obs = mask = None
-            obs = np.empty((capacity, *observations.shape[1:]), dtype=observations.dtype)
-            mask = np.empty((capacity, *allowed.shape[1:]), dtype=allowed.dtype)
-            self.gathered_observations, self.gathered_allowed = obs, mask
-        # Indices come from flatnonzero on this batch, so they are in range.
-        # Clip mode lets NumPy write directly to out without a full temporary.
-        np.take(observations, indices, axis=0, out=obs[:rows], mode="clip")
-        np.take(allowed, indices, axis=0, out=mask[:rows], mode="clip")
-        return obs[:rows], mask[:rows]
+    def prepare_routes(self, identities):
+        # A queued route owns its workspace through readback. Drop workspaces
+        # for models that have left the batch or been unloaded.
+        active = set(identities)
+        for identity in tuple(self.routed_gathers):
+            if identity not in active:
+                del self.routed_gathers[identity]
+
+    def gather_inputs(self, observations, allowed, indices, *, route=None):
+        """Reuse host storage until this route's prediction has completed."""
+        gather = self.input_gather
+        if route is not None:
+            gather = self.routed_gathers.get(route)
+            if gather is None:
+                gather = self.routed_gathers[route] = _InferenceInputGather()
+        return gather.gather(observations, allowed, indices)
+
+
+def _partition_policy_routes(slots, groups):
+    """Partition large model sets once, preserving source order per model."""
+    slot_to_group = {
+        slot: group_index
+        for group_index, (_, model_slots) in enumerate(groups.values())
+        for slot in model_slots
+    }
+    unique, inverse = np.unique(slots, return_inverse=True)
+    group_for_slot = np.fromiter(
+        (slot_to_group[int(slot)] for slot in unique), dtype=np.intp, count=len(unique),
+    )
+    group_for_row = group_for_slot[inverse]
+    order = np.argsort(group_for_row, kind="stable")
+    counts = np.bincount(group_for_row, minlength=len(groups))
+    result = {}
+    start = 0
+    for identity, count in zip(groups, counts):
+        end = start + int(count)
+        result[identity] = order[start:end]
+        start = end
+    return result
 
 
 def collect_predictions(
@@ -984,6 +1026,9 @@ def collect_predictions(
         if identity not in groups:
             groups[identity] = (model, [])
         groups[identity][1].append(slot_id)
+    # Large opponent pools can contain many distinct resident models. Avoid
+    # rescanning every row for every model, including during queued dispatch.
+    route_indices = _partition_policy_routes(slots, groups) if len(groups) > 4 else {}
     fully_sampled = capture_behavior and all(
         isinstance(model, MlagentsPolicy) for model, _ in groups.values()
     )
@@ -1017,14 +1062,21 @@ def collect_predictions(
     # for any readback. Each request retains its own host input storage.
     # Detailed evaluation timings keep the synchronous path.
     deferred = {}
-    if (forward_timings is None and len(groups) > 1 and
-            all(isinstance(model, MlagentsPolicy) and model.device.type == "cuda"
-                for model, _ in groups.values()) and
-            len({model.device for model, _ in groups.values()}) > 1):
+    queue_routes = (
+        forward_timings is None and len(groups) > 1 and
+        all(isinstance(model, MlagentsPolicy) and model.device.type == "cuda"
+            for model, _ in groups.values()) and
+        len({model.device for model, _ in groups.values()}) > 1
+    )
+    if output_buffers is not None:
+        output_buffers.prepare_routes(groups if queue_routes else ())
+    if queue_routes:
         for identity, (model, model_slots) in groups.items():
-            matching = (slots == model_slots[0] if len(model_slots) == 1
-                        else np.isin(slots, model_slots))
-            indices = np.flatnonzero(matching)
+            indices = route_indices.get(identity)
+            if indices is None:
+                matching = (slots == model_slots[0] if len(model_slots) == 1
+                            else np.isin(slots, model_slots))
+                indices = np.flatnonzero(matching)
             first, last = int(indices[0]), int(indices[-1])
             if last - first + 1 == len(indices):
                 indices = slice(first, last + 1)
@@ -1034,7 +1086,12 @@ def collect_predictions(
                 # The shared gather workspace cannot be overwritten while
                 # an earlier device still reads it. Each queued route owns
                 # its gathered rows until its readback completes.
-                sub_obs, sub_mask = observations[indices], allowed[indices]
+                if output_buffers is None:
+                    sub_obs, sub_mask = observations[indices], allowed[indices]
+                else:
+                    sub_obs, sub_mask = output_buffers.gather_inputs(
+                        observations, allowed, indices, route=identity,
+                    )
                 count = len(indices)
             deferred[identity] = (
                 indices, count, model.enqueue(sub_obs, sub_mask, capture_behavior, queue_readback=True),
@@ -1053,9 +1110,11 @@ def collect_predictions(
             count = rows
             sub_obs, sub_mask = observations, allowed
         else:
-            matching = (slots == model_slots[0] if len(model_slots) == 1
-                        else np.isin(slots, model_slots))
-            indices = np.flatnonzero(matching)
+            indices = route_indices.get(identity)
+            if indices is None:
+                matching = (slots == model_slots[0] if len(model_slots) == 1
+                            else np.isin(slots, model_slots))
+                indices = np.flatnonzero(matching)
             count = len(indices)
             # Contiguous model rows borrow their existing memory even when
             # they arrive through several distinct routing slots.
