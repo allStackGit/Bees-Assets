@@ -372,15 +372,18 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 journal_id = row["journal_id"]
                 run_id = row["run_id"]
             if (row.get("schema_version") != 2 or
+                    not isinstance(journal_id, str) or not journal_id.strip() or
                     not isinstance(run_id, str) or not run_id.strip() or
                     row["journal_id"] != journal_id or row["run_id"] != run_id or
                     type(row["journal_sequence"]) is not int or
                     row["journal_sequence"] != sequence):
                 raise ValueError("mixed or incomplete reward journal")
             world, revision = row["world_id"], row["episode_revision"]
+            if (type(world) is not int or not 0 <= world < (1 << 64) or
+                    type(revision) is not int or not 0 <= revision < (1 << 64)):
+                raise ValueError("invalid or retired world episode in reward journal")
             previous = world_sequences.get(world)
-            if (type(world) is not int or type(revision) is not int or
-                    (previous is not None and revision < previous[0])):
+            if previous is not None and revision < previous[0]:
                 raise ValueError("invalid or retired world episode in reward journal")
             same_episode = previous is not None and revision == previous[0]
             expected = previous[1] if same_episode else 0
