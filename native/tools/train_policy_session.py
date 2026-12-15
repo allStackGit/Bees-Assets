@@ -2656,6 +2656,10 @@ def main():
         # A committed round is always finished before this is consulted.
         operator_stop_file = args.operator_stop_file
         stopped_by_operator = False
+        # Keep the automatically built collector for the whole invocation.
+        # The saved recipe retains its original explicit/automatic choice so
+        # older sessions can resume without changing their identity.
+        local_rollout_binary = binary
         for index in range(first_pending_round, args.rounds + 1):
             if operator_stop_file is not None and operator_stop_file.is_file():
                 stopped_by_operator = True
@@ -2957,6 +2961,11 @@ def main():
                         "--pinned-rollout-bundle", bundle["path"], bundle["sha256"],
                     ])
             else:
+                if local_rollout_binary is None:
+                    from train_policy_round import build_native_rollout_binary
+                    local_rollout_binary = pinned(build_native_rollout_binary())
+                if file_sha256(Path(local_rollout_binary["path"])) != local_rollout_binary["sha256"]:
+                    raise ValueError("native rollout binary changed during this training session")
                 command.extend(["--seed-offset", str(seed_offset)])
                 for option, value in (("--rollout-workers", args.rollout_workers),
                                       ("--rollout-gpus", args.rollout_gpus),
@@ -2966,8 +2975,7 @@ def main():
                                       ("--rollout-world-start", args.rollout_world_start)):
                     if value is not None:
                         command.extend([option, str(value)])
-                if binary is not None:
-                    command.extend(["--rollout-binary", binary["path"]])
+                command.extend(["--rollout-binary", local_rollout_binary["path"]])
             if args.stage_diagnostics:
                 command.append("--stage-diagnostics")
             if finish_optimizer:
