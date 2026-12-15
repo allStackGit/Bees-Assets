@@ -5998,12 +5998,57 @@ def _prepare_poca_observation_union(chunks):
     return chunks.finish_segmented(),time.perf_counter()-started
 
 
-def _prepare_poca_static_lookahead(optimizer, source, observation_future):
-    """Assemble numerical fields concurrently with the same segmented union."""
+def _preload_poca_observation_pool(cache, device, workspace, batch_size):
+    """Overlap the largest immutable transfer with the preceding update.
+
+    The CPU cache remains authoritative until exact FIFO admission. Only
+    one preview exists; no extra execution lane or model access is needed.
+    """
+    from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool
+
+    if (cache is None or device is None or workspace is None
+            or _POCA_OPTIMIZATIONS.cuda_graphs or not sys.platform.startswith("linux")
+            or device.type!="cuda"):
+        return
+    pool = cache["current_obs"][0]
+    groups = cache.get("groupmate_obs")
+    if (not isinstance(pool,CompactObservationPool) or pool.device.type!="cpu"
+            or not isinstance(groups,_PocaPackedGroupObs) or groups.focal_ids is None
+            or not all(p is None or p.values is pool for field in groups.fields for p in field)):
+        return
+    with torch.cuda.device(device):
+        free,total = torch.cuda.mem_get_info(device)
+        reserve,comparable = _poca_workspace_reserve(
+            workspace,_poca_workspace_shape(cache,batch_size),total)
+        # Count actual driver-free bytes only. Reserve room for both the
+        # current optimizer's remaining peak and the upcoming optimizer.
+        # Never trim the allocator or block the active update to admit this.
+        if not comparable or pool.device_bytes+2*reserve>free:
+            return
+        started = time.perf_counter()
+        stream = torch.cuda.Stream(device=device)
+        try:
+            with torch.cuda.stream(stream):
+                resident = pool.to(device)
+            stream.synchronize()
+        except torch.cuda.OutOfMemoryError:
+            stream.synchronize()
+            return
+        cache["_preloaded_observation_pool"] = resident
+        print("[Bees PPO observation preload] "
+              f"bytes={resident.device_bytes} seconds={time.perf_counter()-started:.6f}",
+              flush=True)
+
+
+def _prepare_poca_static_lookahead(optimizer, source, observation_future,
+                                   preload_device=None, workspace=None, batch_size=0):
+    """Assemble immutable numerical fields and overlap observation residency."""
     started = time.perf_counter()
     try:
         cache = _build_poca_static_tensor_cache(optimizer,source,
                                                 observation_future=observation_future)
+        _preload_poca_observation_pool(cache,preload_device,workspace,batch_size)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
@@ -6250,6 +6295,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # These spans already reside on the critic's GPU. Do not count them
     # as bytes requiring admission or retain them after a CPU fallback.
     critic_spans = cache.pop("_critic_value_spans",None)
+    preloaded = cache.pop("_preloaded_observation_pool",None)
     cache_bytes = _poca_tensor_cache_nbytes(cache)
     device = default_device()
     group_cache = cache.get("groupmate_obs")
@@ -6300,7 +6346,18 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         and comparable and isinstance(group_cache, _PocaPackedGroupObs)
         and group_cache_bytes > 0
     )
-    requested = cache_bytes + (group_cache_bytes if group_candidate else 0)
+    # A completed preload is still speculative until this exact buffer
+    # is admitted. Never let it reduce the active optimizer's reserve.
+    preloaded_bytes = 0
+    if (preloaded is not None and shared_pool and preloaded.device==device
+            and preloaded.shape==cache["current_obs"][0].shape
+            and not _POCA_OPTIMIZATIONS.cuda_graphs
+            and cache_bytes-preloaded.device_bytes+reserve_bytes<=free_bytes):
+        preloaded_bytes = preloaded.device_bytes
+    else:
+        preloaded = None
+    needed_bytes = max(0,cache_bytes-preloaded_bytes)
+    requested = needed_bytes + (group_cache_bytes if group_candidate else 0)
     # Eager Linux allocations can reuse this process's cached blocks,
     # just as the primary lookahead does. Do not repeatedly release the
     # whole allocator solely because its warm workspace is not counted as
@@ -6335,7 +6392,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         result["fixed_cache_reason"] = "ragged-group-reserve"
         return cache, result
 
-    if cache_bytes > max(0, int(admission_free) - int(reserve_bytes)):
+    if needed_bytes > max(0, int(admission_free) - int(reserve_bytes)):
         # A wide compact pool need not force the small action, return and
         # mask tensors back through PCIe every epoch. Preserve the immutable
         # CPU observation pool and its group aliases; promote only fixed
@@ -6364,11 +6421,23 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         return cache, result
 
     started = time.perf_counter()
+    source = cache
+    if preloaded is not None:
+        # The preload stream has completed. Record consumption on the
+        # update stream so allocator reuse cannot race its final kernels.
+        consumer = torch.cuda.current_stream(device)
+        for tensor in (preloaded.values,preloaded._device_offsets,preloaded._device_positions):
+            if tensor is not None:
+                tensor.record_stream(consumer)
+        source = dict(cache)
+        source["current_obs"] = [preloaded]
     try:
-        promoted = _poca_promote_cache(cache, device,critic_spans=critic_spans)
+        promoted = _poca_promote_cache(source, device,critic_spans=critic_spans)
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
             raise
+        source = cache
+        preloaded = None
         torch.cuda.empty_cache()
         print(
             "[Bees PPO timing] GPU tensor cache promotion skipped after CUDA OOM; "
@@ -6380,6 +6449,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     promoted["storage"] = "cuda"
     result["storage"] = "cuda"
     result["copy_seconds"] = time.perf_counter() - started
+    result["preloaded_observation_bytes"] = preloaded_bytes
 
     # The original GTX 1660/WDDM behavior remains the fallback. On a
     # Linux GPU with measured workspace headroom, keep the deduplicated
@@ -13139,7 +13209,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if executor is None:
             executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
         union = executor.submit(_prepare_poca_observation_union,source._bees_observation_chunks)
-        future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union)
+        from bees_hub_live_metrics import secondary_learner_share
+        # Use the existing lookahead worker. Restrict transfer overlap to
+        # a dedicated learner GPU and an already measured workspace;
+        # graph capture and dual-device ownership retain their old path.
+        active = getattr(trainer,"_bees_poca_update_future",None)
+        preload_device = (next(trainer.policy.actor.parameters()).device
+                          if active is not None and not active.done()
+                          and not secondary_learner_share() else None)
+        workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
+        future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union,
+                                 preload_device,workspace,int(trainer.hyperparameters.batch_size))
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
 
     def _schedule_poca_value_input(trainer, step, boundary):
