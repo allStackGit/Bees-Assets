@@ -3775,6 +3775,14 @@ class _PocaCpuMinibatchPreparer:
     def _prepare(self, indices):
         import torch
 
+        # CUDA's current device is thread-local. Pinning on a worker must use
+        # this learner rank's device rather than implicitly initializing GPU 0.
+        with torch.cuda.device(self.device):
+            return self._prepare_cpu(indices)
+
+    def _prepare_cpu(self, indices):
+        import torch
+
         started = time.perf_counter()
         observation_source = _poca_select_group_prepare_source(
             self.group_source,
