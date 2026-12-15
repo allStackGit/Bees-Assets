@@ -632,45 +632,88 @@ def native_poca_complete_trajectory(
     )
 
     global_advantages = None
+    global_advantages_field = buffer[FieldKey.ADVANTAGES]
+    global_advantages_in_field = False
     advantage_count = 0
+
+    def float32_field_view(field):
+        view = getattr(field, "_numeric_array_view", None)
+        if callable(view):
+            values = view()
+            if (values is not None and values.ndim == 1 and
+                    values.dtype == np.float32):
+                return values
+        return None
+
     for name, reward_signal in reward_signals.items():
         rewards = buffer[(RewardPrefix.REWARDS, name)]
         reward_total = reward_signal.evaluate_into(buffer, rewards)
         trainer.collected_rewards[name][agent_id] += reward_total
 
-        local_rewards = np.asarray(rewards, dtype=np.float32)
-        baseline = np.asarray(
-            buffer[(RewardPrefix.BASELINES, name)], dtype=np.float32,
-        )
-        value_rows = value_estimates[name]
-        if (
-            isinstance(value_rows, np.ndarray)
-            and value_rows.dtype == np.float32
-            and value_rows.flags.writeable
-        ):
-            # The copied scalar rows above preserve old values for PPO clipping.
-            values = value_rows
-        else:
-            values = np.asarray(
-                buffer[(RewardPrefix.VALUE_ESTIMATES, name)],
-                dtype=np.float32,
+        local_rewards = float32_field_view(rewards)
+        if local_rewards is None:
+            local_rewards = np.asarray(rewards, dtype=np.float32)
+        baseline_field = buffer[(RewardPrefix.BASELINES, name)]
+        baseline = float32_field_view(baseline_field)
+        if baseline is None:
+            baseline = np.asarray(baseline_field, dtype=np.float32)
+        values_field = buffer[(RewardPrefix.VALUE_ESTIMATES, name)]
+        returns_field = buffer[(RewardPrefix.RETURNS, name)]
+        if values_field is returns_field:
+            raise RuntimeError(
+                "native POCA rollout values and computed returns "
+                "must be distinct fields"
             )
-        returns = native_poca_lambda_return_inplace(
-            local_rewards,
-            values,
-            reward_signal.gamma,
-            lambd,
-            value_next[name],
-        )
-        local_advantages = returns - baseline
-        buffer[(RewardPrefix.RETURNS, name)].set(returns)
-        buffer[(RewardPrefix.ADVANTAGE, name)].set(local_advantages)
+        values_view = float32_field_view(values_field)
+        if values_view is None:
+            # Materializing the list-backed rollout field already gives
+            # returns an independent writable array; reuse that allocation.
+            returns = np.asarray(values_field, dtype=np.float32)
+            returns = native_poca_lambda_return_inplace(
+                local_rewards,
+                returns,
+                reward_signal.gamma,
+                lambd,
+                value_next[name],
+            )
+            returns_field.set(returns)
+        else:
+            # Borrowed native storage holds the clipped-loss predictions,
+            # so copy those rows into the distinct returns field first.
+            returns_field.extend(values_view)
+            returns_view = float32_field_view(returns_field)
+            if returns_view is None:
+                returns = np.asarray(returns_field, dtype=np.float32)
+            else:
+                returns = returns_view
+            returns = native_poca_lambda_return_inplace(
+                local_rewards,
+                returns,
+                reward_signal.gamma,
+                lambd,
+                value_next[name],
+            )
+            if returns_view is None:
+                returns_field.set(returns)
+        advantage_field = buffer[(RewardPrefix.ADVANTAGE, name)]
+        set_difference = getattr(advantage_field, "set_difference", None)
+        if callable(set_difference):
+            advantage = set_difference(returns, baseline)
+        else:
+            advantage = returns - baseline
+            advantage_field.set(advantage)
         if global_advantages is None:
-            global_advantages = local_advantages.copy()
+            global_advantages_field.set(advantage)
+            global_advantages = float32_field_view(global_advantages_field)
+            global_advantages_in_field = global_advantages is not None
+            if global_advantages is None:
+                global_advantages = np.array(
+                    advantage, dtype=np.float32, copy=True,
+                )
         else:
             np.add(
                 global_advantages,
-                local_advantages,
+                advantage,
                 out=global_advantages,
                 casting="unsafe",
             )
@@ -680,7 +723,8 @@ def native_poca_complete_trajectory(
         np.float32(advantage_count),
         out=global_advantages,
     )
-    buffer[FieldKey.ADVANTAGES].set(global_advantages)
+    if not global_advantages_in_field:
+        global_advantages_field.set(global_advantages)
 
     append_native_buffer = getattr(trainer, "append_trajectory_buffer", None)
     if append_native_buffer is None:
@@ -695,6 +739,14 @@ def native_poca_complete_trajectory(
             trainer._update_end_episode_stats(agent_id, trainer.optimizer)
         else:
             complete_episode(agent_id)
+        if trajectory.all_group_dones_reached:
+            group_returns = getattr(
+                trainer, "group_returns_since_policy_update", None,
+            )
+            if group_returns is not None:
+                group_returns.append(
+                    trainer.collected_group_rewards.get(agent_id, 0.0)
+                )
         if not trajectory.all_group_dones_reached:
             trainer.collected_group_rewards.pop(agent_id)
 

@@ -511,153 +511,17 @@ class NativePocaRound:
         self, trajectory, trajectory_buffer, value_estimates,
         baseline_estimates, value_next,
     ):
-        """Own reward evaluation, POCA returns, and buffer admission."""
-        import numpy as np
-        from bees_native_poca_optimizer import (
-            native_poca_lambda_return_inplace,
-            validate_native_poca_reward_signals,
-            validate_native_poca_trajectory_estimates,
-        )
+        """Complete rewards and append the trajectory through the shared native path."""
+        from bees_native_poca_optimizer import native_poca_complete_trajectory
 
-        from bees_native_poca_buffer import (
-            NativePocaFieldKey as FieldKey,
-            NativePocaRewardKeyPrefix as RewardPrefix,
-        )
-
-        agent_id = trajectory.agent_id
-        reward_signals = self.reward_signals
-        validate_native_poca_reward_signals(reward_signals)
-        validate_native_poca_trajectory_estimates(
-            reward_signals,
-            trajectory_buffer.num_experiences,
+        native_poca_complete_trajectory(
+            self,
+            trajectory,
+            trajectory_buffer,
             value_estimates,
             baseline_estimates,
             value_next,
         )
-        for name, values in value_estimates.items():
-            trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)].extend(values)
-            trajectory_buffer[(RewardPrefix.BASELINES, name)].extend(
-                baseline_estimates[name]
-            )
-
-        self.collected_rewards["environment"][agent_id] += np.sum(
-            trajectory_buffer[FieldKey.ENVIRONMENT_REWARDS]
-        )
-        self.collected_group_rewards[agent_id] += np.sum(
-            trajectory_buffer[FieldKey.GROUP_REWARD]
-        )
-
-        for name, reward_signal in reward_signals.items():
-            reward_field = trajectory_buffer[(RewardPrefix.REWARDS, name)]
-            reward_total = reward_signal.evaluate_into(
-                trajectory_buffer, reward_field,
-            )
-            self.collected_rewards[name][agent_id] += reward_total
-
-        global_advantages = None
-        global_advantages_field = trajectory_buffer[FieldKey.ADVANTAGES]
-        global_advantages_in_field = False
-        advantage_count = 0
-
-        def float32_field_view(field):
-            view = getattr(field, "_numeric_array_view", None)
-            if callable(view):
-                values = view()
-                if (values is not None and values.ndim == 1 and
-                        values.dtype == np.float32):
-                    return values
-            return None
-
-        for name, reward_signal in reward_signals.items():
-            reward_field = trajectory_buffer[(RewardPrefix.REWARDS, name)]
-            baseline_field = trajectory_buffer[(RewardPrefix.BASELINES, name)]
-            values_field = trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)]
-            local_rewards = float32_field_view(reward_field)
-            if local_rewards is None:
-                local_rewards = np.asarray(reward_field, dtype=np.float32)
-            baseline = float32_field_view(baseline_field)
-            if baseline is None:
-                baseline = np.asarray(baseline_field, dtype=np.float32)
-            returns_field = trajectory_buffer[(RewardPrefix.RETURNS, name)]
-            if values_field is returns_field:
-                raise RuntimeError(
-                    "native POCA rollout values and computed returns "
-                    "must be distinct fields"
-                )
-            values_view = float32_field_view(values_field)
-            if values_view is None:
-                # Materializing the list-backed rollout field already gives
-                # returns an independent writable array; reuse that allocation.
-                returns = np.asarray(values_field, dtype=np.float32)
-                returns = native_poca_lambda_return_inplace(
-                    local_rewards,
-                    returns,
-                    reward_signal.gamma,
-                    self.lambd,
-                    value_next[name],
-                )
-                returns_field.set(returns)
-            else:
-                # Borrowed native storage holds the clipped-loss predictions,
-                # so copy those rows into the distinct returns field first.
-                returns_field.extend(values_view)
-                returns_view = float32_field_view(returns_field)
-                if returns_view is None:
-                    returns = np.asarray(returns_field, dtype=np.float32)
-                else:
-                    returns = returns_view
-                returns = native_poca_lambda_return_inplace(
-                    local_rewards,
-                    returns,
-                    reward_signal.gamma,
-                    self.lambd,
-                    value_next[name],
-                )
-                if returns_view is None:
-                    returns_field.set(returns)
-            advantage_field = trajectory_buffer[(RewardPrefix.ADVANTAGE, name)]
-            set_difference = getattr(advantage_field, "set_difference", None)
-            if callable(set_difference):
-                advantage = set_difference(returns, baseline)
-            else:
-                advantage = returns - baseline
-                advantage_field.set(advantage)
-            if global_advantages is None:
-                global_advantages_field.set(advantage)
-                global_advantages = float32_field_view(
-                    global_advantages_field,
-                )
-                global_advantages_in_field = global_advantages is not None
-                if global_advantages is None:
-                    global_advantages = np.array(
-                        advantage, dtype=np.float32, copy=True,
-                    )
-            else:
-                np.add(
-                    global_advantages,
-                    advantage,
-                    out=global_advantages,
-                    casting="unsafe",
-                )
-            advantage_count += 1
-
-        np.divide(
-            global_advantages,
-            np.float32(advantage_count),
-            out=global_advantages,
-        )
-        if not global_advantages_in_field:
-            global_advantages_field.set(global_advantages)
-        self.append_trajectory_buffer(trajectory_buffer)
-        trajectory_buffer.reset_agent()
-
-        if trajectory.done_reached:
-            self.complete_episode(agent_id)
-            if trajectory.all_group_dones_reached:
-                self.group_returns_since_policy_update.append(
-                    self.collected_group_rewards.get(agent_id, 0.0)
-                )
-            self.collected_group_rewards.pop(agent_id, None)
 
     def update(self):
         """Apply one learner update through the installed native POCA kernel."""
