@@ -1924,7 +1924,7 @@ def start_resident_learner_service(root, python):
     service_environment["BEES_NATIVE_LEARNER_SERVICE_TOKEN"] = secrets.token_hex(32)
     with service_log.open("ab") as stream:
         process = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=stream,
+            command, stdin=subprocess.PIPE, stdout=stream,
             stderr=subprocess.STDOUT, env=service_environment,
         )
     deadline = time.monotonic() + 30

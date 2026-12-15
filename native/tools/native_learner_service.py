@@ -8,11 +8,23 @@ from pathlib import Path
 import secrets
 import socketserver
 import sys
+import threading
 import traceback
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # The session controller owns the write end of stdin. If it exits or
+    # crashes, retire this process even while it is busy optimizing. A raw
+    # descriptor read avoids holding Python's buffered stdin lock at exit.
+    def _watch_session_controller():
+        try:
+            os.read(0, 1)
+        finally:
+            os._exit(1)
+
+    threading.Thread(target=_watch_session_controller, daemon=True).start()
 
 from train_policy_capture import clear_resident_learner, main as train_capture
 from native_training_artifacts import atomic_json
