@@ -2157,7 +2157,7 @@ def _poca_group_obs_tensors_from_buffer(
 
 
 def _evaluate_poca_trajectory_batch(
-    trainer, merged, trajectories, current_observations_cpu
+    trainer, merged, trajectories, current_observations_cpu, current_observations_device,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -2190,14 +2190,7 @@ def _evaluate_poca_trajectory_batch(
     try:
         with torch.no_grad():
             with learner_stage("trajectory.current_observations"):
-                from bees_native_policy_contract import default_device
-
-                current_obs = [
-                    current_observations_cpu.to(
-                        device=default_device(),
-                        non_blocking=False,
-                    )
-                ]
+                current_obs = [current_observations_device]
             current_counts = _poca_groupmate_counts(
                 trainer.policy,
                 merged,
@@ -2495,6 +2488,14 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 observation_field,
                 (BEES_OBSERVATION_SIZE,),
             )
+        # Normalization and value inference consume the same observations.
+        # Transfer once and retain the device tensor through both stages.
+        with learner_stage("trajectory.current_observations"):
+            from bees_native_policy_contract import default_device
+
+            current_observations_device = current_observations_cpu.to(
+                device=default_device(), non_blocking=False,
+            )
         if trainer.is_training:
             actor_vector = (
                 trainer.policy.actor.network_body
@@ -2512,6 +2513,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     normalizer = vector.normalizer
                     values = current_observations_cpu
                     if normalizer is not None:
+                        if (current_observations_device.device == normalizer.running_mean.device and
+                                current_observations_device.dtype == normalizer.running_mean.dtype):
+                            values = current_observations_device
                         values = values.to(
                             device=normalizer.running_mean.device,
                             dtype=normalizer.running_mean.dtype,
@@ -2526,13 +2530,14 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             merged,
             trajectories,
             current_observations_cpu,
+            current_observations_device,
         )
     evaluate_seconds = time.perf_counter() - evaluate_started
     # The critic pass has returned detached NumPy value arrays. Bookkeeping
     # below consumes the per-trajectory buffers, not this merged reference
     # list or its dense focal-observation copy. Release both before those
     # buffers are expanded into the next PPO update buffer.
-    del merged, current_observations_cpu
+    del merged, current_observations_cpu, current_observations_device
 
     complete_started = time.perf_counter()
     with learner_stage("trajectory.complete_bookkeeping"):
