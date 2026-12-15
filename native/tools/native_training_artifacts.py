@@ -155,12 +155,40 @@ def combined_physics_collision_work(shards):
     }
 
 
-def file_sha256(path: Path) -> str:
+def _artifact_sha256(path: Path, *, normalize_line_endings=False) -> str:
+    path = Path(path)
     digest = hashlib.sha256()
     with open_regular_artifact(path) as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
+        before = os.fstat(stream.fileno())
+        remaining = before.st_size
+        pending_cr = False
+        while remaining:
+            block = stream.read(min(1024 * 1024, remaining))
+            if not block:
+                raise ValueError(f"native artifact changed while hashing: {path}")
+            remaining -= len(block)
+            if normalize_line_endings:
+                if pending_cr:
+                    block = b"\r" + block
+                # Defer a trailing CR in case its LF starts the next block.
+                pending_cr = block.endswith(b"\r")
+                if pending_cr:
+                    block = block[:-1]
+                block = block.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            digest.update(block)
+        if pending_cr:
+            digest.update(b"\n")
+        after = os.fstat(stream.fileno())
+        if (not os.path.samestat(before, path.stat()) or
+                (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError(f"native artifact changed while hashing: {path}")
     return digest.hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    """Hash a stable regular artifact without following an expanding file."""
+    return _artifact_sha256(path)
 
 
 def native_file_digests(paths, *, normalize_source=False, normalize_python=False):
@@ -567,32 +595,7 @@ def normalized_python_source_sha256(path: Path) -> str:
     line endings. Normalize source line endings only: checkpoints, scenario
     JSON and captured binary data retain strict raw-byte identities.
     """
-    digest = hashlib.sha256()
-    with open_regular_artifact(path) as stream:
-        before = os.fstat(stream.fileno())
-        remaining = before.st_size
-        pending_cr = False
-        while remaining:
-            block = stream.read(min(1024 * 1024, remaining))
-            if not block:
-                raise ValueError(f"native source changed while hashing: {path}")
-            remaining -= len(block)
-            if pending_cr:
-                block = b"\r" + block
-            # A CRLF pair may straddle two reads. Defer a trailing CR until
-            # its successor is known, including a standalone CR at EOF.
-            pending_cr = block.endswith(b"\r")
-            if pending_cr:
-                block = block[:-1]
-            digest.update(block.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
-        if pending_cr:
-            digest.update(b"\n")
-        after = os.fstat(stream.fileno())
-        if (not os.path.samestat(before, path.stat()) or
-                (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-            raise ValueError(f"native source changed while hashing: {path}")
-    return digest.hexdigest()
+    return _artifact_sha256(path, normalize_line_endings=True)
 
 
 def policy_runtime_sha256(*, root: Path | None = None) -> str:
