@@ -48,7 +48,8 @@ from native_distributed_collection import (
 )
 from transfer_policy_bundle import artifact_paths, verify_bundle_files
 from native_windows_rollout_job import (
-    owned_process_signals, start_windows_owned_process, stop_unassigned_windows_process,
+    bind_linux_session_parent, owned_process_signals, start_windows_owned_process,
+    stop_unassigned_windows_process,
 )
 from native_gpu_allocation import (
     parse_rollout_gpus, validate_gpu_allocation, validate_leased_gpu_inference,
@@ -2297,4 +2298,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     with owned_process_signals():
+        bind_linux_session_parent()
         main()

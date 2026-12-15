@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import os
 import subprocess
 import signal
+import sys
 import threading
 
 
@@ -33,6 +34,26 @@ def owned_process_signals():
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+
+
+def bind_linux_session_parent():
+    """Unwind owned work if the launching session dies unexpectedly on Linux."""
+    expected = os.environ.pop("BEES_NATIVE_SESSION_PARENT_PID", None)
+    if expected is None:
+        return
+    if sys.platform != "linux" or not expected.isdecimal():
+        raise ValueError("invalid native session parent identity")
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+    prctl.restype = ctypes.c_int
+    # PR_SET_PDEATHSIG. Install the signal before checking the parent to
+    # cover a controller exit between process creation and this call.
+    if prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    if os.getppid() != int(expected):
+        raise SystemExit(128 + signal.SIGTERM)
 
 
 class _BasicLimit(ctypes.Structure):

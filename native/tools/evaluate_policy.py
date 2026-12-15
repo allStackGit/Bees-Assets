@@ -22,7 +22,9 @@ if __name__ == "__main__":
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from native_device_config import TORCH_DEVICE_CHOICES
-from native_windows_rollout_job import owned_process_signals, run_owned_native_process
+from native_windows_rollout_job import (
+    bind_linux_session_parent, owned_process_signals, run_owned_native_process,
+)
 from native_mission_contract import level_has_goal, verified_policy_observations
 from native_training_artifacts import (file_sha256, check_learner, sync_directory, atomic_json,
                                        native_input_dependencies,
@@ -902,4 +904,5 @@ def main():
 
 if __name__ == "__main__":
     with owned_process_signals():
+        bind_linux_session_parent()
         main()

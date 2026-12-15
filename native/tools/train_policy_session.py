@@ -1896,8 +1896,12 @@ def launch_round(command, log_path, *, finish_optimizer=False):
                     command, stdout=stream, stderr=subprocess.STDOUT,
                 )
             else:
+                environment = os.environ.copy()
+                if sys.platform == "linux":
+                    environment["BEES_NATIVE_SESSION_PARENT_PID"] = str(os.getpid())
                 process = subprocess.Popen(
                     command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                    env=environment,
                 )
                 job = None
             try:
