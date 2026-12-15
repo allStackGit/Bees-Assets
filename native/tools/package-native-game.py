@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -32,6 +33,39 @@ from original_source_manifest import challenge_authoring_sha256
 from native_training_artifacts import publish_new_directory
 
 ROOT = Path(__file__).resolve().parents[2]
+# Published missions were authored against this historical script. Later
+# authoring changes must not invalidate their immutable source receipts.
+HISTORICAL_SOURCE_BLOBS = {
+    ("native/tools/author_original_unity_level.py",
+     "022a2899e7c3ebf98ef4a8f119297c7173e9b210fc7c28a576c67f9aa4bbd902"):
+        "d1fb88207d3935964bf426c1173e9701c835a875",
+    ("native/tools/native_training_artifacts.py",
+     "96197deb6b90264b8902ad7e8a2195c691d53000c0e96b3f8ba4f8831af7915b"):
+        "6bdd05584d1dd77138b92ef81f8c813f7d7317af",
+}
+
+
+def verify_historical_source(name: str, expected: str) -> bool:
+    """Verify a specifically pinned historical source from local Git objects."""
+    if not isinstance(name, str) or not isinstance(expected, str):
+        return False
+    blob = HISTORICAL_SOURCE_BLOBS.get((name, expected))
+    if blob is None:
+        return False
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "blob", blob],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(
+            f"Historical source {name} requires Git and its local object {blob}"
+        ) from error
+    return hashlib.sha256(result.stdout).hexdigest() == expected
+
+
 AUDIO_SOURCE = ROOT / "native/crates/bees-host/src/game_audio.rs"
 EXAMPLES = (
     "native-duel", "native-skirmish", "native-two-player",
@@ -1049,6 +1083,7 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
     if not isinstance(missions, list) or len(missions) != 12:
         raise ValueError("original release requires all twelve source-authored campaign missions")
     verified_source_digests = {}
+    verified_historical_sources = set()
     for index, mission in enumerate(missions, start=1):
         if not isinstance(mission, dict) or mission.get("mission_index") != index:
             raise ValueError("original campaign mission identity is missing or out of order")
@@ -1077,9 +1112,13 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
                 verified_source_digests[name] = file_sha256(path)
             actual = verified_source_digests[name]
             if actual != expected:
-                raise ValueError(
-                    f"original mission {index} is stale against source file {name}"
-                )
+                identity = (name, expected)
+                if identity not in verified_historical_sources:
+                    if not verify_historical_source(name, expected):
+                        raise ValueError(
+                            f"original mission {index} is stale against source file {name}"
+                        )
+                    verified_historical_sources.add(identity)
 
     def career(kind: str, name: str, expected_sha: str, prefix: str,
                start: int, count: int) -> dict:
@@ -1130,7 +1169,13 @@ def original_release_collection(root: Path) -> tuple[Path, dict]:
                 challenge.get("source_challenge_catalog_sha256") !=
                     file_sha256(challenge_source)):
             raise ValueError("original Challenge assets are stale against Unity source levels")
-        if challenge.get("source_authoring_sha256") != challenge_authoring_sha256(ROOT):
+        current_sources = challenge_authoring_sha256(ROOT)
+        published_sources = challenge.get("source_authoring_sha256")
+        if (not isinstance(published_sources, dict) or
+                published_sources.keys() != current_sources.keys() or
+                any(current_sources[name] != expected and
+                    not verify_historical_source(name, expected)
+                    for name, expected in published_sources.items())):
             raise ValueError("original Challenge assets are stale against native authoring sources")
         entry = career("challenge", challenge.get("challenge_catalog"),
                        challenge.get("challenge_catalog_sha256"), "challenge-{:02d}", 0, 10)

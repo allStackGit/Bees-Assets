@@ -3,3 +3,16 @@
 
 # Importers compare deterministic JSON bytes on Windows and Linux.
 native/assets/*.json text eol=lf
+
+# Published native collections and their authoring receipts hash source bytes.
+# Keep these inputs identical in Windows and Linux checkouts.
+native/tools/*.py text eol=lf
+native/tools/*.mjs text eol=lf
+native/examples/*.json text eol=lf
+native/examples/**/*.json text eol=lf
+native/crates/**/*.rs text eol=lf
+native/crates/**/Cargo.toml text eol=lf
+native/Cargo.toml text eol=lf
+native/Cargo.lock text eol=lf
+Scripts/**/*.cs text eol=lf
+Scripts/Data/*.json text eol=lf
