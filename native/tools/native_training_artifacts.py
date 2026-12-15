@@ -334,6 +334,7 @@ def learner_runtime_sha256(*, root: Path | None = None) -> str:
         "Training/bees_native_poca_optimizer.py",
         "Training/bees_native_poca_update.py",
         "Training/bees_poca_group_cache.py",
+        "Training/bees_poca_minibatch.py",
         "Training/bees_poca_runtime_state.py",
         "Training/bees_mlagents_ppo_compat.py",
         "Training/bees_mlagents_factorized_poca.py",

@@ -1,7 +1,7 @@
 """Bees POCA update orchestration and optimizer scheduling.
 
-Shared tensor preparation and profiling helpers currently live in the compatibility
-module so legacy trainer checkpoints retain the same update path.
+Native minibatch selection and group observation storage have separate owners.
+The shared update orchestration also supplies the legacy trainer path.
 """
 
 import time
