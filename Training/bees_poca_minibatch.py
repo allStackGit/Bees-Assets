@@ -59,6 +59,47 @@ def _poca_move_cache_tensors(value, device):
         moved.clear()
 
 
+def _poca_pack_small_minibatch_tensors(tensors, indices, device, staging):
+    """Gather small CPU fields into one transfer per dtype.
+
+    Returned tensors are views into the transferred allocation. The caller owns
+    their lifetime on the consumer stream just like individually gathered rows.
+    """
+    import torch
+
+    groups = {}
+    seen = set()
+    for tensor in tensors:
+        if (tensor is None or tensor.device.type != "cpu" or tensor.ndim == 0 or
+                tensor.numel() == 0 or tensor[0].numel() > 512 or id(tensor) in seen):
+            continue
+        seen.add(id(tensor))
+        groups.setdefault(tensor.dtype, []).append(tensor)
+
+    selected = {}
+    for dtype, fields in groups.items():
+        if len(fields) < 2:
+            continue
+        shapes = [(len(indices), *field.shape[1:]) for field in fields]
+        sizes = [len(indices) * field[0].numel() for field in fields]
+        total = sum(sizes)
+        packed = (
+            staging.allocate((total,), dtype) if staging is not None
+            else torch.empty(total, dtype=dtype, device="cpu", pin_memory=True)
+        )
+        offset = 0
+        for field, shape, size in zip(fields, shapes, sizes):
+            destination = packed[offset:offset + size].view(shape)
+            torch.index_select(field, 0, indices, out=destination)
+            offset += size
+        transferred = packed.to(device=device, non_blocking=True)
+        offset = 0
+        for field, shape, size in zip(fields, shapes, sizes):
+            selected[id(field)] = transferred[offset:offset + size].view(shape)
+            offset += size
+    return selected
+
+
 def _select_poca_update_tensor_cache(
     cache,
     indices,
@@ -93,8 +134,12 @@ def _select_poca_update_tensor_cache(
         device=index_device,
     )
     device_indices = {index_tensor.device: index_tensor}
+    packed_small = {}
 
     def take(tensor):
+        selected = packed_small.get(id(tensor))
+        if selected is not None:
+            return selected
         local_index = device_indices.get(tensor.device)
         if local_index is None:
             local_index = index_tensor.to(device=tensor.device)
@@ -136,6 +181,24 @@ def _select_poca_update_tensor_cache(
         if selected_groupmate_counts.size
         else 0
     )
+    if (cache.get("native_buffer", False) and non_blocking and
+            device.type == "cuda" and index_tensor.device.type == "cpu"):
+        group_count = min(
+            max_groupmates,
+            max(len(cache["group_continuous"]), len(cache["group_discrete"])),
+        )
+        small_fields = [
+            cache["continuous_actions"], cache["discrete_actions"],
+            cache["action_masks"], cache["loss_masks"], cache["advantages"],
+            cache["old_log_probs"], cache["movement_activity"],
+            *cache["returns"].values(), *cache["old_values"].values(),
+            *cache["old_baselines"].values(),
+            *cache["group_continuous"][:group_count],
+            *cache["group_discrete"][:group_count],
+        ]
+        packed_small = _poca_pack_small_minibatch_tensors(
+            small_fields, index_tensor, device, pinned_staging,
+        )
     selected_faction = cache["faction_values"][indices]
     bee_weight = np.clip(
         (selected_faction.astype(np.float32, copy=False) + 1.0) * 0.5,
