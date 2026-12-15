@@ -841,7 +841,10 @@ def native_poca_batched_lambda_returns(rewards, values, lengths, bootstrap, gamm
             rewards.shape != (int(lengths.sum()),) or bootstrap.shape != lengths.shape):
         raise ValueError("native POCA return batch has invalid scalar rows")
     returns = np.empty_like(values)
-    returns[ends] = rewards[ends] + gamma * bootstrap
+    # NumPy scalar and array multiplication can promote Python floats
+    # differently. Match the scalar recurrence at the terminal boundary too.
+    bootstrap_dtype = np.asarray(gamma * np.float32(1)).dtype
+    returns[ends] = rewards[ends] + gamma * bootstrap.astype(bootstrap_dtype, copy=False)
     # NumPy versions differ in scalar promotion. Match the scalar recurrence's
     # intermediate types before assigning each result back to float32.
     carry = gamma * lambd
