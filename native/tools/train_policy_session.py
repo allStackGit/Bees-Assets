@@ -2966,6 +2966,7 @@ def main():
                         if "bundle_archive_inbox" in recipe else None
                     ),
                     check_unfinished=hub_barrier,
+                    delivery_event=receiver.delivery_event if receiver is not None else None,
                 )
                 collector_barrier_wall_seconds = time.monotonic() - barrier_started
                 if receiver is not None:

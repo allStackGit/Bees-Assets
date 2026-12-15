@@ -836,9 +836,10 @@ def verify_bundle(path, job, orders):
 
 
 def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
-                         archive_inbox=None, check_unfinished=None):
+                         archive_inbox=None, check_unfinished=None, delivery_event=None):
     """Verify delivered bundles concurrently and return them in issued order."""
-    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
     from transfer_policy_bundle import verify_bundle_files, import_bundle_archive
 
     if not inbox.is_dir():
@@ -885,11 +886,17 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
     pending = {}
     submitted = set()
     next_hub_check = 0.0
+    wake = delivery_event if delivery_event is not None else Event()
     workers = min(4, len(jobs))
     # Keep both active verification and queued work bounded. Large captures
     # are hashed as streams by verify_bundle_files; no bundle is loaded here.
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bees-bundle-verify") as pool:
         while len(results) < len(jobs):
+            # Clear before inspecting receipts and futures. A completion
+            # after this point wakes the wait, and an earlier one is visible
+            # in the scan below. Shared directories still need periodic
+            # checks because external publishers cannot signal this event.
+            wake.clear()
             for job in jobs:
                 job_id = job["id"]
                 if job_id in submitted or len(pending) >= workers:
@@ -902,7 +909,9 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
                 if not receipt_exists and not archive_exists:
                     continue
                 submitted.add(job_id)
-                pending[pool.submit(verify_delivery, job)] = job_id
+                future = pool.submit(verify_delivery, job)
+                pending[future] = job_id
+                future.add_done_callback(lambda _future: wake.set())
 
             # Only missing deliveries belong to the Hub barrier. Verification
             # can continue after the delivery deadline without reclassifying
@@ -922,10 +931,10 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
             if missing and timeout_seconds > 0 and time.monotonic() - started >= timeout_seconds:
                 raise TimeoutError(f"distributed native collectors have not delivered: {missing}")
 
-            if not pending:
-                time.sleep(1.0)
+            done = [future for future in pending if future.done()]
+            if not done:
+                wake.wait(timeout=1.0)
                 continue
-            done, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
             for future in done:
                 job_id = pending.pop(future)
                 verified, imported, receipt = future.result()

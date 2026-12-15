@@ -562,6 +562,8 @@ class BundleReceiver:
         self.upload_and_verify_seconds = 0.0
         self.completed_uploads = 0
         self.lock = threading.Lock()
+        self.idle = threading.Condition(self.lock)
+        self.delivery_event = threading.Event()
         self.server = LimitedHTTPServer((host, port), _receiver_handler(self))
         self.tls_enabled = tls_cert is not None
         if (tls_cert is None) != (tls_key is None):
@@ -663,8 +665,11 @@ class BundleReceiver:
             state["path"].unlink(missing_ok=True)
 
     def deactivate(self):
-        with self.lock:
-            if self.inflight:
+        with self.idle:
+            # A receipt can be visible just before its HTTP handler releases
+            # the claim. Finish that handoff before retiring the orders.
+            if not self.idle.wait_for(lambda: not self.inflight,
+                                      timeout=CLIENT_SOCKET_TIMEOUT_SECONDS):
                 raise ValueError("cannot deactivate issued native round during active uploads")
             staged = list(self.staged_uploads.values())
             self.staged_uploads.clear()
@@ -726,8 +731,10 @@ class BundleReceiver:
             return orders, job
 
     def release(self, collector_id):
-        with self.lock:
+        with self.idle:
             self.inflight.discard(collector_id)
+            self.idle.notify_all()
+        self.delivery_event.set()
 
     def _issued_stage_path(self, collector_id, digest, total):
         # The issued order already binds a job-specific collection digest.
