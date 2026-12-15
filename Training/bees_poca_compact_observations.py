@@ -2204,9 +2204,10 @@ class PreparedObservationChunks:
         if self._assembly is not None:
             try:
                 self._assembly.append(chunks, weapons=self.weapon_keys is not None)
-            except (MemoryError, RuntimeError, ValueError):
-                # Preserve the exact registered chunks for the bounded
-                # compatibility path if the incremental storage cannot fit.
+            except MemoryError:
+                # Preserve exact chunks when optional incremental storage
+                # cannot fit; malformed metadata must fail, not hide here.
+                print("[Bees PPO compact] incremental assembly exhausted memory; using fallback",flush=True)
                 self._assembly = None
 
     def append(self, chunk):
