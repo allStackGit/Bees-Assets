@@ -425,6 +425,8 @@ NATIVE_LEARNER_SOURCES = (
     "Training/bees_native_critic.py",
     "Training/bees_native_policy_contract.py",
     "Training/bees_native_structure.py",
+    "Training/bees_mlagents_structured_policy.py",
+    "Training/bees_process_safety.py",
     "Training/bees_native_poca_buffer.py",
     "Training/bees_native_poca_optimizer.py",
     "Training/bees_native_poca_update.py",
