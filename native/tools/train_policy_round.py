@@ -40,7 +40,7 @@ from native_training_artifacts import (
     native_manifest_model_dependencies, combined_rollout_lifecycle_metrics,
     verified_physics_collision_work, combined_physics_collision_work,
     RolloutProcessSampler, native_cargo_release_args, publish_new_file,
-    policy_runtime_sha256, learner_runtime_sha256,
+    policy_runtime_sha256, learner_runtime_sha256, native_source_runtime_sha256,
 )
 from native_distributed_collection import (
     verify_bundle, aggregate_collection_metrics, load_unique_json,
@@ -2044,6 +2044,7 @@ def main() -> None:
     policy_worker_sha = (normalized_python_source_sha256(policy_worker_path)
                          if args.collect_only else None)
     runtime_sha = policy_runtime_sha256() if args.collect_only else None
+    native_source_sha = native_source_runtime_sha256() if args.collect_only else None
     source_contract_sha = (native_source_contract_sha256(run_path)
                            if args.collect_only else None)
     legacy_source_sha = (native_source_contract_sha256(
@@ -2141,6 +2142,7 @@ def main() -> None:
                 "native_runner_sha256": runner_sha,
                 "policy_worker_sha256": policy_worker_sha,
                 "policy_runtime_sha256": runtime_sha,
+                "native_source_runtime_sha256": native_source_sha,
                 "learner_slot": args.learner_slot,
                 "seed_offset": args.seed_offset,
                 "rollout_world_start": world_start, "rollout_worlds": len(levels),
@@ -2160,6 +2162,9 @@ def main() -> None:
                     # its already collected shards used the new inventory.
                     identity.pop("policy_runtime_sha256")
                     runtime_sha = None
+                if "native_source_runtime_sha256" not in previous_attempt:
+                    identity.pop("native_source_runtime_sha256")
+                    native_source_sha = None
             if existed and not attempt_path.exists() and any(output.iterdir()):
                 raise ValueError("existing collector shards lack an immutable execution contract")
             publish_receipt(output, attempt_path.name, identity, announce=False)
@@ -2180,6 +2185,8 @@ def main() -> None:
                                 "learner_slot", "seed_offset", "collection_id",
                                 "rollout_worlds", "rollout_processes",
                                 "physics_workers_per_process")) or
+                            any(key in identity and receipt.get(key) != identity[key] for key in (
+                                "policy_runtime_sha256", "native_source_runtime_sha256")) or
                             not same_json_value(
                                 receipt.get("partition", {}).get("world_start"), world_start,
                             ) or
@@ -2258,6 +2265,8 @@ def main() -> None:
                 file_sha256(binary) != runner_sha or
                 normalized_python_source_sha256(policy_worker_path) != policy_worker_sha or
                 (runtime_sha is not None and policy_runtime_sha256() != runtime_sha) or
+                (native_source_sha is not None and
+                 native_source_runtime_sha256() != native_source_sha) or
                 native_source_contract_sha256(run_path) != source_contract_sha or
                 native_source_contract_sha256(
                     run_path, include_allocation=True,
@@ -2276,6 +2285,8 @@ def main() -> None:
             "native_runner_sha256": runner_sha,
             "policy_worker_sha256": policy_worker_sha,
             **({"policy_runtime_sha256": runtime_sha} if runtime_sha is not None else {}),
+            **({"native_source_runtime_sha256": native_source_sha}
+               if native_source_sha is not None else {}),
             **({"collection_id": args.collection_id} if args.collection_id is not None else {}),
             "rollout_worlds": len(levels),
             "rollout_processes": workers,

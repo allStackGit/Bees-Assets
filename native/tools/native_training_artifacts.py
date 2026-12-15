@@ -384,6 +384,58 @@ def policy_runtime_sha256(*, root: Path | None = None) -> str:
     ).encode("utf-8")).hexdigest()
 
 
+def native_source_runtime_sha256(*, root: Path | None = None) -> str:
+    """Identify the portable inputs to the native rollout executable.
+
+    Executable hashes differ across operating systems. Pin the shared Rust
+    sources, Cargo resolution and embedded assets instead; the executable
+    hash remains separately pinned for each collector attempt.
+    """
+    if root is None:
+        root = Path(__file__).resolve().parents[2]
+    native = root / "native"
+    paths = [native / "Cargo.toml", native / "Cargo.lock",
+             native / "tools/policy_runtime_sources.json"]
+    def source_files(directory):
+        # Match the training distribution's exclusions. Never descend into
+        # local run artifacts or Cargo output while identifying source.
+        excluded = {"results", ".results", "Demonstrations", "Logs",
+                    "TrainingHistory~", "target", ".git", "__pycache__"}
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError(f"native runtime source directory is invalid: {directory}")
+        for parent, directories, files in os.walk(directory):
+            directories[:] = sorted(name for name in directories if name not in excluded)
+            for name in directories:
+                if (Path(parent) / name).is_symlink():
+                    raise ValueError(f"native runtime source directory is redirected: {parent}/{name}")
+            for name in sorted(files):
+                if name not in excluded and not name.endswith((".meta", ".pyc")):
+                    yield Path(parent) / name
+
+    for crate in ("bees-sim", "bees-gameplay", "bees-hivemind",
+                  "bees-private-permissions", "bees-clipboard", "bees-host"):
+        directory = native / "crates" / crate
+        paths.append(directory / "Cargo.toml")
+        paths.extend(path for path in source_files(directory) if path.suffix == ".rs")
+    paths.extend(source_files(native / "assets"))
+    # These authored examples are included in the host executable.
+    paths.extend(native / "examples" / name for name in (
+        "native-two-player.run.json", "native-two-player.scene.json",
+        "native-skirmish.scene.json", "native-queen.scene.json",
+    ))
+    entries = []
+    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"native runtime source is not a regular file: {path}")
+        digest = (normalized_python_source_sha256(path)
+                  if path.suffix in (".rs", ".toml", ".lock", ".json")
+                  else file_sha256(path))
+        entries.append((path.relative_to(root).as_posix(), digest))
+    return hashlib.sha256(json.dumps(
+        entries, separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")).hexdigest()
+
+
 def native_source_contract_sha256(
     path: Path, *, include_allocation: bool = False,
     source_document: dict | None = None,

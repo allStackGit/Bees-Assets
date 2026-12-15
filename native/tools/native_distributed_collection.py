@@ -18,7 +18,7 @@ from native_training_artifacts import (
     verified_source_scene_cache, combined_source_scene_cache,
     combined_rollout_lifecycle_metrics,
     combined_physics_collision_work,
-    policy_runtime_sha256,
+    policy_runtime_sha256, native_source_runtime_sha256,
 )
 from native_gpu_allocation import GPU_MASK_ENVIRONMENTS
 from native_mission_contract import (
@@ -459,6 +459,7 @@ def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest
         ),
         "source_run_contract_version": 2,
         "policy_runtime_sha256": policy_runtime_sha256(),
+        "native_source_runtime_sha256": native_source_runtime_sha256(),
         "checkpoint": str(checkpoint),
         "input_checkpoint_sha256": identity["checkpoint_sha256"],
         "model_manifest": str(manifest),
@@ -504,6 +505,8 @@ def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest
         # Previously issued orders keep their original identity on resume.
         if "policy_runtime_sha256" not in previous:
             orders.pop("policy_runtime_sha256")
+        if "native_source_runtime_sha256" not in previous:
+            orders.pop("native_source_runtime_sha256")
         if "source_run_contract_sha256" not in previous:
             # Pre-portable work orders retain exact-byte source identity.
             legacy = {k: v for k, v in orders.items()
@@ -631,6 +634,9 @@ def verify_bundle(path, job, orders):
     if ("policy_runtime_sha256" in orders and
             receipt.get("policy_runtime_sha256") != orders["policy_runtime_sha256"]):
         raise ValueError(f"collector used a different policy runtime: {path}")
+    if ("native_source_runtime_sha256" in orders and
+            receipt.get("native_source_runtime_sha256") != orders["native_source_runtime_sha256"]):
+        raise ValueError(f"collector used a different native runtime source: {path}")
     for key in ("native_runner_sha256", "policy_worker_sha256"):
         digest = receipt.get(key)
         if not isinstance(digest, str) or len(digest) != 64 or any(

@@ -22,7 +22,7 @@ if __name__ == "__main__":
 from native_training_artifacts import (
     check_learner, file_sha256, native_source_contract_sha256,
     normalized_python_source_sha256, sync_directory, publish_new_file,
-    policy_runtime_sha256,
+    policy_runtime_sha256, native_source_runtime_sha256,
 )
 from native_distributed_collection import (
     verify_bundle, read_bundle_receipt, load_unique_json, same_json_value,
@@ -206,6 +206,9 @@ def main():
     if ("policy_runtime_sha256" in orders and
             policy_runtime_sha256() != orders["policy_runtime_sha256"]):
         raise ValueError("collector's policy runtime differs from the work order")
+    if ("native_source_runtime_sha256" in orders and
+            native_source_runtime_sha256() != orders["native_source_runtime_sha256"]):
+        raise ValueError("collector's native runtime source differs from the work order")
     if "source_run_contract_sha256" in orders:
         version = orders.get("source_run_contract_version", 1)
         if version not in (1, 2):
