@@ -248,6 +248,8 @@ mod battle_menu;
 #[cfg(feature = "client")]
 mod multiplayer_menu;
 #[cfg(feature = "client")]
+mod text_edit;
+#[cfg(feature = "client")]
 pub use multiplayer_menu::{choose_multiplayer_host, choose_multiplayer_join, MultiplayerJoin};
 #[cfg(feature = "client")]
 mod import_menu;
