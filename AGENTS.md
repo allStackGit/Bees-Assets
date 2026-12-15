@@ -32,6 +32,7 @@ Optimize for a working, understandable system rather than documentation volume, 
 - Before behavior changes, understand the relevant contracts, dependencies, ownership/lifecycle, and any persistence/network/UI/physics/performance implications that actually apply.
 - Once the change is sufficiently understood, make it promptly. For multi-part work, preserve coherent completed changes rather than delaying everything for unrelated investigation.
 - Do not use GitHub Actions for development, testing, patching, builds, qualification, or verification.
+- For ad hoc builds/checks that create large temporary files, keep RAM-backed `/tmp` but run the complete synchronous task through `python3 Training/bees_temp_workspace.py bash -lc '...'`. Use `$BEES_TEMP_WORKSPACE` for scratch outputs and its provided `$CARGO_TARGET_DIR` for Rust builds; do not leave fixed `/tmp/bees-*` build directories. The runner cleans up after completion, failure, or normal interruption; do not detach work from it. Save any needed permanent artifacts outside that workspace.
 
 
 For substantive coding completion, report briefly:
