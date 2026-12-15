@@ -17539,29 +17539,44 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             for stat, val in update_stats.items():
                 self._stats_reporter.add_stat(stat, val)
 
-        # A finite loss does not guarantee that the last Adam step left
-        # finite weights. Check at the publication boundary, not per
-        # minibatch; reduce one scalar per device without host copies of
-        # model weights. Include normalizers and optimizer moments.
+        # Check model weights, normalizers and Adam moments at publication,
+        # not per minibatch. Batch small tensors into bounded GPU reductions;
+        # retain individual checks only for the exceptional nonfinite case.
         with torch.no_grad():
             checks = {}
             for role, module in (("actor", self.optimizer.policy.actor),
                                  ("critic", self.optimizer.critic)):
                 for name, tensor in module.state_dict().items():
                     if torch.is_tensor(tensor) and tensor.is_floating_point():
-                        checks.setdefault(tensor.device, []).append(
-                            (role + "." + name, torch.isfinite(tensor).all()))
+                        checks.setdefault((tensor.device, tensor.dtype), []).append(
+                            (role + "." + name, tensor))
             for index, state in enumerate(self.optimizer.optimizer.state.values()):
                 for name, tensor in state.items():
                     if torch.is_tensor(tensor) and tensor.is_floating_point():
-                        checks.setdefault(tensor.device, []).append(
-                            (f"adam.{index}.{name}", torch.isfinite(tensor).all()))
+                        checks.setdefault((tensor.device, tensor.dtype), []).append(
+                            (f"adam.{index}.{name}", tensor))
+
+            def finite_pack(parts):
+                values = (parts[0] if len(parts) == 1 else
+                          torch.cat([part.reshape(-1) for part in parts]))
+                return torch.isfinite(values).all()
+
             invalid_state = []
             for group in checks.values():
-                flags = torch.stack([flag for _, flag in group])
-                if not bool(flags.all().item()):
-                    invalid_state.extend(name for (name, _), valid in
-                                         zip(group, flags.cpu().tolist()) if not valid)
+                flags, pending, elements = [], [], 0
+                limit = max(1, (8 * 1024 * 1024) // group[0][1].element_size())
+                for _, tensor in group:
+                    if pending and elements + tensor.numel() > limit:
+                        flags.append(finite_pack(pending))
+                        pending, elements = [], 0
+                    pending.append(tensor)
+                    elements += tensor.numel()
+                if pending:
+                    flags.append(finite_pack(pending))
+                if not bool(torch.stack(flags).all().item()):
+                    invalid_state.extend(
+                        name for name, tensor in group
+                        if not bool(torch.isfinite(tensor).all().item()))
         if invalid_state:
             self._bees_invalid_optimizer_state = (
                 "nonfinite model/Adam state: " + ", ".join(invalid_state[:12]))
