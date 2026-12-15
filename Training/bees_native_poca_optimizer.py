@@ -898,13 +898,16 @@ def native_poca_complete_trajectory(
     if reward_signals is None:
         reward_signals = trainer.optimizer.reward_signals
     validate_native_poca_reward_signals(reward_signals)
-    validate_native_poca_trajectory_estimates(
-        reward_signals,
-        buffer.num_experiences,
-        value_estimates,
-        baseline_estimates,
-        value_next,
-    )
+    # Prepared batches have already checked the complete critic arrays and
+    # bootstrap rows. The caller slices those arrays in trajectory order.
+    if prepared_returns is None:
+        validate_native_poca_trajectory_estimates(
+            reward_signals,
+            buffer.num_experiences,
+            value_estimates,
+            baseline_estimates,
+            value_next,
+        )
     lambd = getattr(trainer, "lambd", None)
     if lambd is None:
         lambd = trainer.hyperparameters.lambd

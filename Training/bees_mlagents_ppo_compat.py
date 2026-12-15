@@ -2383,21 +2383,22 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 for name, value in baselines.items()
             }
             trajectory_next = {}
-            terminal = (
-                trajectory.all_group_dones_reached
-                and trajectory.done_reached
-                and not trajectory.interrupted
-            )
-            for name, value in next_values.items():
-                next_slice = np.asarray(
-                    value[trajectory_index : trajectory_index + 1]
-                ).copy()
-                if (
-                    terminal
-                    and not trainer.optimizer.reward_signals[name].ignore_done
-                ):
-                    next_slice[-1] = 0.0
-                trajectory_next[name] = next_slice
+            if prepared is None:
+                terminal = (
+                    trajectory.all_group_dones_reached
+                    and trajectory.done_reached
+                    and not trajectory.interrupted
+                )
+                for name, value in next_values.items():
+                    next_slice = np.asarray(
+                        value[trajectory_index : trajectory_index + 1]
+                    ).copy()
+                    if (
+                        terminal
+                        and not trainer.optimizer.reward_signals[name].ignore_done
+                    ):
+                        next_slice[-1] = 0.0
+                    trajectory_next[name] = next_slice
 
             _complete_poca_trajectory(
                 trainer,
