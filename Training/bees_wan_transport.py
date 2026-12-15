@@ -2871,8 +2871,49 @@ class LocalExperienceSlabPool:
                 # Its exporter controls the mapping's remaining lifetime.
 
 
+class ReceivedExperienceExtent:
+    """An admitted frame in the existing reusable numerical storage.
+
+    The original array owns its broker-side allocation until the handoff
+    acknowledgement. The learner independently locks the backing file
+    for the lifetime of every view of this extent.
+    """
+    mapping_count = 1
+
+    def __init__(self,array,record):
+        self.array = array
+        self.fd,self.capacity,self.offset = record
+
+    def __len__(self):
+        return self.array.nbytes
+
+    def reader_extent(self):
+        import os
+        return (f"/proc/{os.getpid()}/fd/{self.fd}",self.offset,self.capacity)
+
+    @staticmethod
+    def map_descriptor(descriptor,size):
+        import os,fcntl,weakref
+        path,offset,capacity = descriptor
+        if size<=0 or not 0<=offset<=offset+size<=capacity:
+            raise ValueError("Invalid shared experience extent.")
+        fd = os.open(path,os.O_RDONLY|os.O_CLOEXEC)
+        try:
+            if os.fstat(fd).st_size!=capacity:
+                raise ValueError("Shared experience backing size changed.")
+            fcntl.flock(fd,fcntl.LOCK_SH)
+            base = offset-offset%mmap.ALLOCATIONGRANULARITY
+            delta = offset-base
+            mapping = mmap.mmap(fd,delta+size,access=mmap.ACCESS_COPY,offset=base)
+            weakref.finalize(mapping,_release_scatter_read_lease,fd).atexit = False
+        except BaseException:
+            os.close(fd)
+            raise
+        return memoryview(mapping)[delta:delta+size]
+
+
 class NumericIngressMapping(mmap.mmap):
-    """Single-use broker receive storage. Handoff transfers only its descriptor."""
+    """Single-use broker receive storage for oversized or unpooled frames."""
 
     @classmethod
     def allocate(cls,size):
