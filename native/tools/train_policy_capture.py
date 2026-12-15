@@ -169,6 +169,25 @@ def _capture_episode_row_groups(columns, *, grouped_first=False):
     world, episode = columns["world"], columns["episode"]
     if not len(world):
         return
+    changes = np.flatnonzero(
+        (world[1:] != world[:-1]) | (episode[1:] != episode[:-1])
+    ) + 1
+    # Most inference frames already contain contiguous episode blocks.
+    # Avoid sorting their indices when each episode occurs only once.
+    if len(changes) < 64:
+        starts = np.concatenate(([0], changes))
+        stops = np.concatenate((changes, [len(world)]))
+        keys = [(int(world[start]), int(episode[start])) for start in starts]
+        if len(set(keys)) == len(keys):
+            groups = range(len(keys))
+            if grouped_first:
+                agents = columns["group_agent"]
+                groups = sorted(groups, key=lambda i: (
+                    not np.any(agents[starts[i]:stops[i]]), int(starts[i]),
+                ))
+            for group in groups:
+                yield keys[group], np.arange(starts[group], stops[group], dtype=np.intp)
+            return
     order = np.lexsort((episode, world))
     sorted_world, sorted_episode = world[order], episode[order]
     changes = np.flatnonzero(
@@ -972,9 +991,16 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     continue
                 if key in ready:
                     raise ValueError("policy decision follows its completed boundary")
-                slots = columns["model_slot"][indices]
-                teams = columns["team"][indices]
-                agents = columns["group_agent"][indices]
+                # Contiguous episode blocks can borrow column slices instead
+                # of gathering each identity column into a temporary array.
+                selection = (
+                    slice(int(indices[0]), int(indices[-1]) + 1)
+                    if int(indices[-1]) - int(indices[0]) + 1 == len(indices)
+                    else indices
+                )
+                slots = columns["model_slot"][selection]
+                teams = columns["team"][selection]
+                agents = columns["group_agent"][selection]
                 for slot, count in zip(*np.unique(slots, return_counts=True)):
                     model = models.get(int(slot))
                     if model is None:
@@ -991,7 +1017,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         for side, members in context["group_agents_by_team"].items()
                     }
                     decision_members_by_episode[key] = members_by_team
-                if np.any(columns["tick"][indices] >= terminal["tick"]):
+                if np.any(columns["tick"][selection] >= terminal["tick"]):
                     raise ValueError("decision disagrees with its authored episode")
                 for team in np.unique(teams):
                     team_key = str(int(team))
@@ -1011,13 +1037,14 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         stats["ungrouped_policy_decision_rows"] = (
                             stats.get("ungrouped_policy_decision_rows", 0) + ungrouped
                         )
-                selected = indices[grouped]
+                selected = indices if np.all(grouped) else indices[grouped]
+                data_selection = selection if len(selected) == len(indices) else selected
                 if not selected.size:
                     continue
                 if key not in frames:
                     frames[key] = bytearray()
                     first_seen.append(key)
-                learner = np.isin(columns["model_slot"][selected], tuple(learner_slots))
+                learner = np.isin(columns["model_slot"][data_selection], tuple(learner_slots))
                 learner_count = int(np.count_nonzero(learner))
                 if learner_count and retained_frame_slot is None:
                     retained_frame_slot = retain_capture_frame(source_rows)
@@ -1027,13 +1054,13 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 # Opponents retain only identity; learner rows borrow the
                 # immutable capture frame until their episode is consumed.
                 records = np.empty(len(selected), dtype=_CAPTURE_DECISION_DTYPE)
-                records["tick"] = columns["tick"][selected]
-                records["agent"] = columns["group_agent"][selected]
+                records["tick"] = columns["tick"][data_selection]
+                records["agent"] = columns["group_agent"][data_selection]
                 records["slot"] = np.where(learner, source_slot, 0)
                 records["row"] = np.where(learner, selected, 0)
-                records["ship"] = columns["ship"][selected]
-                records["binding"] = columns["binding_revision"][selected]
-                records["team"] = columns["team"][selected]
+                records["ship"] = columns["ship"][data_selection]
+                records["binding"] = columns["binding_revision"][data_selection]
+                records["team"] = columns["team"][data_selection]
                 records["opponent"] = ~learner
                 frames[key].extend(records.tobytes())
                 if learner_count:
