@@ -41,7 +41,7 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         return Err(invalid("native profile source must be a real directory"));
     }
     let root = root.canonicalize()?;
-    let excluded = private_profile_paths(&root);
+    let (excluded, settings) = private_profile_paths(&root)?;
     let mut paths = Vec::new();
     collect_files(&root, &root, &excluded, &mut paths)?;
     paths.sort();
@@ -86,12 +86,20 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         {
             return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
         }
-        let (opened_metadata, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
-            &source_path, MAX_FILE_BYTES, "native profile file",
-        )?;
-        if opened_metadata.len() != metadata.len() || bytes.len() as u64 != metadata.len() {
-            return Err(invalid("native profile changed while it was being read"));
-        }
+        let bytes = if is_profile_settings_path(&relative) {
+            // Use the same settings bytes that determined which credential
+            // paths to omit, even if the settings change during export.
+            settings.get(&relative).cloned()
+                .ok_or_else(|| invalid("multiplayer settings appeared during profile export"))?
+        } else {
+            let (opened_metadata, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
+                &source_path, MAX_FILE_BYTES, "native profile file",
+            )?;
+            if opened_metadata.len() != metadata.len() || bytes.len() as u64 != metadata.len() {
+                return Err(invalid("native profile changed while it was being read"));
+            }
+            bytes
+        };
         let contents = if is_profile_settings_path(&archive_relative) {
             sanitize_multiplayer_settings(&archive_relative, &bytes)?
         } else {
@@ -289,23 +297,33 @@ fn publish_profile_directory(_staging: &Path, _destination: &Path) -> io::Result
 /// tokens and private TLS keys. Keep them machine-local when a profile is
 /// backed up; restoring those paths onto another machine would be unusable
 /// even if they did not expose the original credentials.
-fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
+fn private_profile_paths(root: &Path) -> io::Result<(HashSet<PathBuf>, HashMap<PathBuf, Vec<u8>>)> {
+    let mut settings = HashMap::new();
     let mut excluded = HashSet::from([
         PathBuf::from("multiplayer-session.json"),
         PathBuf::from("multiplayer-spectator-session.json"),
         PathBuf::from("multiplayer-invites"),
     ]);
-    for (filename, fields) in [
-        ("multiplayer.json", ["token_file", "", ""]),
-        ("multiplayer-host.json", ["tokens_file", "tls_private_key_der", ""]),
-    ] {
-        let Some(path) = root_entry_case_insensitive(root, filename) else { continue };
-        let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
-        if !metadata.file_type().is_file() || metadata.len() > 64 * 1024 { continue; }
-        let Ok(bytes) = fs::read(path) else { continue };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
-        for field in fields.into_iter().filter(|field| !field.is_empty()) {
-            let Some(configured) = value.get(field).and_then(serde_json::Value::as_str) else {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(settings_path) = canonical_profile_settings_path(Path::new(&entry.file_name()))
+            else { continue };
+        let (_, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
+            &path, 64 * 1024, "saved multiplayer settings",
+        )?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| invalid(format!("saved multiplayer settings are invalid: {error}")))?;
+        if !value.is_object() {
+            return Err(invalid("saved multiplayer settings must be a JSON object"));
+        }
+        let fields: &[&str] = if settings_path == Path::new("multiplayer.json") {
+            &["token_file"]
+        } else {
+            &["tokens_file", "tls_private_key_der"]
+        };
+        for field in fields {
+            let Some(configured) = value.get(*field).and_then(serde_json::Value::as_str) else {
                 continue;
             };
             let configured = Path::new(configured);
@@ -330,8 +348,9 @@ fn private_profile_paths(root: &Path) -> HashSet<PathBuf> {
                 }
             }
         }
+        settings.insert(PathBuf::from(entry.file_name()), bytes);
     }
-    excluded
+    Ok((excluded, settings))
 }
 
 /// Root-level multiplayer settings are read case-insensitively by Windows.
@@ -348,12 +367,6 @@ fn canonical_profile_settings_path(path: &Path) -> Option<PathBuf> {
 
 fn is_profile_settings_path(path: &Path) -> bool {
     canonical_profile_settings_path(path).is_some()
-}
-
-fn root_entry_case_insensitive(root: &Path, filename: &str) -> Option<PathBuf> {
-    fs::read_dir(root).ok()?.filter_map(Result::ok).map(|entry| entry.path())
-        .find(|path| path.file_name().and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(filename)))
 }
 
 fn private_profile_paths_from_backup(
