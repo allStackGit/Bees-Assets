@@ -172,6 +172,86 @@ def stop_unassigned_windows_process(process):
     process.wait()
 
 
+def _resume_suspended_process(process):
+    """Resume the initial thread after its process has joined the job."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD), ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG), ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for name in ("Thread32First", "Thread32Next"):
+        function = getattr(kernel, name)
+        function.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
+        function.restype = wintypes.BOOL
+    kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenThread.restype = wintypes.HANDLE
+    kernel.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel.ResumeThread.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    snapshot = kernel.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+    if snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = ThreadEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        found = []
+        more = kernel.Thread32First(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == process.pid:
+                found.append(entry.th32ThreadID)
+            more = kernel.Thread32Next(snapshot, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+        if len(found) != 1:
+            raise OSError("suspended native worker has no unique initial thread")
+        thread = kernel.OpenThread(0x2, False, found[0])  # THREAD_SUSPEND_RESUME
+        if not thread:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            previous = kernel.ResumeThread(thread)
+            if previous == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if previous != 1:
+                raise OSError("native worker initial thread was not suspended once")
+        finally:
+            kernel.CloseHandle(thread)
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
+def start_windows_owned_process(command, **kwargs):
+    """Attach the suspended worker before it can create any descendants."""
+    process = subprocess.Popen(
+        command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | 0x4, **kwargs,
+    )
+    job = None
+    try:
+        job = NativeWindowsRolloutJob(process)
+        _resume_suspended_process(process)
+        return process, job
+    except BaseException:
+        try:
+            if job is not None:
+                job.close()
+        finally:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except OSError:
+                    if process.poll() is None:
+                        raise
+            process.wait()
+        raise
+
+
 def run_owned_native_process(command, **kwargs):
     """Run one native host and own every descendant until it is reaped.
 
@@ -204,15 +284,7 @@ def run_owned_native_process(command, **kwargs):
             raise subprocess.CalledProcessError(process.returncode, command)
         return subprocess.CompletedProcess(command, process.returncode)
 
-    process = subprocess.Popen(
-        command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs
-    )
-    try:
-        job = NativeWindowsRolloutJob(process)
-    except BaseException:
-        # Attachment failure cannot be treated as successfully supervised.
-        stop_unassigned_windows_process(process)
-        raise
+    process, job = start_windows_owned_process(command, **kwargs)
     try:
         returncode = process.wait()
         if returncode != 0:

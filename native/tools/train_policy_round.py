@@ -43,7 +43,7 @@ from native_distributed_collection import (
 )
 from transfer_policy_bundle import artifact_paths, verify_bundle_files
 from native_windows_rollout_job import (
-    NativeWindowsRolloutJob, stop_unassigned_windows_process,
+    start_windows_owned_process, stop_unassigned_windows_process,
 )
 from native_gpu_allocation import (
     parse_rollout_gpus, validate_gpu_allocation, validate_leased_gpu_inference,
@@ -222,16 +222,10 @@ def _exit_after_owned_stage_signal(signum, _frame):
 def run_stage(command, diagnostic_path):
     def run_owned(stdout):
         if os.name == "nt":
-            process = subprocess.Popen(
+            process, job = start_windows_owned_process(
                 command, stdout=stdout,
                 stderr=subprocess.STDOUT if stdout is not None else None,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             )
-            try:
-                job = NativeWindowsRolloutJob(process)
-            except BaseException:
-                stop_unassigned_windows_process(process)
-                raise
             try:
                 return process.wait()
             finally:
@@ -870,24 +864,23 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
                 if resume and log is not None:
                     log.write('{"kind":"native_rollout_worker_restart"}\n')
                     log.flush()
-                processes[index] = subprocess.Popen(
-                    [*command, str(config_path)],
+                worker_command = [*command, str(config_path)]
+                worker_options = dict(
                     stdout=log, stderr=subprocess.STDOUT if log is not None else None,
                     env=rollout_worker_environment(
-                        gpu_ids, gpu_mask, index, leased_gpu_inference,
-                        leased_gpu_count,
+                        gpu_ids, gpu_mask, index, leased_gpu_inference, leased_gpu_count,
                     ),
-                    start_new_session=os.name != "nt",
-                    creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
                 )
                 if os.name == "nt":
-                    try:
-                        job = NativeWindowsRolloutJob(processes[index])
-                    except BaseException:
-                        stop_parallel_rollout_workers([processes[index]])
-                        raise
+                    processes[index], job = start_windows_owned_process(
+                        worker_command, **worker_options,
+                    )
                     windows_jobs[processes[index].pid] = job
                     files.callback(job.close)
+                else:
+                    processes[index] = subprocess.Popen(
+                        worker_command, start_new_session=True, **worker_options,
+                    )
             while len(metrics) != len(shards):
                 resources.sample(processes, settled)
                 for index, (shard, _) in enumerate(shards):
