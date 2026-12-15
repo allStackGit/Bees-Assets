@@ -907,7 +907,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 arenas += 1;
                 report.serialized_arenas += usize::from(
                     serialized_indices.binary_search(&index).is_ok());
-                if let Err(error) = step_one(
+                if let Err(error) = step_selected_world(
                     rules, dt, sample, world, action, &mut measurements, false,
                 ) {
                     report.failed_worlds.push((index, error));
@@ -937,7 +937,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 if !active_worlds[index] { continue; }
                 report.serialized_arenas += 1;
                 let world = &mut self.worlds[index];
-                if let Err(error) = step_one(
+                if let Err(error) = step_selected_world(
                     rules, dt, sample, world, &actions[index], &mut measurements,
                     false,
                 ) {
@@ -997,7 +997,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                                         duplicate_mask |= bit;
                                     }
                                     worker_mask |= bit;
-                                    if let Err(error) = step_one(
+                                    if let Err(error) = step_selected_world(
                                         rules, dt, sample, world, action,
                                         &mut measurements, false,
                                     ) {
@@ -1083,7 +1083,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                             Instant::now()),
                         |(worker, mut measurements, arenas, mut failures, started),
                             (index, world, action)| {
-                            if let Err(error) = step_one(
+                            if let Err(error) = step_selected_world(
                                 rules, dt, sample, world, action, &mut measurements,
                                 false,
                             ) {
@@ -1322,6 +1322,28 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         }
         result.wall_elapsed = started.elapsed();
         Ok(result)
+    }
+}
+
+/// Contain callback failures at the arena boundary. A callback may have
+/// mutated its world before unwinding, so it must be reset before reuse.
+fn step_selected_world<S, R: GameRules<S>>(
+    rules: &R,
+    dt: f32,
+    sample_every: Option<NonZeroU32>,
+    world: &mut World<S>,
+    decisions: &[Decision],
+    aggregate: &mut Measurements,
+    completion_prechecked: bool,
+) -> Result<StepCounts, StepError<R::Error>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        step_one(rules, dt, sample_every, world, decisions, aggregate, completion_prechecked)
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            world.failed = true;
+            Err(StepError::WorkerPanicked { id: world.id })
+        }
     }
 }
 
