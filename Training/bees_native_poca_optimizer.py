@@ -404,6 +404,18 @@ def native_poca_global_loss_scales(poca_optimizer, denominators):
     return factors.unbind()
 
 
+def _write_native_poca_gradient_presence(presence, local_presence):
+    """Write participation flags without a mutable asynchronous host source."""
+    presence.fill_(1)
+    start = None
+    for index, used in enumerate((*local_presence, True)):
+        if not used and start is None:
+            start = index
+        elif used and start is not None:
+            presence[start:index].zero_()
+            start = None
+
+
 def _copy_native_poca_reduced_gradients(entries, reduced, active):
     """Restore packed gradients, batching copies into existing gradient storage."""
     import torch
@@ -479,30 +491,21 @@ def native_poca_average_gradients(poca_optimizer):
             )
             reduced = (torch.empty_like(packed, device=collective_device)
                        if collective_device != device else packed)
-            # Reuse pinned host memory for participation flags. A fresh
-            # torch.tensor(..., device=device) synchronizes the host transfer
-            # on every minibatch.
-            presence_host = torch.empty(
-                len(entries), dtype=torch.float32, device="cpu", pin_memory=True,
-            )
-            packing.append((entries, gradient_size, packed, zeros, reduced,
-                            presence_host, presence_host.numpy()))
+            packing.append((entries, gradient_size, packed, zeros, reduced))
         cache = (signature, packing)
         poca_optimizer._bees_gradient_packing = cache
-    for (entries, gradient_size, packed, zeros, reduced,
-         presence_host, presence_array) in cache[1]:
+    for entries, gradient_size, packed, zeros, reduced in cache[1]:
         # Pack presence alongside gradients so each dtype needs only one
         # collective. Globally unused parameters must keep grad=None: Adam
         # treats that differently from a zero gradient.
         local_presence = [parameter.grad is not None for parameter in entries]
         all_local_gradients = all(local_presence)
+        # Keep flags on the same device stream as the reduction. A reused
+        # pinned host array could change before its copy completes.
         if all_local_gradients:
-            # Keep this path on the device. Reusing a pinned host buffer
-            # before its asynchronous copy completes would race the transfer.
             packed[gradient_size:].fill_(1)
         else:
-            presence_array[:] = local_presence
-            packed[gradient_size:].copy_(presence_host, non_blocking=True)
+            _write_native_poca_gradient_presence(packed[gradient_size:], local_presence)
         torch.cat([
             (
                 parameter.grad.detach()
