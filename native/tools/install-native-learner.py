@@ -64,6 +64,28 @@ def main():
             "'cuda' if torch.version.cuda else 'cpu'; "
             "print('Torch', torch.__version__, 'backend', backend); "
             "sys.exit(0 if backend == sys.argv[1] else 1)", args.backend)
+        # Exercise the same imports used by the resident learner. Torch's
+        # backend check alone cannot detect missing native runtime packages.
+        # Importing does not initialize a device or perform an update.
+        run("-B", "-c", """
+import importlib.abc
+import sys
+
+class RejectLegacyTrainer(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.', 1)[0] in ('mlagents', 'mlagents_envs'):
+            raise ImportError('native learner requires legacy package: ' + fullname)
+
+sys.meta_path.insert(0, RejectLegacyTrainer())
+sys.path[:0] = sys.argv[1:3]
+import yaml
+import train_policy_capture
+import bees_native_actor
+import bees_native_critic
+import bees_native_poca_optimizer
+import bees_native_poca_update
+print('Native learner runtime imports succeeded')
+""", str(root / "native" / "tools"), str(root / "Training"))
     except subprocess.CalledProcessError:
         print(f"Installation failed. The partial environment remains at {destination}",
               file=sys.stderr)
