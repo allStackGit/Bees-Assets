@@ -456,3 +456,783 @@ def _build_poca_group_obs_cache(
         input_rows=actual_members,
         unique_rows=actual_members,
     )
+
+
+POCA_DEDUP_MIN_SAVED_ROWS = 8
+
+
+class _PocaPreparedGroupPosition:
+    """Compact selected group rows plus their destination minibatch rows."""
+
+    __slots__ = ("valid_rows", "_values", "source_values", "source_ids")
+
+    def __init__(self, valid_rows, values, source_values=None, source_ids=None) -> None:
+        self.valid_rows = valid_rows
+        self._values = values
+        # Retain the packed pool while its row identities are in use.
+        self.source_values = source_values
+        self.source_ids = source_ids
+
+    @property
+    def values(self):
+        if self._values is None:
+            import torch
+
+            indices = torch.as_tensor(self.source_ids, dtype=torch.long)
+            values = torch.empty(
+                (len(indices), *self.source_values.shape[1:]),
+                dtype=self.source_values.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            torch.index_select(self.source_values, 0, indices, out=values)
+            self._values = values
+        return self._values
+
+
+class _PocaPreparedGroupObs:
+    """CPU-prepared compact group observations before GPU padding."""
+
+    __slots__ = ("fields", "batch_size")
+
+    def __init__(self, fields, batch_size: int) -> None:
+        self.fields = tuple(tuple(field) for field in fields)
+        self.batch_size = int(batch_size)
+
+
+def _poca_group_obs_cache_nbytes(value) -> int:
+    return int(value.nbytes) if isinstance(value, _PocaPackedGroupObs) else 0
+
+
+def _move_poca_packed_group_obs(value, device):
+    """Move packed group observation values while retaining CPU lookup metadata."""
+
+    if not isinstance(value, _PocaPackedGroupObs):
+        return value
+    fields = []
+    moved_values = {}
+    for field in value.fields:
+        positions = []
+        for position in field:
+            if position is None:
+                positions.append(None)
+                continue
+            identity = id(position.values)
+            moved = moved_values.get(identity)
+            if moved is None:
+                moved = position.values.to(device=device)
+                moved_values[identity] = moved
+            positions.append(
+                _PocaPackedGroupPosition(
+                    position.lookup,
+                    moved,
+                )
+            )
+        fields.append(tuple(positions))
+    return _PocaPackedGroupObs(
+        fields,
+        value.nbytes,
+        input_rows=value.input_rows,
+        unique_rows=value.unique_rows,
+    )
+
+
+def _select_poca_ragged_group_obs(
+    source,
+    indices,
+    groupmate_counts,
+    device,
+    *,
+    non_blocking: bool = False,
+    factorized: bool = False,
+):
+    """Pack only the selected minibatch's real groupmate rows.
+
+    ML-Agents normally pads every groupmate position across the complete PPO buffer.
+    For Bees' large vector observation that can consume tens of GiB. Keep the original
+    ragged rows in AgentBuffer and construct the temporary padded representation only
+    for the current minibatch. Missing groupmates remain NaN so stock POCA masking
+    semantics are unchanged.
+    """
+
+    import numpy as np
+    import torch
+
+    if not isinstance(
+        source,
+        (_PocaRaggedGroupObs, _PocaPackedGroupObs),
+    ):
+        return []
+    indices = np.asarray(indices, dtype=np.int64)
+    counts = np.asarray(groupmate_counts, dtype=np.int32)
+    max_groupmates = int(counts.max()) if counts.size else 0
+    if max_groupmates <= 0:
+        return []
+
+    separated = []
+    for field in source.fields:
+        positions = []
+        for position in range(max_groupmates):
+            valid_rows = np.flatnonzero(counts > position).astype(
+                np.int64,
+                copy=False,
+            )
+            if valid_rows.size == 0:
+                continue
+            if isinstance(source, _PocaPackedGroupObs):
+                packed_position = field[position]
+                if packed_position is None:
+                    continue
+                compact_ids = packed_position.lookup[indices]
+                selected_ids = compact_ids[valid_rows].astype(
+                    np.int64,
+                    copy=False,
+                )
+                packed_device = packed_position.values.device
+                compact_tensor = packed_position.values.index_select(
+                    0,
+                    torch.as_tensor(
+                        selected_ids,
+                        dtype=torch.long,
+                        device=packed_device,
+                    ),
+                )
+                if compact_tensor.device != device:
+                    if (
+                        non_blocking
+                        and compact_tensor.device.type == "cpu"
+                        and device.type == "cuda"
+                        and not compact_tensor.is_pinned()
+                    ):
+                        compact_tensor = compact_tensor.pin_memory()
+                    compact_tensor = compact_tensor.to(
+                        device=device,
+                        non_blocking=non_blocking,
+                    )
+            else:
+                compact = np.stack(
+                    [
+                        np.asarray(
+                            field[int(indices[row])][position],
+                            dtype=np.float32,
+                        )
+                        for row in valid_rows
+                    ],
+                    axis=0,
+                )
+                if factorized:
+                    from bees_mlagents_factorized_poca import (
+                        compact_group_observation_numpy,
+                    )
+
+                    compact = compact_group_observation_numpy(
+                        compact
+                    )
+                compact_tensor = _poca_cpu_tensor(
+                    compact,
+                    torch.float32,
+                )
+                if (
+                    non_blocking
+                    and device.type == "cuda"
+                    and not compact_tensor.is_pinned()
+                ):
+                    compact_tensor = compact_tensor.pin_memory()
+                compact_tensor = compact_tensor.to(
+                    device=device,
+                    non_blocking=non_blocking,
+                )
+            if valid_rows.size == len(indices):
+                positions.append(compact_tensor)
+                continue
+            padded = torch.full(
+                (len(indices), *compact_tensor.shape[1:]),
+                float("nan"),
+                dtype=compact_tensor.dtype,
+                device=device,
+            )
+            padded.index_copy_(
+                0,
+                torch.as_tensor(
+                    valid_rows,
+                    dtype=torch.long,
+                    device=device,
+                ),
+                compact_tensor,
+            )
+            positions.append(padded)
+        separated.append(positions)
+
+    return [
+        [separated[obs_index][position] for obs_index in range(len(separated))]
+        for position in range(max_groupmates)
+    ]
+
+
+def _poca_prepare_compact_group_obs(
+    source,
+    indices,
+    groupmate_counts,
+    *,
+    factorized: bool = False,
+    defer_packed_values: bool = False,
+):
+    """Select only real group rows on CPU; leave minibatch padding for CUDA."""
+
+    import numpy as np
+    import torch
+
+    if not isinstance(
+        source,
+        (_PocaRaggedGroupObs, _PocaPackedGroupObs),
+    ):
+        return _PocaPreparedGroupObs((), len(indices))
+
+    indices = np.asarray(indices, dtype=np.int64)
+    counts = np.asarray(groupmate_counts, dtype=np.int32)
+    max_groupmates = int(counts.max()) if counts.size else 0
+    # The same minibatch rows are valid for every observation field.
+    # Compute each position's selection once and share it with the fields.
+    valid_rows_by_position = tuple(
+        np.flatnonzero(counts > position).astype(np.int64, copy=False)
+        for position in range(max_groupmates)
+    )
+    source_rows_by_position = tuple(indices[rows] for rows in valid_rows_by_position)
+    prepared_fields = []
+
+    for field in source.fields:
+        positions = []
+        for position in range(max_groupmates):
+            valid_rows = valid_rows_by_position[position]
+            source_values = None
+            selected_ids = None
+            if valid_rows.size == 0:
+                positions.append(None)
+                continue
+
+            if isinstance(source, _PocaPackedGroupObs):
+                packed_position = field[position]
+                if packed_position is None:
+                    positions.append(None)
+                    continue
+                selected_ids = packed_position.lookup[
+                    source_rows_by_position[position]
+                ].astype(
+                    np.int64,
+                    copy=False,
+                )
+                source_values = packed_position.values
+                if source_values.device.type != "cpu":
+                    raise RuntimeError(
+                        "POCA CPU group preparation received a non-CPU packed cache."
+                    )
+                if defer_packed_values:
+                    if selected_ids.size and (
+                        selected_ids.min() < 0 or selected_ids.max() >= source_values.shape[0]
+                    ):
+                        raise RuntimeError("POCA packed group lookup is out of range.")
+                    values = None
+                else:
+                    selected_indices = torch.as_tensor(selected_ids, dtype=torch.long)
+                    values = torch.empty(
+                        (len(selected_ids), *source_values.shape[1:]),
+                        dtype=source_values.dtype,
+                        device=torch.device("cpu"),
+                        pin_memory=True,
+                    )
+                    torch.index_select(
+                        source_values, 0, selected_indices, out=values,
+                    )
+            else:
+                compact = np.stack(
+                    [
+                        np.asarray(
+                            field[int(indices[row])][position],
+                            dtype=np.float32,
+                        )
+                        for row in valid_rows
+                    ],
+                    axis=0,
+                )
+                if factorized:
+                    from bees_mlagents_factorized_poca import (
+                        compact_group_observation_numpy,
+                    )
+
+                    compact = compact_group_observation_numpy(
+                        compact
+                    )
+                values = _poca_cpu_tensor(
+                    compact,
+                    torch.float32,
+                )
+
+            positions.append(
+                _PocaPreparedGroupPosition(
+                    valid_rows,
+                    values,
+                    source_values,
+                    selected_ids,
+                )
+            )
+        prepared_fields.append(tuple(positions))
+
+    return _PocaPreparedGroupObs(
+        prepared_fields,
+        len(indices),
+    )
+
+
+def _poca_transfer_prepared_group_obs_compact(
+    prepared,
+    device,
+):
+    """Transfer only real prepared group rows for the factorized critic."""
+
+    if not isinstance(prepared, _PocaPreparedGroupObs):
+        return []
+    if not prepared.fields:
+        return []
+
+    max_positions = max(
+        (len(field) for field in prepared.fields),
+        default=0,
+    )
+    members = []
+    for position in range(max_positions):
+        member = []
+        for field in prepared.fields:
+            prepared_position = (
+                field[position]
+                if position < len(field)
+                else None
+            )
+            if prepared_position is None:
+                raise RuntimeError(
+                    "POCA prepared group fields disagree on groupmate positions."
+                )
+            values = prepared_position.values
+            if values.device != device:
+                values = values.to(
+                    device=device,
+                    non_blocking=True,
+                )
+            member.append(values)
+        members.append(member)
+    return members
+
+
+def _poca_expand_prepared_group_obs(prepared, device):
+    """Pad compact prepared rows on the target device in POCA's expected shape."""
+
+    import torch
+
+    if not isinstance(prepared, _PocaPreparedGroupObs):
+        return []
+    if not prepared.fields:
+        return []
+
+    separated = []
+    device_rows = {}
+    max_positions = max((len(field) for field in prepared.fields), default=0)
+    for field in prepared.fields:
+        positions = []
+        for position in range(max_positions):
+            prepared_position = (
+                field[position]
+                if position < len(field)
+                else None
+            )
+            if prepared_position is None:
+                positions.append(None)
+                continue
+            values = prepared_position.values
+            if values.device != device:
+                values = values.to(device=device, non_blocking=True)
+            if len(prepared_position.valid_rows) == prepared.batch_size:
+                positions.append(values)
+                continue
+            padded = torch.full(
+                (prepared.batch_size, *tuple(values.shape[1:])),
+                float("nan"),
+                dtype=values.dtype,
+                device=device,
+            )
+            row_key = id(prepared_position.valid_rows)
+            rows = device_rows.get(row_key)
+            if rows is None:
+                rows = torch.as_tensor(
+                    prepared_position.valid_rows, dtype=torch.long, device=device,
+                )
+                device_rows[row_key] = rows
+            padded.index_copy_(
+                0,
+                rows,
+                values,
+            )
+            positions.append(padded)
+        separated.append(tuple(positions))
+
+    members = []
+    for position in range(max_positions):
+        member = []
+        for field in separated:
+            value = field[position]
+            if value is None:
+                raise RuntimeError(
+                    "POCA prepared group fields disagree on groupmate positions."
+                )
+            member.append(value)
+        members.append(member)
+    return members
+
+
+def _poca_group_obs_uses_dedup(prepared, dedup_plan):
+    """Check whether exact mappings make the prepared full-width values redundant."""
+
+    if (
+        not isinstance(prepared, _PocaPreparedGroupObs)
+        or len(prepared.fields) != 1
+        or not isinstance(dedup_plan, dict)
+    ):
+        return False
+    positions = prepared.fields[0]
+    mappings = dedup_plan.get("group_inverse")
+    if (
+        not isinstance(mappings, (list, tuple))
+        or len(mappings) != len(positions)
+        or any(position is None for position in positions)
+    ):
+        return False
+    return all(
+        int(mapping.numel()) == len(position.valid_rows)
+        for position, mapping in zip(positions, mappings)
+    )
+
+
+def _poca_group_obs_placeholders(prepared, device, dedup_plan):
+    """Create only POCA's NaN-validity surface when exact dedup mappings own values."""
+
+    import torch
+
+    if not _poca_group_obs_uses_dedup(prepared, dedup_plan):
+        return None
+    positions = prepared.fields[0]
+    members = []
+    for position in positions:
+        if len(position.valid_rows) == prepared.batch_size:
+            placeholder = torch.zeros(
+                (prepared.batch_size, 1),
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            placeholder = torch.full(
+                (prepared.batch_size, 1),
+                float("nan"),
+                dtype=torch.float32,
+                device=device,
+            )
+            rows = torch.as_tensor(
+                position.valid_rows,
+                dtype=torch.long,
+                device=device,
+            )
+            placeholder.index_fill_(0, rows, 0.0)
+        members.append([placeholder])
+    return members
+
+
+def _poca_select_group_prepare_source(source, indices):
+    """Select CPU observations used by group padding and row deduplication."""
+
+    import numpy as np
+    import torch
+
+    indices = np.asarray(indices, dtype=np.int64)
+    index_tensor = torch.as_tensor(indices, dtype=torch.long)
+    counts = np.asarray(
+        source["groupmate_counts"][indices],
+        dtype=np.int32,
+    )
+    current_obs = [
+        tensor.index_select(0, index_tensor)
+        for tensor in source["current_obs"]
+    ]
+    return {
+        "current_obs": current_obs,
+        "prepared_groupmate_obs": _poca_prepare_compact_group_obs(
+            source["groupmate_obs"],
+            indices,
+            counts,
+            factorized=bool(
+                source.get("factorized_group_obs", False)
+            ),
+            defer_packed_values=not source.get("factorized_group_obs", False),
+        ),
+        "groupmate_counts": counts,
+    }
+
+
+def _poca_build_observation_dedup_plan(cached):
+    """Find bit-identical current/group observations off the CUDA critical path.
+
+    Episode ship identity + progress + faction form a cheap candidate key. Full
+    float32 bit equality is still required before two rows share an encoding, so
+    hash/key collisions cannot change the network's numerical semantics.
+    """
+
+    import numpy as np
+    import torch
+    from bees_native_structure import (
+        EPISODE_PROGRESS_INDEX,
+        FACTION_INDEX,
+    )
+
+    if (
+        cached is None
+        or cached.get("factorized_group_obs", False)
+        or len(cached.get("current_obs", ())) != 1
+    ):
+        return None
+    current = cached["current_obs"][0]
+    if current.device.type != "cpu" or current.ndim != 2:
+        return None
+    if int(current.shape[1]) != BEES_OBSERVATION_SIZE:
+        return None
+
+    counts = np.asarray(cached.get("groupmate_counts", ()), dtype=np.int32)
+    if counts.shape[0] != int(current.shape[0]):
+        return None
+    # With no groupmates there is no cross-agent encoding to reuse. The
+    # previous path still compared every 7,743-value focal observation and
+    # built a dedup map that almost always failed its minimum-savings check.
+    # The ordinary actor/critic path works on the original rows unchanged.
+    if not np.any(counts):
+        return None
+
+    current_rows = np.asarray(current.detach().numpy(), dtype=np.float32)
+    unique_rows = []
+    unique_bits = []
+    candidates = {}
+
+    def intern(row):
+        row = np.asarray(row, dtype=np.float32)
+        bits = row.view(np.uint32)
+        key = (
+            int(bits[0]),
+            int(bits[EPISODE_PROGRESS_INDEX]),
+            int(bits[FACTION_INDEX]),
+        )
+        for unique_index in candidates.get(key, ()):
+            if np.array_equal(bits, unique_bits[unique_index]):
+                return unique_index
+        unique_index = len(unique_rows)
+        unique_rows.append(row)
+        unique_bits.append(bits)
+        candidates.setdefault(key, []).append(unique_index)
+        return unique_index
+
+    current_inverse = np.empty((current_rows.shape[0],), dtype=np.int64)
+    for row_index, row in enumerate(current_rows):
+        current_inverse[row_index] = intern(row)
+
+    group_inverse = []
+    input_rows = int(current_rows.shape[0])
+    packed_row_ids = {}
+    prepared_group = cached.get("prepared_groupmate_obs")
+    if isinstance(prepared_group, _PocaPreparedGroupObs):
+        if len(prepared_group.fields) != 1:
+            return None
+        for prepared_position in prepared_group.fields[0]:
+            if prepared_position is None:
+                group_inverse.append(
+                    torch.empty((0,), dtype=torch.long)
+                )
+                continue
+            source_values = prepared_position.source_values
+            source_ids = prepared_position.source_ids
+            if source_values is not None and source_ids is not None:
+                if (
+                    source_values.device.type != "cpu"
+                    or source_values.ndim != 2
+                    or int(source_values.shape[1]) != BEES_OBSERVATION_SIZE
+                ):
+                    return None
+                # Packed pool IDs were assigned only after exact float-bit
+                # equality. Read the pool directly without gathering a full
+                # observation for every occurrence in the minibatch.
+                pool = packed_row_ids.get(id(source_values))
+                if pool is None:
+                    pool = (np.asarray(source_values.detach().numpy(), dtype=np.float32), {})
+                    packed_row_ids[id(source_values)] = pool
+                pool_rows, pool_ids = pool
+                compact_inverse = np.empty(len(source_ids), dtype=np.int64)
+                for compact_index, source_id in enumerate(source_ids):
+                    source_id = int(source_id)
+                    unique_index = pool_ids.get(source_id)
+                    if unique_index is None:
+                        unique_index = intern(pool_rows[source_id])
+                        pool_ids[source_id] = unique_index
+                    compact_inverse[compact_index] = unique_index
+                member_count = len(source_ids)
+            else:
+                values = prepared_position.values
+                if (
+                    values.device.type != "cpu"
+                    or values.ndim != 2
+                    or int(values.shape[1]) != BEES_OBSERVATION_SIZE
+                ):
+                    return None
+                member_rows = np.asarray(values.detach().numpy(), dtype=np.float32)
+                compact_inverse = np.empty(member_rows.shape[0], dtype=np.int64)
+                for compact_index, row in enumerate(member_rows):
+                    compact_inverse[compact_index] = intern(row)
+                member_count = member_rows.shape[0]
+            input_rows += int(member_count)
+            group_inverse.append(torch.from_numpy(compact_inverse))
+    else:
+        for position, member in enumerate(cached.get("groupmate_obs", ())):
+            if (
+                len(member) != 1
+                or member[0].device.type != "cpu"
+                or member[0].ndim != 2
+                or int(member[0].shape[1]) != BEES_OBSERVATION_SIZE
+            ):
+                return None
+            valid_rows = np.flatnonzero(counts > position).astype(
+                np.int64,
+                copy=False,
+            )
+            compact_inverse = np.empty((valid_rows.size,), dtype=np.int64)
+            if valid_rows.size:
+                member_rows = np.asarray(
+                    member[0].detach().numpy(),
+                    dtype=np.float32,
+                )
+                for compact_index, row_index in enumerate(valid_rows):
+                    compact_inverse[compact_index] = intern(
+                        member_rows[int(row_index)]
+                    )
+            input_rows += int(valid_rows.size)
+            group_inverse.append(torch.from_numpy(compact_inverse))
+
+    unique_count = len(unique_rows)
+    saved_rows = input_rows - unique_count
+    if saved_rows < POCA_DEDUP_MIN_SAVED_ROWS:
+        return None
+
+    return {
+        "unique_obs": [
+            torch.from_numpy(np.stack(unique_rows, axis=0))
+        ],
+        "current_inverse": torch.from_numpy(current_inverse),
+        "group_inverse": group_inverse,
+        "input_rows": int(input_rows),
+        "unique_rows": int(unique_count),
+        "saved_rows": int(saved_rows),
+    }
+
+
+def _poca_shared_focal_canonical_rows(cache):
+    """Index exact focal-row duplicates once for a shared packed group cache."""
+    import hashlib
+    import numpy as np
+    from bees_native_structure import EPISODE_PROGRESS_INDEX, FACTION_INDEX
+
+    focal = cache.get("current_obs", ())
+    groups = cache.get("groupmate_obs")
+    if (cache.get("factorized_group_obs", False) or
+            len(focal) != 1 or focal[0].device.type != "cpu" or
+            str(focal[0].dtype) != "torch.float32" or not focal[0].is_contiguous() or
+            focal[0].ndim != 2 or focal[0].shape[1] != BEES_OBSERVATION_SIZE or
+            not isinstance(groups, _PocaPackedGroupObs) or len(groups.fields) != 1):
+        return None
+    if not any(position is not None for position in groups.fields[0]):
+        return None
+    if any(position is not None and position.values is not focal[0]
+           for position in groups.fields[0]):
+        return None
+    rows = focal[0].detach().numpy().view(np.uint32)
+    canonical = np.empty(len(rows), dtype=np.int64)
+    candidates = {}
+    for index, row in enumerate(rows):
+        key = (int(row[0]), int(row[EPISODE_PROGRESS_INDEX]), int(row[FACTION_INDEX]))
+        matches = candidates.setdefault(key, [])
+        if isinstance(matches, list) and len(matches) >= 8:
+            # Crowded headers can otherwise make a full-update scan
+            # quadratic. Hash full rows only for these buckets.
+            hashed = {}
+            for candidate in matches:
+                digest = hashlib.blake2b(rows[candidate], digest_size=16).digest()
+                hashed.setdefault(digest, []).append(candidate)
+            candidates[key] = matches = hashed
+        if isinstance(matches, dict):
+            digest = hashlib.blake2b(row, digest_size=16).digest()
+            bucket = matches.setdefault(digest, [])
+        else:
+            bucket = matches
+        for candidate in bucket:
+            if np.array_equal(row, rows[candidate]):
+                canonical[index] = candidate
+                break
+        else:
+            canonical[index] = index
+            bucket.append(index)
+    return canonical
+
+
+def _poca_shared_focal_dedup_plan(cache, canonical, indices, *, include_focal_indices=False):
+    """Build the same minibatch encoding map using preverified shared rows."""
+    import numpy as np
+    import torch
+
+    indices = np.asarray(indices, dtype=np.int64)
+    counts = cache["groupmate_counts"][indices]
+    if not counts.size or not np.any(counts):
+        return None
+    unique_rows = []
+    local_ids = {}
+
+    def intern(global_row):
+        representative = int(canonical[global_row])
+        local = local_ids.get(representative)
+        if local is None:
+            local = len(unique_rows)
+            local_ids[representative] = local
+            unique_rows.append(representative)
+        return local
+
+    current_inverse = np.fromiter(
+        (intern(int(row)) for row in indices), dtype=np.int64, count=len(indices),
+    )
+    group_inverse = []
+    input_rows = len(indices)
+    for position_index in range(int(counts.max())):
+        position = cache["groupmate_obs"].fields[0][position_index]
+        valid = np.flatnonzero(counts > position_index)
+        if position is None:
+            raise ValueError("shared POCA group cache is missing a populated position")
+        group_rows = position.lookup[indices[valid]]
+        if np.any(group_rows < 0) or np.any(group_rows >= len(canonical)):
+            raise ValueError("shared POCA group cache has an invalid focal row")
+        inverse = np.fromiter(
+            (intern(int(row)) for row in group_rows), dtype=np.int64, count=len(valid),
+        )
+        group_inverse.append(torch.from_numpy(inverse))
+        input_rows += len(valid)
+    saved_rows = input_rows - len(unique_rows)
+    if saved_rows < POCA_DEDUP_MIN_SAVED_ROWS:
+        return None
+    focal = cache["current_obs"][0]
+    plan = {
+        "unique_obs": [focal.index_select(0, torch.tensor(unique_rows, dtype=torch.long))],
+        "current_inverse": torch.from_numpy(current_inverse),
+        "group_inverse": group_inverse,
+        "input_rows": int(input_rows),
+        "unique_rows": len(unique_rows),
+        "saved_rows": int(saved_rows),
+    }
+    if include_focal_indices:
+        plan["focal_indices"] = torch.tensor(unique_rows, dtype=torch.long)
+    return plan

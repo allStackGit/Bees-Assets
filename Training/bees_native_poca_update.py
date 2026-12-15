@@ -12,6 +12,7 @@ from bees_poca_runtime_state import (
     _poca_communication_activity,
 )
 from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
+from bees_poca_group_cache import _PocaPackedGroupObs
 from bees_learner_stall_diagnostics import learner_stage
 from bees_mlagents_ppo_compat import (
     BEES_OBSERVATION_SIZE,
@@ -22,7 +23,6 @@ from bees_mlagents_ppo_compat import (
     _POLICY_DIMENSION_MASK_STATE,
     _PocaCpuMinibatchPreparer,
     _PocaMinibatchPrefetcher,
-    _PocaPackedGroupObs,
     _PocaUpdateHardwareProfiler,
     _bees_movement_activity,
     _build_bees_policy_dimension_mask,

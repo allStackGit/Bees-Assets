@@ -1363,11 +1363,7 @@ class PocaObservationDedupTests(unittest.TestCase):
             "groupmate_counts": np.asarray([1, 1], dtype=np.int32),
         }
 
-        with mock.patch.object(
-            compat,
-            "POCA_DEDUP_MIN_SAVED_ROWS",
-            1,
-        ):
+        with mock.patch("bees_poca_group_cache.POCA_DEDUP_MIN_SAVED_ROWS", 1):
             plan = compat._poca_build_observation_dedup_plan(cached)
 
         self.assertIsNotNone(plan)
