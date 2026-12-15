@@ -240,6 +240,74 @@ def compare(reference, candidate):
     return report
 
 
+def paired_noninferiority(reference, candidate, report, margin, confidence, aborted=0):
+    """Bound score differences with independent seed clusters, simultaneously by scene.
+
+    Episodes sharing a seed may be correlated, including across scenes. The
+    weighted Hoeffding bound treats each seed's mean difference as one bounded
+    observation. Independence between distinct seeds remains an assumption.
+    """
+    if (not math.isfinite(margin) or not 0 <= margin <= 1 or
+            not math.isfinite(confidence) or not 0 < confidence < 1):
+        raise ValueError("margin must be in [0, 1] and confidence in (0, 1)")
+    shared = reference.keys() & candidate.keys()
+    scenes = report["by_scene_sha256"]
+    comparisons = 1 + sum(row["matched_episodes"] > 0 for row in scenes.values())
+    score = {"loss": 0.0, "draw": 0.5, "win": 1.0}
+    clusters = {}
+    missing_config = set()
+    for key in shared:
+        fields = json.loads(key)
+        scene, seed = fields[:2]
+        if fields[7] is None:
+            missing_config.update((None, scene))
+        delta = score[candidate[key][0]] - score[reference[key][0]]
+        for scope in (None, scene):
+            group = clusters.setdefault(scope, {}).setdefault(seed, [0, 0.0])
+            group[0] += 1
+            group[1] += delta
+
+    def bound(scope, summary):
+        groups = clusters.get(scope, {})
+        count = summary["matched_episodes"]
+        reasons = []
+        if not count:
+            reasons.append("no_matched_episodes")
+        if summary["unmatched_reference_episodes"] or summary["unmatched_candidate_episodes"]:
+            reasons.append("unmatched_episodes")
+        if scope in missing_config:
+            reasons.append("missing_gameplay_configuration")
+        if aborted:
+            reasons.append("aborted_episodes")
+        lower = None
+        if count:
+            mean = sum(group[1] for group in groups.values()) / count
+            squared_weights = sum((group[0] / count) ** 2 for group in groups.values())
+            radius = math.sqrt(2 * math.log(comparisons / (1 - confidence)) * squared_weights)
+            lower = max(-1.0, mean - radius)
+        return {
+            "status": "supported" if not reasons and lower >= -margin else "inconclusive",
+            "reasons": reasons,
+            "independent_seed_clusters": len(groups),
+            "difference_lower_bound": lower,
+        }
+
+    overall = bound(None, report)
+    by_scene = {scene: bound(scene, row) for scene, row in scenes.items()}
+    return {
+        "method": "weighted_seed_cluster_hoeffding_union_bound",
+        "assumption": "independent_seed_clusters",
+        "scope": "paired_episode_score",
+        "margin": margin,
+        "confidence": confidence,
+        "status": "supported" if overall["status"] == "supported" and all(
+            row["status"] == "supported" for row in by_scene.values()
+        ) else "inconclusive",
+        "overall": overall,
+        "by_scene_sha256": by_scene,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -251,6 +319,10 @@ def main():
                         help="additional reference shard/journal; repeat for each file")
     parser.add_argument("--candidate-extra", type=Path, action="append", default=[],
                         help="additional candidate shard/journal; repeat for each file")
+    parser.add_argument("--noninferiority-margin", type=float,
+                        help="maximum acceptable decrease in paired episode score, from 0 to 1")
+    parser.add_argument("--confidence", type=float, default=0.95,
+                        help="simultaneous confidence for the optional score comparison")
     args = parser.parse_args()
     paths = (args.reference_manifest, args.candidate_manifest)
     if (paths[0] is None) != (paths[1] is None):
@@ -262,6 +334,11 @@ def main():
         candidate, candidate_counts = aggregate_completed_episodes(
             [args.candidate, *args.candidate_extra], args.focus_side, manifests[1])
         report = compare(reference, candidate)
+        if args.noninferiority_margin is not None:
+            report["heldout_noninferiority"] = paired_noninferiority(
+                reference, candidate, report, args.noninferiority_margin, args.confidence,
+                reference_counts["aborted"] + candidate_counts["aborted"],
+            )
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
     report.update(
@@ -275,7 +352,9 @@ def main():
         candidate_episodes_without_gameplay_config=candidate_counts["legacy_config"],
     )
     print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
-    return 0 if report["matched_episodes"] else 1
+    supported = (args.noninferiority_margin is None or
+                 report["heldout_noninferiority"]["status"] == "supported")
+    return 0 if report["matched_episodes"] and supported else 1
 
 
 if __name__ == "__main__":
