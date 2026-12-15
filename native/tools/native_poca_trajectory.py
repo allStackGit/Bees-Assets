@@ -328,8 +328,11 @@ def process_native_poca_trajectory_batch(trainer, trajectories):
 
     prepare_started = time.perf_counter()
     with learner_stage("trajectory.to_poca_buffer"):
-        buffers = [trajectory.to_poca_buffer() for trajectory in trajectories]
+        buffers = []
         for trajectory in trajectories:
+            buffers.append(trajectory.to_poca_buffer())
+            # The buffer owns the required rows now. Release each trajectory's
+            # step wrappers before materializing the next one.
             trajectory.release_step_storage()
     materialize_seconds = time.perf_counter() - prepare_started
     _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
