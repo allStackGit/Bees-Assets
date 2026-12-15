@@ -424,21 +424,31 @@ def _pack_native_action_outputs(torch, applied, sampled, log_probs):
 class _QueuedNativeReadback:
     """Own a pinned destination until its device-stream copy completes."""
 
-    def __init__(self, torch, applied, sampled, log_probs):
+    def __init__(self, torch, applied, sampled, log_probs, storage):
         continuous, discrete = applied.continuous, applied.discrete
         self.widths = (continuous.shape[1], discrete.shape[1],
                        None if sampled is None else sampled.shape[1])
         self.packed = _pack_native_action_outputs(torch, applied, sampled, log_probs)
+        self.storage = storage
         self.host = self.ready = None
         # Bound locked memory per in-flight route. If the host cannot pin
         # memory, the caller retains the ordinary synchronous readback path.
         if self.packed.numel() * self.packed.element_size() > 64 << 20:
             return
-        try:
-            self.host = torch.empty(self.packed.shape, dtype=self.packed.dtype,
-                                    device="cpu", pin_memory=True)
-        except (RuntimeError, MemoryError):
-            return
+        rows, width = self.packed.shape
+        if (storage is None or storage.dtype != self.packed.dtype or
+                storage.shape[1] != width or storage.shape[0] < rows):
+            # Keep one bounded pinned destination per resident model. The
+            # previous queued result is consumed before the next forward.
+            row_bytes = width * self.packed.element_size()
+            limit = (64 << 20) // max(1, row_bytes)
+            capacity = min(limit, max(rows, 16, 2 * (storage.shape[0] if storage is not None else 0)))
+            try:
+                self.storage = torch.empty((capacity, width), dtype=self.packed.dtype,
+                                           device="cpu", pin_memory=True)
+            except (RuntimeError, MemoryError):
+                return
+        self.host = self.storage[:rows]
         with torch.cuda.device(continuous.device):
             self.host.copy_(self.packed, non_blocking=True)
             self.ready = torch.cuda.Event()
@@ -494,6 +504,7 @@ class MlagentsPolicy:
         self.actor.load_state_dict(checkpoint["Policy"], strict=True)
         self.actor.eval()
         self.input_staging = DeviceInferenceInputs(torch, self.device)
+        self._readback_storage = None
 
     def predict(self, observations, allowed, capture_behavior=True,
                 behavior_output=None, behavior_indices=slice(None)):
@@ -515,8 +526,11 @@ class MlagentsPolicy:
                 probabilities = stats["log_probs"].flatten()
             readback = None
             if queue_readback and applied.continuous.device.type == "cuda":
-                candidate = _QueuedNativeReadback(torch, applied, sampled, probabilities)
+                candidate = _QueuedNativeReadback(
+                    torch, applied, sampled, probabilities, self._readback_storage,
+                )
                 if candidate.ready is not None:
+                    self._readback_storage = candidate.storage
                     readback = candidate
             return applied, sampled, probabilities, host_inputs, observations.shape[0], readback
 
