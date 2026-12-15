@@ -7153,18 +7153,10 @@ def _prepare_poca_static_lookahead(optimizer, source,
             optimizer,source,lookahead=True,registered_observations=registered)
         if cache is not None:
             cache["_bees_prefix_offsets"] = offsets
-            # The final PPO advantage normalization depends only on these
-            # admitted returns, masks and team weights. Complete it while
-            # the preceding optimizer runs instead of scanning the same
-            # quarter-million rows after the next update freezes.
-            from mlagents.trainers.buffer import BufferKey
-            chunks = source._bees_action_chunks
-            if (chunks and sum(part[0] for part in chunks)==source.num_experiences
-                    and all(BufferKey.ADVANTAGES in part[1] for part in chunks)):
-                cache["_bees_normalized_advantages"] = _normalize_poca_advantages(
-                    optimizer.policy,source,write_back=False,
-                    groupmate_counts=cache["groupmate_counts"],
-                    prepared_weights=cache["sample_weights"].numpy())
+            # Keep the cache shape stable for concurrent critic readers.
+            # The full-update future publishes the normalized values only
+            # after completing the remaining CPU work.
+            cache["_bees_normalized_advantages"] = None
             # Placement costs depend only on these immutable rows. Prepare
             # them on the existing CPU lane, not between optimizer updates.
             if prepare_dual:
@@ -7177,6 +7169,17 @@ def _prepare_poca_static_lookahead(optimizer, source,
         # The optimizer still joins the worker before taking GPU ownership.
         if cpu_ready is not None:
             cpu_ready.set_result(cache)
+        if cache is not None:
+            # Reuse the immutable rows while the preceding optimizer runs,
+            # without delaying critic readers of the earlier CPU milestone.
+            from mlagents.trainers.buffer import BufferKey
+            chunks = source._bees_action_chunks
+            if (chunks and sum(part[0] for part in chunks)==source.num_experiences
+                    and all(BufferKey.ADVANTAGES in part[1] for part in chunks)):
+                cache["_bees_normalized_advantages"] = _normalize_poca_advantages(
+                    optimizer.policy,source,write_back=False,
+                    groupmate_counts=cache["groupmate_counts"],
+                    prepared_weights=cache["sample_weights"].numpy())
         if active_update is not None and not active_update.done():
             _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
                                            build_lookup=build_lookup,active_update=active_update)
