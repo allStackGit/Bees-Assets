@@ -399,6 +399,7 @@ class NativePocaRound:
             )
         for name, module in optimizer_modules.items():
             module.load_state_dict(checkpoint[name])
+        optimizer.validate_loaded_state()
         self._install_policy(policy, optimizer)
         return optimizer_modules
 

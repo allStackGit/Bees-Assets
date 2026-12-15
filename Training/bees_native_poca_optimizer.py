@@ -1055,6 +1055,35 @@ class NativePocaOptimizer:
             modules.update(provider.get_modules())
         return modules
 
+    def validate_loaded_state(self):
+        """Reject malformed Adam moments before a restored learner can update."""
+        import torch
+
+        for group in self.optimizer.param_groups:
+            for parameter in group["params"]:
+                state = self.optimizer.state.get(parameter)
+                # Adam initializes state lazily for parameters without gradients.
+                if not state:
+                    continue
+                required = ["step", "exp_avg", "exp_avg_sq"]
+                if group.get("amsgrad", False):
+                    required.append("max_exp_avg_sq")
+                if any(name not in state for name in required):
+                    raise ValueError("native POCA checkpoint has incomplete Adam state")
+                step = state["step"]
+                if not ((torch.is_tensor(step) and step.numel() == 1) or
+                        isinstance(step, (int, float))):
+                    raise ValueError("native POCA checkpoint has an invalid Adam step")
+                for name in required[1:]:
+                    moment = state[name]
+                    if (not torch.is_tensor(moment) or
+                            moment.shape != parameter.shape or
+                            moment.device != parameter.device or
+                            moment.dtype != parameter.dtype):
+                        raise ValueError(
+                            f"native POCA checkpoint has an invalid Adam {name}"
+                        )
+
     def update_reward_signals(self, batch):
         update_stats = {}
         for provider in self.reward_signals.values():
