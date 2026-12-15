@@ -4,12 +4,14 @@ import argparse
 from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
 from itertools import chain, pairwise
 import json
 import os
+import pickle
 import random
 import re
 import struct
@@ -517,6 +519,97 @@ class _StoredGroupRewards:
         self.pending = GroupRewardSeries()
 
 
+class TerminalStore:
+    """Keep finalized journal records on disk with a bounded read cache.
+
+    Records are serialized only after parsing and authenticating the source
+    JSON. The private temporary file is never accepted as an input artifact.
+    The two views share records and retain only their identity indexes.
+    """
+    def __init__(self):
+        self._file = None
+        self._index = {}
+        self._selected = {}
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
+        self.all = _TerminalView(self, self._index)
+        self.selected = _TerminalView(self, self._selected)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self._file is not None:
+            self._file.close()
+        self._cache.clear()
+
+    def add(self, key, row, selected):
+        if key in self._index:
+            raise ValueError("duplicate episode terminal")
+        if self._file is None:
+            self._file = tempfile.TemporaryFile()
+        raw = pickle.dumps(row, protocol=5)
+        self._file.seek(0, os.SEEK_END)
+        location = self._file.tell(), len(raw)
+        self._file.write(raw)
+        self._index[key] = location
+        if selected:
+            self._selected[key] = location
+
+    def read(self, key, location):
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._cache.move_to_end(key)
+            return cached[0]
+        offset, size = location
+        self._file.seek(offset)
+        raw = self._file.read(size)
+        if len(raw) != size:
+            raise ValueError("truncated native terminal spool")
+        row = pickle.loads(raw)
+        # Large individual records are read on demand without pinning them.
+        if size <= 16 * 1024 * 1024:
+            while self._cache and (len(self._cache) >= 128 or
+                                   self._cache_bytes + size > 16 * 1024 * 1024):
+                _, (_, evicted_size) = self._cache.popitem(last=False)
+                self._cache_bytes -= evicted_size
+            self._cache[key] = row, size
+            self._cache_bytes += size
+        return row
+
+    def release(self, key):
+        cached = self._cache.pop(key, None)
+        if cached is not None:
+            self._cache_bytes -= cached[1]
+
+
+class _TerminalView(Mapping):
+    def __init__(self, store, index):
+        self.store = store
+        self.index = index
+
+    def __getitem__(self, key):
+        return self.store.read(key, self.index[key])
+
+    def __contains__(self, key):
+        return key in self.index
+
+    def __iter__(self):
+        return iter(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+    def pop(self, key, default=None):
+        location = self.index.pop(key, None)
+        if location is None:
+            return default
+        row = self.store.read(key, location)
+        if self.index is self.store._index:
+            self.store.release(key)
+        return row
+
+
 
 def split_rebound_policy_lifetimes(
     ticks, boundaries, terminal, retirements, admissions, rebindings, learning_agents,
@@ -661,22 +754,56 @@ def split_rebound_policy_lifetimes(
     )
 
 
+def _validate_terminal_admissions(key, final, admissions, retirements, rebindings):
+    entrants = admissions.get(key)
+    if not entrants:
+        return
+    context = final["evaluation_context"]
+    groups = context["group_agents_by_team"]
+    original = {int(agent) for members in groups.values() for agent in members}
+    for agent, (ship, revision, side, joined) in list(entrants.items()):
+        team = context["group_team_by_side"].get(str(side))
+        if (team is None or str(team) not in groups or
+                joined > final["tick"] or
+                (ship, revision) in retirements[key] and
+                retirements[key][ship, revision] < joined):
+            raise ValueError("native policy admission violates episode group or physical time")
+        if agent in original:
+            # An existing source Agent is being recycled onto a new
+            # physical binding, not added to the group's membership.
+            rebindings[key].insert(
+                0, (agent, ship, revision, side, joined),
+            )
+            del entrants[agent]
+        else:
+            original.add(agent)
+            groups[str(team)].append(agent)
+    for agent, ship, revision, side, joined in rebindings[key]:
+        team = context["group_team_by_side"].get(str(side))
+        if (team is None or str(team) not in groups or
+                agent not in groups[str(team)] or joined > final["tick"] or
+                (ship, revision) in retirements[key] and
+                retirements[key][ship, revision] < joined):
+            raise ValueError("native rebound Agent changed its source group or physical time")
+    for members in groups.values():
+        members.sort()
+
 def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                        learner_slot=None, stats=None, capture_digest=None,
                        journal_digest=None, prepare_barrier=False):
     # The spool belongs to the reader. Each emitted rollout owns its reward
     # arrays, so prefetching or closing the reader cannot invalidate them.
-    with GroupRewardStore() as reward_store:
+    with GroupRewardStore() as reward_store, TerminalStore() as terminal_store:
         yield from _completed_rollouts(
             capture, journal, manifest, manifest_sha, checkpoint_sha,
             learner_slot, stats, capture_digest, journal_digest, prepare_barrier,
-            reward_store,
+            reward_store, terminal_store,
         )
 
 
 def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         learner_slot, stats, capture_digest, journal_digest,
-                        prepare_barrier, reward_store):
+                        prepare_barrier, reward_store, terminal_store):
     models = {entry["slot"]: entry for entry in manifest["models"]}
     matching = {
         slot for slot, entry in models.items()
@@ -690,8 +817,8 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
         if learner_slot not in matching:
             raise ValueError("learner slot must match the optimizer input checkpoint")
         learner_slots = {learner_slot}
-    terminals = {}
-    all_terminals = {}
+    terminals = terminal_store.selected
+    all_terminals = terminal_store.all
     rewards = defaultdict(reward_store.series)
     ended_teams = defaultdict(dict)
     retirements = defaultdict(dict)
@@ -759,25 +886,24 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
                 context = row["evaluation_context"]
                 if key in all_terminals:
                     raise ValueError("duplicate episode terminal")
-                if context["policy_manifest_sha256"] == manifest_sha:
-                    all_terminals[key] = row
-                    terminals[key] = row
-                else:
-                    # Opponent terminals still authenticate subsequent
-                    # notifications, enrollments and reward ownership. Keep
-                    # only the fields used by those checks while parsing the
-                    # journal; their mission/outcome payloads cannot enter
-                    # this learner's update.
-                    all_terminals[key] = {
+                # Admissions precede the terminal, so its cohort can be
+                # authenticated and finalized before the record is spooled.
+                _validate_terminal_admissions(key, row, admissions, retirements, rebindings)
+                selected = context["policy_manifest_sha256"] == manifest_sha
+                if not selected:
+                    row = {
                         "event_sequence": row["event_sequence"],
                         "tick": tick,
                         "evaluation_context": {
-                            name: context[name] for name in (
-                                "group_agents_by_team", "group_team_by_side",
-                                "policy_generation", "model_slots_by_team",
-                            )
+                            "policy_generation": context["policy_generation"],
+                            "group_agents_by_team": frozenset(context["group_agents_by_team"]),
+                            "model_slots_by_team": {
+                                team: context["model_slots_by_team"][team]
+                                for team in context["group_agents_by_team"]
+                            },
                         },
                     }
+                terminal_store.add(key, row, selected)
             elif row["kind"] == "episode_aborted":
                 raise ValueError("aborted episode in training capture")
             elif row["kind"] == "policy_controller_admitted":
@@ -821,42 +947,9 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
 
     if not all_terminals:
         raise ValueError("reward journal has no completed episodes")
-    # The terminal's immutable evaluation context contains the *initial*
-    # physically registered cohort. The journal alone authorizes future
-    # participants; an authored reinforcement reservation is not an agent.
-    for episode_key, entrants in admissions.items():
-        final = all_terminals.get(episode_key)
-        if final is None:
-            raise ValueError("native policy admission belongs to an unfinished episode")
-        context = final["evaluation_context"]
-        groups = context["group_agents_by_team"]
-        original = {int(agent) for members in groups.values() for agent in members}
-        for agent, (ship, revision, side, joined) in list(entrants.items()):
-            team = context["group_team_by_side"].get(str(side))
-            if (team is None or str(team) not in groups or
-                    joined > final["tick"] or
-                    (ship, revision) in retirements[episode_key] and
-                    retirements[episode_key][ship, revision] < joined):
-                raise ValueError("native policy admission violates episode group or physical time")
-            if agent in original:
-                # An existing source Agent is being recycled onto a new
-                # physical binding, not added to the group's membership.
-                rebindings[episode_key].insert(
-                    0, (agent, ship, revision, side, joined),
-                )
-                del entrants[agent]
-            else:
-                original.add(agent)
-                groups[str(team)].append(agent)
-        for agent, ship, revision, side, joined in rebindings[episode_key]:
-            team = context["group_team_by_side"].get(str(side))
-            if (team is None or str(team) not in groups or
-                    agent not in groups[str(team)] or joined > final["tick"] or
-                    (ship, revision) in retirements[episode_key] and
-                    retirements[episode_key][ship, revision] < joined):
-                raise ValueError("native rebound Agent changed its source group or physical time")
-        for members in groups.values():
-            members.sort()
+    # Every enrollment must have a terminal that authenticated its cohort.
+    if any(key not in all_terminals for key in admissions):
+        raise ValueError("native policy admission belongs to an unfinished episode")
     if not terminals:
         raise ValueError("capture contains no completed episodes for the selected policy manifest")
     # The journal parser has already checked the nonnegative, nondecreasing
@@ -901,26 +994,6 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
         for key in tuple(episode_records):
             if key not in terminals:
                 del episode_records[key]
-    # Opponent-only episodes still need generation, terminal tick, team IDs,
-    # and team-to-model validation while reading the capture. Their other
-    # terminal payload is irrelevant to this learner and may be sizable.
-    for key in all_terminals:
-        if key in terminals:
-            continue
-        final = all_terminals[key]
-        context = final["evaluation_context"]
-        teams = context["group_agents_by_team"]
-        all_terminals[key] = {
-            "tick": final["tick"],
-            "evaluation_context": {
-                "policy_generation": context["policy_generation"],
-                "group_agents_by_team": frozenset(teams),
-                "model_slots_by_team": {
-                    team: context["model_slots_by_team"][team]
-                    for team in teams
-                },
-            },
-        }
     # Resolve learner ownership only for episodes whose terminal boundaries
     # are being processed, rather than retaining IDs for the whole run.
     learner_agents_by_episode = {}
