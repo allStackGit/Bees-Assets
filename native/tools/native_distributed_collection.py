@@ -43,10 +43,17 @@ def load_unique_json(data):
     def reject_nonstandard_number(value):
         raise ValueError(f"nonstandard JSON numeric constant: {value}")
 
+    def parse_finite_float(value):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite JSON number: {value}")
+        return parsed
+
     return json.loads(
         data,
         object_pairs_hook=object_from_pairs,
         parse_constant=reject_nonstandard_number,
+        parse_float=parse_finite_float,
     )
 
 
