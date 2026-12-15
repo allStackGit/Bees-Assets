@@ -464,15 +464,18 @@ class LimitedHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            # Reject excess accepted sockets with a machine-readable
-            # transient response instead of silently resetting the client.
+            # The accept thread must never perform a TLS handshake. Close
+            # excess TLS sockets immediately; clients retry transport errors.
+            # Plain HTTP clients can receive a best-effort busy response.
             try:
-                request.sendall(
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Length: 0\r\n"
-                    b"Retry-After: 2\r\n"
-                    b"Connection: close\r\n\r\n"
-                )
+                if not isinstance(request, ssl.SSLSocket):
+                    request.setblocking(False)
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Length: 0\r\n"
+                        b"Retry-After: 2\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
             except OSError:
                 pass
             finally:
