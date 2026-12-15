@@ -2288,6 +2288,7 @@ def main(argv=None):
     terminal_steps = 0
     from bees_poca_runtime_state import POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
     from native_poca_trajectory import (
+        NativeEpisodeIdentityIndex,
         prepare_native_poca_trajectory_batch,
         process_prepared_native_poca_trajectory_batch,
         prefetched_native_rollouts,
@@ -2364,8 +2365,10 @@ def main(argv=None):
             process_queued_trajectories()
             queued_trajectory_batch = current
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-trajectory-prepare") as trajectory_preparer:
-        episode_keys = set()
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-trajectory-prepare") as trajectory_preparer,
+        NativeEpisodeIdentityIndex() as episode_keys,
+    ):
         capture_stats = {}
         reader_stats = {}
         reader_timing = {"wall": 0.0, "cpu": 0.0}
@@ -2394,9 +2397,8 @@ def main(argv=None):
                     # per-agent start clock, but both paths have the same first
                     # seven required episode fields.
                     key = rollout[0]
-                    if key in episode_keys:
+                    if not episode_keys.add(key):
                         parser.error("the same completed episode was supplied more than once")
-                    episode_keys.add(key)
                     trajectory = None
                     for trajectory in trajectories(
                         (rollout,), native_settings.time_horizon, behavior_id,

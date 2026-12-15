@@ -7,6 +7,82 @@ _DEFAULT_ACTION_MASKS = {}
 _DEFAULT_ZERO_ACTIONS = {}
 
 
+class NativeEpisodeIdentityIndex:
+    """Detect duplicate rollout identities with bounded resident storage."""
+
+    def __init__(self, memory_limit=262144):
+        if type(memory_limit) is not int or memory_limit < 1:
+            raise ValueError("episode identity memory limit must be positive")
+        self._limit = memory_limit
+        self._keys = set()
+        self._count = 0
+        self._directory = None
+        self._connection = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+        finally:
+            if self._directory is not None:
+                self._directory.cleanup()
+                self._directory = None
+
+    @staticmethod
+    def _encode(key):
+        # Source identities are pairs of Python integers. Text preserves
+        # their full range, including values outside SQLite's signed int64.
+        return f"{key[0]}:{key[1]}"
+
+    def _spill(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        self._directory = tempfile.TemporaryDirectory(prefix="bees-episode-index-")
+        self._connection = sqlite3.connect(Path(self._directory.name) / "identities.db")
+        db = self._connection
+        # This index is disposable and is never used to recover a round.
+        db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute("PRAGMA cache_size=-8192")
+        db.execute("PRAGMA mmap_size=0")
+        db.execute("CREATE TABLE identities (key TEXT PRIMARY KEY) WITHOUT ROWID")
+        db.executemany(
+            "INSERT INTO identities VALUES (?)",
+            ((self._encode(key),) for key in self._keys),
+        )
+        db.commit()
+        self._keys.clear()
+
+    def add(self, key):
+        """Return whether this identity was newly inserted."""
+        if self._connection is None:
+            if key in self._keys:
+                return False
+            if len(self._keys) < self._limit:
+                self._keys.add(key)
+                self._count += 1
+                return True
+            self._spill()
+        cursor = self._connection.execute(
+            "INSERT OR IGNORE INTO identities VALUES (?)", (self._encode(key),),
+        )
+        if cursor.rowcount == 0:
+            return False
+        self._count += 1
+        if self._count % 8192 == 0:
+            self._connection.commit()
+        return True
+
+    def __len__(self):
+        return self._count
+
+
 @contextmanager
 def prefetched_native_rollouts(source, timing):
     """Read one rollout ahead while keeping source ownership on the reader thread."""
