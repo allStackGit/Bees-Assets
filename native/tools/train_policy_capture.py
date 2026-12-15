@@ -2528,49 +2528,55 @@ def main(argv=None):
                     if close is not None:
                         close()
 
-            for capture, journal, path, digests in verified_training_inputs(
-                inputs, input_pins,
-            ):
-                manifest, manifest_sha = manifests[path]
-                source = completed_rollouts(
-                    capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
-                    stats=reader_stats, capture_digest=digests[0], journal_digest=digests[1],
-                )
-                # Decode and reconstruct one bounded chunk ahead. Grouping
-                # handoffs avoids a thread wakeup for every short trajectory.
-                chunks = chunked_native_trajectory_events(trajectory_events(source))
-                with prefetched_native_rollouts(chunks, reader_timing) as prepared_chunks:
-                    for episode_key, trajectory in chain.from_iterable(prepared_chunks):
-                        ingest_started = time.perf_counter()
-                        ingest_cpu_started = time.thread_time()
-                        if episode_key is not None:
-                            if not episode_keys.add(episode_key):
-                                raise ValueError("the same completed episode was supplied more than once")
-                        else:
-                            trajectory_experiences = trajectory.step_count
-                            if not trajectory_experiences:
-                                # Preserve stock handling for bookkeeping-only
-                                # trajectories and keep their ordering relative to batches.
+            def all_trajectory_events():
+                # One reader owns every input in receipt order. Opening and
+                # decoding the next journal can overlap consumption of the
+                # preceding input's final trajectory batch.
+                for capture, journal, path, digests in verified_training_inputs(
+                    inputs, input_pins,
+                ):
+                    manifest, manifest_sha = manifests[path]
+                    source = completed_rollouts(
+                        capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
+                        stats=reader_stats, capture_digest=digests[0], journal_digest=digests[1],
+                    )
+                    yield from trajectory_events(source)
+                    # The input iterator verifies the same open handles before
+                    # advancing. A failed verification aborts the entire round.
+                    consumed_input_digests.append((
+                        digests[0].hexdigest(), digests[1].hexdigest(), manifest_sha,
+                    ))
+
+            chunks = chunked_native_trajectory_events(all_trajectory_events())
+            with prefetched_native_rollouts(chunks, reader_timing) as prepared_chunks:
+                for episode_key, trajectory in chain.from_iterable(prepared_chunks):
+                    ingest_started = time.perf_counter()
+                    ingest_cpu_started = time.thread_time()
+                    if episode_key is not None:
+                        if not episode_keys.add(episode_key):
+                            raise ValueError("the same completed episode was supplied more than once")
+                    else:
+                        trajectory_experiences = trajectory.step_count
+                        if not trajectory_experiences:
+                            # Preserve stock handling for bookkeeping-only
+                            # trajectories and keep their ordering relative to batches.
+                            flush_pending_trajectories()
+                            process_queued_trajectories()
+                            trainer.record_trajectory(trajectory)
+                            terminal_steps += int(trajectory.done_reached)
+                        elif (
+                            pending_trajectories
+                            and pending_experiences + trajectory_experiences
+                            > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                        ):
+                            flush_pending_trajectories()
+                        if trajectory_experiences:
+                            pending_trajectories.append(trajectory)
+                            pending_experiences += trajectory_experiences
+                            if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
                                 flush_pending_trajectories()
-                                process_queued_trajectories()
-                                trainer.record_trajectory(trajectory)
-                                terminal_steps += int(trajectory.done_reached)
-                            elif (
-                                pending_trajectories
-                                and pending_experiences + trajectory_experiences
-                                > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
-                            ):
-                                flush_pending_trajectories()
-                            if trajectory_experiences:
-                                pending_trajectories.append(trajectory)
-                                pending_experiences += trajectory_experiences
-                                if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
-                                    flush_pending_trajectories()
-                        trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
-                        trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
-                consumed_input_digests.append((
-                    digests[0].hexdigest(), digests[1].hexdigest(), manifests[path][1],
-                ))
+                    trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
+                    trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
             ingest_started = time.perf_counter()
             ingest_cpu_started = time.thread_time()
             flush_pending_trajectories()
