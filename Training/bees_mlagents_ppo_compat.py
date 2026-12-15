@@ -10,8 +10,13 @@ import subprocess
 import sys
 import threading
 import time
+from bees_native_poca_buffer import (
+    merge_native_poca_buffers as _merge_agent_buffers,
+    build_native_poca_bootstrap_buffer as _build_poca_next_observation_buffer,
+)
 from bees_poca_runtime_state import (
     POCA_ENCODER_CHUNK_ROWS, _POCA_TIMING_STATE, _POCA_GROUP_BATCH_STATE,
+    _poca_cpu_tensor, _poca_bounded_observation_tensor,
     _poca_record_timing, _poca_expand_dedup_encoding,
 )
 from bees_learner_stall_diagnostics import learner_stage
@@ -2006,45 +2011,8 @@ def _record_poca_trajectory_batch_timing(
     )
 
 
-def _merge_agent_buffers(buffers):
-    """Expose one read-only batch view over per-trajectory buffer fields."""
-
-    from bees_native_poca_buffer import (
-        NativePocaBuffer,
-        NativePocaSegmentedField,
-    )
-
-    merged = NativePocaBuffer()
-    keys = dict.fromkeys(key for buffer in buffers for key in buffer)
-    for key in keys:
-        merged[key] = NativePocaSegmentedField(
-            (buffer[key] for buffer in buffers if key in buffer),
-            compact_large_numeric_rows=True,
-        )
-    return merged
 
 
-def _build_poca_next_observation_buffer(trajectories, n_obs):
-    """Represent bootstrap rows with the native learner's buffer."""
-
-    from bees_native_poca_buffer import (
-        NativePocaBuffer, NativePocaObservationPrefix,
-    )
-
-    if n_obs != 1:
-        raise ValueError(
-            "native POCA trajectories require one flattened observation field"
-        )
-
-    buffer = NativePocaBuffer()
-    for trajectory in trajectories:
-        buffer[(NativePocaObservationPrefix.OBSERVATION, 0)].append(
-            trajectory.next_obs
-        )
-        buffer[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)].append(
-            list(trajectory.next_group_obs)
-        )
-    return buffer
 
 
 def _poca_group_obs_tensors_from_buffer(
@@ -2595,114 +2563,12 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     )
 
 
-def _process_poca_trajectory_batch(trainer, trajectories):
-    """Process multiple short feed-forward trajectories with shared critic passes."""
-
-    prepare_started = time.perf_counter()
-    with learner_stage("trajectory.to_poca_buffer"):
-        buffers = [trajectory.to_poca_buffer() for trajectory in trajectories]
-        for trajectory in trajectories:
-            trajectory.release_step_storage()
-    materialize_seconds = time.perf_counter() - prepare_started
-    batch_started = time.perf_counter()
-    _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
-    # The prepared helper reports model-side preparation separately. Preserve visibility
-    # into raw trajectory materialization without putting it back on the critical GPU path.
-    if materialize_seconds >= 0.05:
-        print(
-            "[Bees PPO pipeline] trajectory materialization "
-            f"trajectories={len(trajectories)} seconds={materialize_seconds:.6f}",
-            flush=True,
-        )
 
 
-def _poca_cpu_tensor(values, dtype):
-    """Materialize one update-buffer field once on CPU for repeated PPO epochs."""
-
-    import numpy as np
-    import torch
-
-    with learner_stage("ppo.tensor.numpy_contiguous"):
-        array = np.ascontiguousarray(np.asarray(values))
-    with learner_stage("ppo.tensor.torch_cpu"):
-        return torch.as_tensor(
-            array,
-            dtype=dtype,
-            device=torch.device("cpu"),
-        )
 
 
-# ML-Agents keeps each observation row as a separate NumPy array.
-# np.asarray(list_of_rows) recursively constructs a new dense array and can
-# stall for minutes under Windows. Copy each row directly into the final
-# contiguous float32 allocation, without an intermediate batch allocation.
-POCA_OBSERVATION_COPY_CHUNK_ROWS = 256
 
 
-def _poca_bounded_observation_tensor(field, observation_shape):
-    """Copy fixed-shape ML-Agents observation rows directly to one CPU tensor."""
-
-    import numpy as np
-    import torch
-
-    shape = tuple(int(dimension) for dimension in observation_shape)
-    rows = len(field)
-    numeric_view = getattr(field, "_numeric_array_view", None)
-    if callable(numeric_view):
-        source = numeric_view()
-        if (source is not None and
-                source.shape == (rows, *shape) and
-                source.dtype == np.float32 and
-                source.flags.c_contiguous):
-            # A single dense native segment already has the tensor layout the
-            # learner needs. The CPU tensor retains the NumPy owner after the
-            # update buffer releases its reference.
-            return _poca_cpu_tensor(source, torch.float32)
-
-    with learner_stage("ppo.observations.allocate"):
-        observations = np.empty((rows, *shape), dtype=np.float32)
-
-    with learner_stage("ppo.observations.copy"):
-        copy_rows = getattr(field, "copy_rows_to", None)
-        if callable(copy_rows):
-            started = time.perf_counter()
-            copy_rows(observations)
-            seconds = time.perf_counter() - started
-            if seconds >= 1.0:
-                print(
-                    "[Bees PPO observation copy] "
-                    f"rows=0:{rows}/{rows} seconds={seconds:.3f}",
-                    flush=True,
-                )
-        else:
-            for start in range(0, rows, POCA_OBSERVATION_COPY_CHUNK_ROWS):
-                stop = min(rows, start + POCA_OBSERVATION_COPY_CHUNK_ROWS)
-                started = time.perf_counter()
-                for row_index in range(start, stop):
-                    row = field[row_index]
-                    # AgentBufferField entries are already ndarrays. In particular,
-                    # avoid np.asarray() over the list of multiple array entries.
-                    if isinstance(row, np.ndarray):
-                        values = row
-                    else:
-                        values = np.asarray(row, dtype=np.float32)
-                    if values.shape != shape:
-                        raise ValueError(
-                            f"invalid PPO observation shape at row {row_index}: "
-                            f"expected {shape}, got {values.shape}"
-                        )
-                    observations[row_index] = values
-                seconds = time.perf_counter() - started
-                if seconds >= 1.0:
-                    print(
-                        "[Bees PPO observation copy] "
-                        f"rows={start}:{stop}/{rows} seconds={seconds:.3f}",
-                        flush=True,
-                    )
-
-    # The contiguous NumPy allocation is retained by the CPU tensor. No
-    # additional full-buffer conversion/copy is needed here.
-    return _poca_cpu_tensor(observations, torch.float32)
 
 
 class _PocaRaggedGroupObs:

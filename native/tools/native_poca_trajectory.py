@@ -317,3 +317,27 @@ class NativePocaTrajectory:
             environment_rewards_field.append(experience.reward)
             obs = next_obs
         return buffer
+
+
+def process_native_poca_trajectory_batch(trainer, trajectories):
+    """Process multiple short feed-forward trajectories with shared critic passes."""
+
+    import time
+    from bees_learner_stall_diagnostics import learner_stage
+    from bees_mlagents_ppo_compat import _process_prepared_poca_trajectory_batch
+
+    prepare_started = time.perf_counter()
+    with learner_stage("trajectory.to_poca_buffer"):
+        buffers = [trajectory.to_poca_buffer() for trajectory in trajectories]
+        for trajectory in trajectories:
+            trajectory.release_step_storage()
+    materialize_seconds = time.perf_counter() - prepare_started
+    _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
+    # The prepared helper reports model-side preparation separately. Preserve visibility
+    # into raw trajectory materialization without putting it back on the critical GPU path.
+    if materialize_seconds >= 0.05:
+        print(
+            "[Bees PPO pipeline] trajectory materialization "
+            f"trajectories={len(trajectories)} seconds={materialize_seconds:.6f}",
+            flush=True,
+        )

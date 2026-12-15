@@ -2148,10 +2148,8 @@ def main(argv=None):
     processing_started = time.perf_counter()
     processing_cpu_started = time.process_time()
     terminal_steps = 0
-    from bees_mlagents_ppo_compat import (
-        POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES,
-        _process_poca_trajectory_batch,
-    )
+    from bees_mlagents_ppo_compat import POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+    from native_poca_trajectory import process_native_poca_trajectory_batch
     pending_trajectories = []
     pending_experiences = 0
     trajectory_batch_count = 0
@@ -2175,7 +2173,7 @@ def main(argv=None):
         trainer.ensure_trajectory_batch_capacity(batch)
         batch_wall_started = time.perf_counter()
         batch_cpu_started = time.process_time()
-        _process_poca_trajectory_batch(trainer, batch)
+        process_native_poca_trajectory_batch(trainer, batch)
         trajectory_batch_wall_seconds += time.perf_counter() - batch_wall_started
         trajectory_batch_cpu_seconds += time.process_time() - batch_cpu_started
         trajectory_batch_count += 1

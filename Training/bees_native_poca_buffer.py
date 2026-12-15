@@ -1603,3 +1603,35 @@ class NativePocaBuffer(MutableMapping):
                 capacity=self._capacity,
                 compact_large_numeric_rows=True,
             )
+
+
+def merge_native_poca_buffers(buffers):
+    """Expose one read-only batch view over per-trajectory buffer fields."""
+
+    merged = NativePocaBuffer()
+    keys = dict.fromkeys(key for buffer in buffers for key in buffer)
+    for key in keys:
+        merged[key] = NativePocaSegmentedField(
+            (buffer[key] for buffer in buffers if key in buffer),
+            compact_large_numeric_rows=True,
+        )
+    return merged
+
+
+def build_native_poca_bootstrap_buffer(trajectories, n_obs):
+    """Represent bootstrap rows with the native learner's buffer."""
+
+    if n_obs != 1:
+        raise ValueError(
+            "native POCA trajectories require one flattened observation field"
+        )
+
+    buffer = NativePocaBuffer()
+    for trajectory in trajectories:
+        buffer[(NativePocaObservationPrefix.OBSERVATION, 0)].append(
+            trajectory.next_obs
+        )
+        buffer[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)].append(
+            list(trajectory.next_group_obs)
+        )
+    return buffer
