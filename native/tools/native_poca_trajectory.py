@@ -165,7 +165,7 @@ class NativePocaTrajectory:
             return self._interrupted
         return self.steps[-1].interrupted
 
-    def to_poca_buffer(self):
+    def to_poca_buffer(self, *, include_next_observations=True):
         """Write the native learner's POCA row contract into its buffer."""
         import numpy as np
 
@@ -187,9 +187,15 @@ class NativePocaTrajectory:
         # that vector directly on each row instead of wrapping it in a
         # one-element list for the lifetime of every trajectory.
         observation_field = buffer[(ObservationPrefix.OBSERVATION, 0)]
-        next_observation_field = buffer[(ObservationPrefix.NEXT_OBSERVATION, 0)]
+        next_observation_field = (
+            buffer[(ObservationPrefix.NEXT_OBSERVATION, 0)]
+            if include_next_observations else None
+        )
         group_observation_field = buffer[(ObservationPrefix.GROUP_OBSERVATION, 0)]
-        next_group_observation_field = buffer[(ObservationPrefix.NEXT_GROUP_OBSERVATION, 0)]
+        next_group_observation_field = (
+            buffer[(ObservationPrefix.NEXT_GROUP_OBSERVATION, 0)]
+            if include_next_observations else None
+        )
         group_continuous_field = buffer[FieldKey.GROUP_CONTINUOUS_ACTION]
         group_discrete_field = buffer[FieldKey.GROUP_DISCRETE_ACTION]
         groupmate_rewards_field = buffer[FieldKey.GROUPMATE_REWARDS]
@@ -234,18 +240,16 @@ class NativePocaTrajectory:
             *(step.action.discrete for step in self.steps[1:]),
             _default_zero_action(last_action.discrete.shape, last_action.discrete.dtype),
         ])
-        obs = self.steps[0].obs
         next_continuous = None
         next_discrete = None
         next_group_observations = None
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
-            next_obs = (
-                self.steps[step_index + 1].obs
-                if not is_last_step else self.next_obs
-            )
-            observation_field.append(obs)
-            next_observation_field.append(next_obs)
+            observation_field.append(experience.obs)
+            if next_observation_field is not None:
+                next_observation_field.append(
+                    self.next_obs if is_last_step else self.steps[step_index + 1].obs
+                )
 
             # The previous row already materialized these same next-step
             # actions and observations. Reuse those completed lists for this
@@ -286,14 +290,15 @@ class NativePocaTrajectory:
                     next_continuous.append(status.action.continuous)
                     next_discrete.append(status.action.discrete)
                     next_group_observations.append(status.obs)
-            if is_last_step:
+            if is_last_step and next_group_observation_field is not None:
                 for teammate in self.next_group_obs:
                     next_group_observations.append(teammate)
             group_next_continuous_field.append(next_continuous)
             group_next_discrete_field.append(next_discrete)
 
             group_observation_field.append(group_observations)
-            next_group_observation_field.append(next_group_observations)
+            if next_group_observation_field is not None:
+                next_group_observation_field.append(next_group_observations)
 
             group_dones_field.append(group_dones)
             if is_last_step:
@@ -310,7 +315,6 @@ class NativePocaTrajectory:
                 action_mask_field.append(
                     _default_action_mask(action_shape), padding_value=1
                 )
-            obs = next_obs
         return buffer
 
 
@@ -324,7 +328,10 @@ def prepare_native_poca_trajectory_batch(trajectories):
     with learner_stage("trajectory.to_poca_buffer"):
         buffers = []
         for trajectory in trajectories:
-            buffers.append(trajectory.to_poca_buffer())
+            # Bootstrap evaluation reads trajectory.next_obs and
+            # trajectory.next_group_obs directly. The feed-forward update
+            # never consumes per-step next observations.
+            buffers.append(trajectory.to_poca_buffer(include_next_observations=False))
             # The buffer owns the required rows now. Release each trajectory's
             # step wrappers before materializing the next one.
             trajectory.release_step_storage()
