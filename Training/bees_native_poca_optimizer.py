@@ -810,6 +810,18 @@ def native_poca_batched_lambda_returns(rewards, values, lengths, bootstrap, gamm
     prediction = (1 - lambd) * gamma
     carry_dtype = np.asarray(carry * np.float32(1)).dtype
     prediction_dtype = np.asarray(prediction * np.float32(1)).dtype
+    if np.all(lengths == lengths[0]):
+        # Most rollout chunks have the same horizon. A matrix view avoids
+        # building and gathering row indices for every recurrence step.
+        shape = (len(lengths), int(lengths[0]))
+        output_rows = returns.reshape(shape)
+        reward_rows = rewards.reshape(shape)
+        value_rows = values.reshape(shape)
+        for step in range(shape[1] - 2, -1, -1):
+            first = output_rows[:, step + 1].astype(carry_dtype, copy=False) * carry
+            last = value_rows[:, step + 1].astype(prediction_dtype, copy=False) * prediction
+            output_rows[:, step] = first + reward_rows[:, step] + last
+        return returns
     for step in range(int(lengths.max()) - 2, -1, -1):
         rows = starts[lengths > step + 1] + step
         following = rows + 1
