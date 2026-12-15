@@ -1327,7 +1327,7 @@ class NativePocaBuffer(MutableMapping):
 
     def append_buffer(self, source_buffer, key_list=None):
         """Retain completed trajectory fields as segments in this update buffer."""
-        keys = list(source_buffer) if key_list is None else key_list
+        keys = list(source_buffer) if key_list is None else list(key_list)
         if not source_buffer.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
         if keys:
@@ -1341,7 +1341,7 @@ class NativePocaBuffer(MutableMapping):
         """Append ML-Agents' sequential batch window without copying row refs."""
         import numpy as np
 
-        keys = list(source_buffer) if key_list is None else key_list
+        keys = list(source_buffer) if key_list is None else list(key_list)
         if not source_buffer.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
         sequence = 1 if training_length is None else training_length
