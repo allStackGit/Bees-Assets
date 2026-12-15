@@ -10382,6 +10382,36 @@ def _poca_publish_graph_gradients(gradients, *, owned_buffers=None):
             torch._foreach_copy_(targets, sources)
 
 
+def _poca_graph_layout_workspace_admitted(optimizer, device, shape):
+    """Recheck physical VRAM only once per compatible update envelope.
+
+    A retained graph may miss many shuffled layouts. The full frozen
+    update already bounds their workspace, so repeated blocking HIP
+    memory queries only serialize the optimizer with its own kernels.
+    """
+    from mlagents.torch_utils import torch
+
+    index = device.index if hasattr(device, "index") else device
+    if index is None:
+        index = torch.cuda.current_device()
+    index = int(index)
+    admissions = getattr(_POCA_UPDATE_CACHE_STATE, "graph_layout_admissions", None)
+    cached = None if admissions is None else admissions.get(index)
+    if cached is not None and _poca_workspace_covers(cached[0], shape):
+        return cached[1]
+
+    envelope = getattr(_POCA_UPDATE_CACHE_STATE, "graph_layout_envelope", None)
+    if envelope is None or not _poca_workspace_covers(envelope, shape):
+        envelope = shape
+    free, total = torch.cuda.mem_get_info(index)
+    reserve, comparable = _poca_workspace_reserve(
+        getattr(optimizer, "_bees_single_device_workspace", None), envelope, total)
+    admitted = bool(comparable and free >= reserve)
+    if admissions is not None:
+        admissions[index] = (envelope, admitted)
+    return admitted
+
+
 def _poca_skip_dual_graph_layout(optimizer, device, counts, slot_limits, batch_rows):
     _POCA_TIMING_STATE.graph_layout_skips = int(
         getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)) + 1
@@ -10391,10 +10421,7 @@ def _poca_skip_dual_graph_layout(optimizer, device, counts, slot_limits, batch_r
         from mlagents.torch_utils import torch
         shape = _poca_workspace_shape(
             {"groupmate_counts":counts,"slot_limits":slot_limits},batch_rows)
-        free,total = torch.cuda.mem_get_info(device.index)
-        reserve,comparable = _poca_workspace_reserve(
-            getattr(optimizer,"_bees_single_device_workspace",None),shape,total)
-        if not comparable or free<reserve:
+        if not _poca_graph_layout_workspace_admitted(optimizer,device,shape):
             _poca_release_dual_graphs(optimizer,device)
             optimizer._bees_dual_graphs[device.index] = {"disabled":True}
 
@@ -12838,12 +12865,9 @@ def _poca_full_cuda_graph_update(
         }
         optimizer._bees_full_cuda_graph_state = state
     def skip_layout():
-        # Retaining an incompatible capture must not starve eager execution.
-        free,total = torch.cuda.mem_get_info(device)
+        # A mismatching minibatch must not synchronize the GPU repeatedly.
         shape = _poca_workspace_shape(cached,batch_rows)
-        reserve,comparable = _poca_workspace_reserve(
-            getattr(poca_optimizer,"_bees_single_device_workspace",None),shape,total)
-        if comparable and free>=reserve:
+        if _poca_graph_layout_workspace_admitted(poca_optimizer,device,shape):
             optimizer._bees_full_cuda_graph_managed = True
         else:
             _poca_release_full_cuda_graph(optimizer)
@@ -16730,6 +16754,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             torch.cuda.reset_peak_memory_stats()
         gate = getattr(update_buffer,"_bees_preload_gate",None)
         _POCA_UPDATE_CACHE_STATE.graph_replay_only = False
+        _POCA_UPDATE_CACHE_STATE.graph_layout_admissions = {}
+        _POCA_UPDATE_CACHE_STATE.graph_layout_envelope = workspace_shape
         overlap_workspace = getattr(self.optimizer,"_bees_single_device_workspace",None)
         adam = self.optimizer.optimizer
         graph = getattr(adam,"_bees_full_cuda_graph_state",None)
@@ -17281,6 +17307,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _POCA_UPDATE_CACHE_STATE.defer_stats = False
             _POCA_UPDATE_CACHE_STATE.actor_update = True
             _POCA_UPDATE_CACHE_STATE.graph_replay_only = False
+            _POCA_UPDATE_CACHE_STATE.graph_layout_admissions = None
+            _POCA_UPDATE_CACHE_STATE.graph_layout_envelope = None
             if gate is not None:
                 with gate["lock"]:
                     gate["open"] = False
