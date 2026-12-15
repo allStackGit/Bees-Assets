@@ -7102,7 +7102,8 @@ def _poca_register_observation_prefix(registered, parts, focal_capacity=0):
         registered.append_many([dict(part) for part in
                                 complete_native_observation_cohorts(parts)])
         return registered
-    except (MemoryError, RuntimeError):
+    except MemoryError:
+        print("[Bees PPO lookahead] CPU observation registration exhausted memory; using fallback",flush=True)
         return None
 
 
@@ -7203,8 +7204,8 @@ def _prepare_poca_static_lookahead(optimizer, source,
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
         return cache
-    except (MemoryError, RuntimeError) as exc:
-        print(f"[Bees PPO lookahead] compact preparation unavailable: {exc}",flush=True)
+    except MemoryError as exc:
+        print(f"[Bees PPO lookahead] CPU compact preparation exhausted memory: {exc}",flush=True)
         return None
 
 
@@ -14501,7 +14502,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def _prepare_staged_compact_observations(policy, buffer, *, memory_available=None):
         try:
             return _prepare_poca_observation_chunk(policy,buffer,memory_available=memory_available)
-        except (MemoryError, RuntimeError):
+        except MemoryError:
+            print("[Bees PPO compact] CPU observation preparation exhausted memory; using fallback",flush=True)
             return None
 
     def _stage_compact_observations(trainer, buffer):
@@ -14620,7 +14622,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         chunks.append(part)
                     else:
                         target._bees_observation_suffix[before] = part
-                except (MemoryError, RuntimeError):
+                except MemoryError:
+                    print("[Bees PPO compact] observation chunk registration exhausted memory; using fallback",flush=True)
                     target._bees_observation_chunks = None
                 trajectory_buffer._bees_prepared_actions = None
                 trajectory_buffer._bees_finalized_targets = None
@@ -14658,7 +14661,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         chunks.append(part)
                     else:
                         target._bees_observation_suffix[before] = part
-                except (MemoryError, RuntimeError):
+                except MemoryError:
+                    print("[Bees PPO compact] observation append exhausted memory; using fallback",flush=True)
                     chunks = None
                 target._bees_observation_chunks = chunks
             return result
@@ -15362,7 +15366,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 replacements = _release_prepared_wire_observations(
                                     trajectory,buffer,replacements)
                             buffer._bees_completed_observation_rows = replacements
-                        except (MemoryError, RuntimeError):
+                        except MemoryError:
+                            print("[Bees PPO compact] completed-row preparation exhausted memory; using fallback",flush=True)
                             buffer._bees_completed_observation_rows = None
             # Undiscounted observed-team returns do not depend on the
             # critic. Prepare the exact stock reward evaluation and reverse
