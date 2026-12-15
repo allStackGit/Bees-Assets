@@ -7139,6 +7139,18 @@ def _prepare_poca_static_lookahead(optimizer, source,
             optimizer,source,lookahead=True,registered_observations=registered)
         if cache is not None:
             cache["_bees_prefix_offsets"] = offsets
+            # The final PPO advantage normalization depends only on these
+            # admitted returns, masks and team weights. Complete it while
+            # the preceding optimizer runs instead of scanning the same
+            # quarter-million rows after the next update freezes.
+            from mlagents.trainers.buffer import BufferKey
+            chunks = source._bees_action_chunks
+            if (chunks and sum(part[0] for part in chunks)==source.num_experiences
+                    and all(BufferKey.ADVANTAGES in part[1] for part in chunks)):
+                cache["_bees_normalized_advantages"] = _normalize_poca_advantages(
+                    optimizer.policy,source,write_back=False,
+                    groupmate_counts=cache["groupmate_counts"],
+                    prepared_weights=cache["sample_weights"].numpy())
             # Placement costs depend only on these immutable rows. Prepare
             # them on the existing CPU lane, not between optimizer updates.
             if prepare_dual:
@@ -16194,6 +16206,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                   f"wait_seconds={time.perf_counter()-wait_started:.6f}",flush=True)
 
         normalization_started = time.perf_counter()
+        normalized_advantages = (prepared_static.pop("_bees_normalized_advantages", None)
+                                 if prepared_static is not None else None)
         with learner_stage("ppo.advantage_normalization"):
             # The frozen buffer's group counts and loss mask are shared
             # by advantage normalization and the minibatch cache. Do not
@@ -16220,10 +16234,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             and all(BufferKey.MASKS in part[1] for part in chunks)):
                         loss_masks = _poca_join_staged_column(chunks,BufferKey.MASKS,dtype=np.bool_)
                     del chunks
-            normalized_advantages = _normalize_poca_advantages(
-                self.policy, update_buffer, write_back=False,
-                groupmate_counts=counts,loss_masks=loss_masks,
-                prepared_weights=weights)
+            if normalized_advantages is None:
+                normalized_advantages = _normalize_poca_advantages(
+                    self.policy, update_buffer, write_back=False,
+                    groupmate_counts=counts,loss_masks=loss_masks,
+                    prepared_weights=weights)
         _poca_record_timing(
             "advantage_normalization",
             time.perf_counter() - normalization_started,
