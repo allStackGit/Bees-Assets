@@ -7577,6 +7577,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         reserved_bytes = int(torch.cuda.memory_reserved(device_index))
         allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
     result["driver_free_before"] = int(free_bytes)
+    result["device_total_bytes"] = int(total_bytes)
     result["allocator_reusable_before"] = int(allocator_reusable_bytes)
     admission_free = free_bytes + (allocator_reusable_bytes if reuse_allocator else 0)
     result["free_before"] = int(admission_free)
@@ -16699,10 +16700,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if (type(pool) is CompactObservationPool and pool.device.type=="cuda"
                     and tensor_cache.get("_dual_focal_presence") is not None
                     and _poca_dual_options_compatible()):
-                free,total = torch.cuda.mem_get_info(pool.device)
+                # Promotion already sampled physical VRAM on this device.
+                # Do not issue another blocking HIP memory query just to
+                # admit an optional lookup. Charge its entire promoted
+                # cache against that snapshot, including any group cache,
+                # so this estimate errs on the side of rejecting residency.
+                free = max(0,device_cache.get("driver_free_before",0)
+                           -device_cache["bytes"]-device_cache["group_bytes"])
                 reserve,comparable = _poca_workspace_reserve(
                     getattr(self.optimizer,"_bees_single_device_workspace",None),
-                    workspace_shape,total)
+                    workspace_shape,device_cache.get("device_total_bytes",0))
                 existing_lookup = getattr(pool,"_resident_feature_lookup",None)
                 if existing_lookup is not None:
                     device_cache["bytes"] += existing_lookup.numel()*existing_lookup.element_size()
