@@ -6600,7 +6600,8 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
 
 def _prepare_poca_static_lookahead(optimizer, source,
                                    preload_device=None, workspace=None, batch_size=0,
-                                   active_update=None, build_lookup=False):
+                                   active_update=None, build_lookup=False,
+                                   prepare_dual=False):
     """Assemble immutable numerical fields and overlap observation residency."""
     import numpy as np
     started = time.perf_counter()
@@ -6612,6 +6613,10 @@ def _prepare_poca_static_lookahead(optimizer, source,
         cache = _build_poca_static_tensor_cache(optimizer,source,lookahead=True)
         if cache is not None:
             cache["_bees_prefix_offsets"] = offsets
+            # Placement costs depend only on these immutable rows. Prepare
+            # them on the existing CPU lane, not between optimizer updates.
+            if prepare_dual:
+                _poca_estimate_row_work(cache)
         if active_update is not None and not active_update.done():
             _preload_poca_observation_pool(cache,preload_device,workspace,batch_size,
                                            build_lookup=build_lookup,active_update=active_update)
@@ -7616,7 +7621,7 @@ def _poca_prepare_dual_presence(cache):
 def _poca_estimate_row_work(cache):
     """Relative encoding/attention work for placement, not a FLOP benchmark."""
     import numpy as np
-    if cache is None:
+    if cache is None or "row_work" in cache:
         return
     counts = cache["groupmate_counts"].astype(np.float64, copy=False)
     presence = cache.get("_dual_focal_presence")
@@ -9745,11 +9750,13 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         ) + 1
         return state["outputs"]
 
+    if not allow_capture:
+        return None
     ready, exhausted = _poca_graph_candidate_ready(state, signature)
     if exhausted:
         states[device.index] = {"disabled": True}
         return None
-    if not ready or not allow_capture:
+    if not ready:
         return None
 
     if "warm_active" not in state:
@@ -10170,7 +10177,8 @@ def _poca_dual_device_forward(
 
                         output = _poca_device_shard_graph(
                             optimizer, device, live, tensors, module, counts, execute,
-                            allow_capture=(executor is None or graph_setup_possible),
+                            allow_capture=(not replay_only and
+                                           (executor is None or graph_setup_possible)),
                         )
                     else:
                         # A plan that cannot be safely bucketed remains
@@ -10235,8 +10243,11 @@ def _poca_dual_device_forward(
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, None)
 
         graph_states = getattr(optimizer, "_bees_dual_graphs", {})
+        # Capture policy belongs to the owner update, not the thread-local
+        # state of the persistent secondary submission worker.
+        replay_only = getattr(_POCA_UPDATE_CACHE_STATE,"graph_replay_only",False)
         graph_setup_possible = (
-            shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
+            not replay_only and shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
             and any(not graph_states.get(index, {}).get("disabled")
                     and graph_states.get(index, {}).get("graph") is None
                     and graph_states.get(index, {}).get("candidate_signature") is not None
@@ -13759,13 +13770,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # gate. Dedicated-device eager execution and retained graph replay
         # can overlap transfers; capture and workspace sampling cannot.
         active = getattr(trainer,"_bees_poca_update_future",None)
+        share = secondary_learner_share()
         preload_device = (next(trainer.policy.actor.parameters()).device
-                          if active is not None and not active.done()
-                          and not secondary_learner_share() else None)
+                          if active is not None and not active.done() else None)
         workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,
                                  preload_device,workspace,int(trainer.hyperparameters.batch_size),active,
-                                 trainer.hyperparameters.num_epoch>1)
+                                 trainer.hyperparameters.num_epoch>1 and not share,bool(share))
         # Retain the transfer ownership on the existing future. A stale
         # preview can be retired on the CPU, but its GPU allocation must
         # finish before a different optimizer starts measuring/capturing.
@@ -15461,8 +15472,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _poca_update_graph_lifetime(self.optimizer, workspace_shape, requested_secondary_share)
         promotion_started = time.perf_counter()
         with learner_stage("ppo.device_cache_promotion"):
-            if requested_secondary_share and tensor_cache is not None:
-                tensor_cache.pop("_preloaded_static_inputs",None)
+            # Primary residency serves both execution routes. The secondary
+            # still obtains its own ordinary inference-aware admission.
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache, batch_size=batch_size,
                 previous_workspace=getattr(self.optimizer, "_bees_workspace", None),
@@ -15512,6 +15523,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         overlap_workspace = getattr(self.optimizer,"_bees_single_device_workspace",None)
         adam = self.optimizer.optimizer
         graph = getattr(adam,"_bees_full_cuda_graph_state",None)
+        dual_graphs = getattr(self.optimizer,"_bees_dual_graphs",{})
+        stable_graphs = (all(dual_graphs.get(i,{}).get("graph") is not None
+                             for i in (0,1)) if requested_secondary_share else
+                         (getattr(adam,"_bees_full_cuda_graph_disabled",False)
+                          or (graph is not None and graph.get("graph") is not None)))
         # Retain a stable graph or run eager while the next buffer transfers.
         # New graph discovery and clean workspace sampling run without
         # concurrent lookahead allocation.
@@ -15521,13 +15537,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and workspace_baseline is not None and overlap_workspace is not None
                 and overlap_workspace["peak_extra_bytes"]>0
                 and _poca_workspace_covers(overlap_workspace,workspace_shape)
-                and not requested_secondary_share and not self.optimizer.bc_module
+                and not self.optimizer.bc_module
                 and update_index%16!=0 and not _poca_profile_pending()
                 and (not _POCA_OPTIMIZATIONS.cuda_graphs
                      or (not _POCA_OPTIMIZATIONS.graph_eager_diagnostic
                          and fused_adam in ("enabled","already-enabled")
-                         and (getattr(adam,"_bees_full_cuda_graph_disabled",False)
-                              or (graph is not None and graph.get("graph") is not None))))):
+                         and stable_graphs))):
             _POCA_UPDATE_CACHE_STATE.graph_replay_only = _POCA_OPTIMIZATIONS.cuda_graphs
             with gate["lock"]:
                 gate["open"] = True
