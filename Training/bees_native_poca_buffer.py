@@ -1091,6 +1091,11 @@ class NativePocaSegmentedField:
                     source_indices + self._length, source_indices)
             if np.any(source_indices < 0) or np.any(source_indices >= self._length):
                 raise IndexError("native POCA segmented field index out of range")
+            # Packed fields also share the minibatch indices. Retain the
+            # validated array even when no segment-routing plan is needed,
+            # so each observation field does not rescan the same indices.
+            if selection_cache is not None:
+                selection_cache[cache_key] = source_indices, None
         # Shuffling packs numeric fields into one array. Most subsequent
         # minibatches can index it directly without sorting indices or
         # building a segment-routing plan for every field.
