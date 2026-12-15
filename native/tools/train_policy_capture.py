@@ -46,6 +46,21 @@ _TORCH_THREAD_COUNT = None
 _TORCH_THREAD_CONFIGURATION_SET = False
 
 
+def native_learner_numerical_environment(torch, device):
+    """Portable numerical-library identity for distributed learner agreement."""
+    return {
+        "torch": str(torch.__version__),
+        "torch_git": str(torch.version.git_version),
+        "numpy": str(np.__version__),
+        "cuda": torch.version.cuda,
+        "hip": torch.version.hip,
+        "cudnn": (
+            torch.backends.cudnn.version()
+            if device.type == "cuda" and torch.version.cuda is not None else None
+        ),
+    }
+
+
 def clear_resident_learner():
     """Discard in-memory learner state after an unsuccessful service request."""
     global _RESIDENT_LEARNER
@@ -2286,6 +2301,7 @@ def main(argv=None):
     steps = trainer.update_buffer.num_experiences
     if steps < native_hyperparameters.batch_size:
         parser.error("capture contains fewer observed intervals than one optimizer minibatch")
+    numerical_environment = native_learner_numerical_environment(torch, device)
     global_input_sha = None
     if args.learner_nodes > 1:
         # Across machines paths and local filesystem metadata differ. Agree
@@ -2294,6 +2310,7 @@ def main(argv=None):
         # round, never part of an optimizer minibatch.
         source_identity = {
             "learner_runtime_sha256": learner_source_sha,
+            "numerical_environment": numerical_environment,
             "checkpoint": input_sha,
             "manifest": primary_manifest_sha,
             "trainer": file_sha256(args.config),
@@ -2505,6 +2522,7 @@ def main(argv=None):
                     "schema_version": 1,
                     "kind": "native_distributed_optimizer_node_complete",
                     "learner_runtime_sha256": learner_source_sha,
+                    "numerical_environment": numerical_environment,
                     "node_rank": args.learner_node_rank,
                     "node_count": args.learner_nodes,
                     "optimizer_group_id": args.learner_group_id,
@@ -2633,6 +2651,7 @@ def main(argv=None):
         "schema_version": 1,
         "source": "bees-native-ma-poca-v1",
         "learner_runtime_sha256": learner_source_sha,
+        "numerical_environment": numerical_environment,
         "input_checkpoint_sha256": input_sha,
         "learner_seed": learner_seed,
         "input_manifest_sha256": primary_manifest_sha,
