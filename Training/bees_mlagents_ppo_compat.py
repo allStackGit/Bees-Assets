@@ -2751,11 +2751,14 @@ class _PocaPackedGroupObs:
 class _PocaPreparedGroupPosition:
     """Compact selected group rows plus their destination minibatch rows."""
 
-    __slots__ = ("valid_rows", "values")
+    __slots__ = ("valid_rows", "values", "source_values", "source_ids")
 
-    def __init__(self, valid_rows, values) -> None:
+    def __init__(self, valid_rows, values, source_values=None, source_ids=None) -> None:
         self.valid_rows = valid_rows
         self.values = values
+        # Retain the packed pool while its row identities are in use.
+        self.source_values = source_values
+        self.source_ids = source_ids
 
 
 class _PocaPreparedGroupObs:
@@ -4131,6 +4134,8 @@ def _poca_prepare_compact_group_obs(
         positions = []
         for position in range(max_groupmates):
             valid_rows = valid_rows_by_position[position]
+            source_values = None
+            selected_ids = None
             if valid_rows.size == 0:
                 positions.append(None)
                 continue
@@ -4196,6 +4201,8 @@ def _poca_prepare_compact_group_obs(
                 _PocaPreparedGroupPosition(
                     valid_rows,
                     values,
+                    source_values,
+                    selected_ids,
                 )
             )
         prepared_fields.append(tuple(positions))
@@ -4739,6 +4746,7 @@ def _poca_build_observation_dedup_plan(cached):
 
     group_inverse = []
     input_rows = int(current_rows.shape[0])
+    packed_row_ids = {}
     prepared_group = cached.get("prepared_groupmate_obs")
     if isinstance(prepared_group, _PocaPreparedGroupObs):
         if len(prepared_group.fields) != 1:
@@ -4764,8 +4772,22 @@ def _poca_build_observation_dedup_plan(cached):
                 (member_rows.shape[0],),
                 dtype=np.int64,
             )
-            for compact_index, row in enumerate(member_rows):
-                compact_inverse[compact_index] = intern(row)
+            source_values = prepared_position.source_values
+            source_ids = prepared_position.source_ids
+            if source_values is not None and source_ids is not None:
+                # Packed pool IDs were assigned only after exact float-bit
+                # equality. Intern each pool row once across all positions.
+                pool_ids = packed_row_ids.setdefault(id(source_values), {})
+                for compact_index, source_id in enumerate(source_ids):
+                    source_id = int(source_id)
+                    unique_index = pool_ids.get(source_id)
+                    if unique_index is None:
+                        unique_index = intern(member_rows[compact_index])
+                        pool_ids[source_id] = unique_index
+                    compact_inverse[compact_index] = unique_index
+            else:
+                for compact_index, row in enumerate(member_rows):
+                    compact_inverse[compact_index] = intern(row)
             input_rows += int(member_rows.shape[0])
             group_inverse.append(torch.from_numpy(compact_inverse))
     else:
