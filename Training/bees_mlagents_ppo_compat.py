@@ -2957,7 +2957,7 @@ def _poca_staged_value_source(parts, counts, limits):
 def _evaluate_poca_trajectory_batch(
     trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
     prepared_current_limits=None, prepared_current_parts=None, prepared_value_input=None,
-    prepared_group_actions=None, normalize_current=False,
+    prepared_group_actions=None, normalize_current=False, source_buffers=None,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -3014,6 +3014,14 @@ def _evaluate_poca_trajectory_batch(
                       _poca_groupmate_counts(trainer.policy, merged, merged.num_experiences))
     current_valid_rows = (prepared_value_input["valid_rows"] if prepared_value_input is not None
                           else _poca_groupmate_valid_row_indices(current_counts))
+    size = len(current_counts)
+    # Reconstruct the vendor buffer only if the compact contract changes.
+    # Original source buffers are still owned by the trainer.
+    def require_merged():
+        return _merge_agent_buffers(source_buffers,critic_only=True,
+                                    prepared_group_actions=prepared_group_actions)
+    if merged is None and not skip_bootstrap:
+        merged = require_merged()
     if skip_bootstrap:
         next_cpu = []
     else:
@@ -3121,10 +3129,12 @@ def _evaluate_poca_trajectory_batch(
     forward_plans = (prepared_value_input["forward_plans"]
                      if prepared_value_input is not None and compact_source is not None
                      and compact_source is prepared_value_input["source"] else None)
+    if compact_source is None and merged is None:
+        merged = require_merged()
     if compact_source is None and current_observations_cpu is None:
         with learner_stage("trajectory.observations.copy"):
             current_observations_cpu = _poca_staged_focal_tensor(
-                prepared_current_parts, merged.num_experiences)
+                prepared_current_parts, size)
     # Packed preparation holds all real group rows until both value passes
     # finish. On a small RAM lease retain the previous streaming gather path.
     group_bytes = sum(int(np.prod(spec.shape)) * 4
@@ -3144,7 +3154,7 @@ def _evaluate_poca_trajectory_batch(
                         merged, current_counts, prepared_current_parts)
             elif compact_source is not None:
                 next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
-            elif (merged.num_experiences >= 512 and next_counts.sum() >= 32
+            elif (size >= 512 and next_counts.sum() >= 32
                     and cpus >= 8):
                 from bees_runtime_capacity import PocaExecutor
                 with PocaExecutor() as executor:
@@ -3191,7 +3201,7 @@ def _evaluate_poca_trajectory_batch(
             elif compact_source is not None:
                 with learner_stage("trajectory.current_observations"):
                     current_obs, groupmate_obs, plan, dedup = _poca_dual_forward_inputs(
-                        compact_source, np.arange(merged.num_experiences, dtype=np.int64),
+                        compact_source, np.arange(size, dtype=np.int64),
                         primary_device,plan=None if forward_plans is None else forward_plans["full"],
                         group_action_arrays=direct_group_arrays)
                     if dedup is not None:
@@ -3205,14 +3215,14 @@ def _evaluate_poca_trajectory_batch(
                     with learner_stage("trajectory.critic_current"):
                         value_estimates, _ = trainer.optimizer.critic.critic_pass(
                             [current_obs] + groupmate_obs, memories=None,
-                            sequence_length=merged.num_experiences)
+                            sequence_length=size)
                     with learner_stage("trajectory.critic_baseline"):
                         if _poca_shared_duel_value(trainer.optimizer.critic, groupmate_obs, groupmate_actions):
                             baseline_estimates = value_estimates
                         else:
                             baseline_estimates, _ = trainer.optimizer.critic.baseline(
                                 current_obs, (groupmate_obs, groupmate_actions),
-                                memories=None, sequence_length=merged.num_experiences)
+                                memories=None, sequence_length=size)
                 finally:
                     _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
                     reset_training_packed_entity_plan(token)
@@ -3239,7 +3249,7 @@ def _evaluate_poca_trajectory_batch(
                     value_estimates, _ = trainer.optimizer.critic.critic_pass(
                         all_obs,
                         memories=None,
-                        sequence_length=merged.num_experiences,
+                        sequence_length=size,
                     )
                 with learner_stage("trajectory.critic_baseline"):
                     if _poca_shared_duel_value(trainer.optimizer.critic, groupmate_obs, groupmate_actions):
@@ -3249,7 +3259,7 @@ def _evaluate_poca_trajectory_batch(
                             current_obs,
                             (groupmate_obs, groupmate_actions),
                             memories=None,
-                            sequence_length=merged.num_experiences,
+                            sequence_length=size,
                         )
 
             # The current group inputs have served both critic passes.
@@ -3272,7 +3282,7 @@ def _evaluate_poca_trajectory_batch(
                     value,baseline = value_estimates["extrinsic"],baseline_estimates["extrinsic"]
                     if (value.device.type=="cuda" and baseline.device==value.device
                             and value.dtype==baseline.dtype==torch.float32
-                            and value.shape==baseline.shape==(merged.num_experiences,)):
+                            and value.shape==baseline.shape==(size,)):
                         try:
                             # Own the allocation independently of any
                             # reusable critic output or graph workspace.
@@ -4413,6 +4423,11 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         if prepared_value_input is not None:
             prepared_group_actions = prepared_value_input["group_actions"]
             merged = prepared_value_input["merged"]
+            if merged is None and (prepared_current_limits is None or
+                    not all(getattr(buffer,"_bees_prepared_mc",None) is not None
+                            for buffer in buffers)):
+                merged = _merge_agent_buffers(buffers,critic_only=critic_only,
+                                              prepared_group_actions=prepared_group_actions)
         else:
             prepared_group_actions = (_poca_prepare_group_action_batch(buffers)
                                       if critic_only else None)
@@ -4437,7 +4452,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
             parts if prepared_current_limits is not None else None,
             prepared_value_input=prepared_value_input,
             prepared_group_actions=prepared_group_actions,
-            normalize_current=True,
+            normalize_current=True,source_buffers=buffers,
         )
     for part in parts:
         if part is not None:
@@ -13182,9 +13197,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # No live model or device state is read on this worker.
         counts = _poca_prepared_group_counts(parts, sum(part["rows"] for part in parts))
         group_actions = (_poca_prepare_group_action_batch(buffers) if critic_only else None)
-        merged = _merge_agent_buffers(buffers,critic_only=critic_only,
-                                      prepared_group_actions=group_actions)
         source = _poca_staged_value_source(parts,counts,limits)
+        # The prepared compact critic reads the same numerical source
+        # directly. No merged AgentBuffer is necessary when rewards and
+        # group actions have already been finalized by preparation.
+        merged = (None if critic_only and source is not None
+                  and group_actions is not None
+                  and all(getattr(buffer,"_bees_prepared_mc",None) is not None
+                          for buffer in buffers)
+                  else _merge_agent_buffers(buffers,critic_only=critic_only,
+                                            prepared_group_actions=group_actions))
         plans = None
         if source is not None:
             from mlagents.torch_utils import torch
