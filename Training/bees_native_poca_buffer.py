@@ -1,7 +1,7 @@
 """Native trajectory fields and bounded update storage for Bees POCA."""
 
 from collections import deque
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 
 
 class NativePocaFieldKey:
@@ -83,7 +83,7 @@ def _padded_native_poca_rows(rows, pad_value, dtype):
     import numpy as np
 
     dtype = dtype or np.float32
-    if rows and not isinstance(rows[0], list):
+    if rows and not isinstance(rows[0], Sequence):
         return np.asanyarray(rows, dtype=dtype)
     shape = next((entry[0].shape for entry in rows if entry), None)
     if shape is None:
@@ -113,7 +113,7 @@ class NativePocaField(list):
 
     @property
     def contains_lists(self):
-        return bool(self) and isinstance(self[0], list)
+        return bool(self) and isinstance(self[0], Sequence)
 
     def append(self, value, padding_value=0.0):
         super().append(value)
@@ -347,7 +347,7 @@ class NativePocaPreallocatedField:
 
     @property
     def contains_lists(self):
-        return bool(self) and isinstance(self[0], list)
+        return bool(self) and isinstance(self[0], Sequence)
 
     def append(self, value, padding_value=0.0):
         if self._length >= len(self._rows):
@@ -840,7 +840,7 @@ class NativePocaFieldView:
 
     @property
     def contains_lists(self):
-        return bool(self) and isinstance(self[0], list)
+        return bool(self) and isinstance(self[0], Sequence)
 
     def to_ndarray(self):
         import numpy as np
@@ -1197,7 +1197,7 @@ class NativePocaSegmentedField:
 
     @property
     def contains_lists(self):
-        return bool(self) and isinstance(self[0], list)
+        return bool(self) and isinstance(self[0], Sequence)
 
     def append(self, value, padding_value=0.0):
         if self._capacity is not None and self._length >= self._capacity:

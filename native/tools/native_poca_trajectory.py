@@ -1,6 +1,7 @@
 """Native experience records for the offline Bees MA-POCA learner."""
 
 from contextlib import contextmanager
+from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 _DEFAULT_ACTION_MASKS = {}
@@ -209,11 +210,12 @@ class NativeAgentExperience(NamedTuple):
 class NativeGroupStatusView:
     """Read shared teammate statuses while omitting one agent by identity."""
 
-    __slots__ = ("_entries", "_excluded_agent_id", "_length")
+    __slots__ = ("_entries", "_excluded_agent_id", "_excluded_index", "_length")
 
     def __init__(self, entries, excluded_agent_id):
         self._entries = entries
         self._excluded_agent_id = excluded_agent_id
+        self._excluded_index = None
         # Both trajectory builders include the current live agent in the
         # cached team rows, so its filtered view is exactly one shorter.
         self._length = len(entries) - 1
@@ -224,6 +226,49 @@ class NativeGroupStatusView:
     def __iter__(self):
         return (status for agent_id, status in self._entries
                 if agent_id != self._excluded_agent_id)
+
+    def __getitem__(self, index):
+        from operator import index as integer_index
+
+        index = integer_index(index)
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("native group status index out of range")
+        if self._excluded_index is None:
+            self._excluded_index = next(
+                i for i, (agent, _) in enumerate(self._entries)
+                if agent == self._excluded_agent_id
+            )
+        if index >= self._excluded_index:
+            index += 1
+        return self._entries[index][1]
+
+
+class NativeGroupStatusColumn(Sequence):
+    """A read-only projection of shared teammate statuses for POCA fields."""
+
+    __slots__ = ("_statuses", "_column")
+
+    def __init__(self, statuses, column):
+        self._statuses = statuses
+        self._column = column
+
+    def __len__(self):
+        return len(self._statuses)
+
+    def _value(self, status):
+        if self._column == "continuous": return status.action.continuous
+        if self._column == "discrete": return status.action.discrete
+        return getattr(status, self._column)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        return self._value(self._statuses[index])
+
+    def __iter__(self):
+        return (self._value(status) for status in self._statuses)
 
 
 class NativeGroupObservationView:
@@ -421,6 +466,28 @@ class NativePocaTrajectory:
         next_group_observations = None
         for step_index, experience in enumerate(self.steps):
             is_last_step = step_index == len(self.steps) - 1
+            if not include_bootstrap_fields and isinstance(experience.group_status, NativeGroupStatusView):
+                # The native collector shares immutable team rows between
+                # focal agents. Keep projections of those rows until the
+                # critic and reward code consume them.
+                statuses = experience.group_status
+                next_continuous = next_discrete = next_group_observations = None
+                group_continuous_field.append(NativeGroupStatusColumn(statuses, "continuous"))
+                group_discrete_field.append(NativeGroupStatusColumn(statuses, "discrete"))
+                group_observation_field.append(NativeGroupStatusColumn(statuses, "obs"))
+                groupmate_rewards_field.append(NativeGroupStatusColumn(statuses, "reward"))
+                group_dones_field.append(NativeGroupStatusColumn(statuses, "done"))
+                if is_last_step:
+                    self._done_reached = experience.done
+                    self._all_group_dones_reached = all(status.done for status in statuses)
+                    self._interrupted = experience.interrupted
+                if experience.action_mask is not None:
+                    action_mask_field.append(experience.action_mask, padding_value=1)
+                else:
+                    action_mask_field.append(
+                        _default_action_mask(experience.action.discrete.shape), padding_value=1,
+                    )
+                continue
             # The previous row already materialized these same next-step
             # actions and observations. Reuse those completed lists for this
             # row instead of allocating and filling them twice.
