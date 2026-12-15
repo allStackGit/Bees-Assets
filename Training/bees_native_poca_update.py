@@ -387,13 +387,9 @@ def native_poca_update_policy(self):
         )
 
     completed_minibatches = 0
-    _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
-    hardware_profiler = (
-        _PocaUpdateHardwareProfiler().start()
-        if diagnostics_enabled else None
-    )
-    operator_profiler = _start_poca_one_update_profile()
-    hardware_started = time.perf_counter() if diagnostics_enabled else 0.0
+    hardware_profiler = None
+    operator_profiler = None
+    hardware_started = 0.0
     hardware_summary = {}
     if tensor_cache is None and not update_buffer.check_length(
         list(update_buffer)
@@ -420,6 +416,12 @@ def native_poca_update_policy(self):
         batch_size,
     )
     try:
+        if diagnostics_enabled:
+            hardware_started = time.perf_counter()
+            hardware_profiler = _PocaUpdateHardwareProfiler()
+            hardware_profiler.start()
+        operator_profiler = _start_poca_one_update_profile()
+        _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
         for _epoch_index in range(num_epoch):
             if native_workers > 1:
                 if compat._NATIVE_DISTRIBUTED_SHUFFLE_SEED is None:
@@ -662,23 +664,27 @@ def native_poca_update_policy(self):
                         )
                         operator_profiler = None
     finally:
-        _finish_poca_one_update_profile(operator_profiler)
-        hardware_loop_seconds = (
-            time.perf_counter() - hardware_started
-            if diagnostics_enabled else 0.0
-        )
-        if hardware_profiler is not None:
-            hardware_summary = hardware_profiler.stop(
-                hardware_loop_seconds
-            )
-        if cpu_preparer is not None:
-            cpu_preparer.close()
-        if prefetcher is not None:
-            prefetcher.close()
+        # Drop the thread-local device cache even if a profiler or worker
+        # fails during cleanup. A resident learner can retry in this thread.
         _POCA_UPDATE_CACHE_STATE.cache = None
         _POCA_UPDATE_CACHE_STATE.indices = None
         _POCA_UPDATE_CACHE_STATE.minibatch = None
         _POCA_UPDATE_CACHE_STATE.actor_update = True
+        try:
+            _finish_poca_one_update_profile(operator_profiler)
+            hardware_loop_seconds = (
+                time.perf_counter() - hardware_started
+                if diagnostics_enabled else 0.0
+            )
+            if hardware_profiler is not None:
+                hardware_summary = hardware_profiler.stop(hardware_loop_seconds)
+        finally:
+            try:
+                if cpu_preparer is not None:
+                    cpu_preparer.close()
+            finally:
+                if prefetcher is not None:
+                    prefetcher.close()
 
     _poca_flush_cuda_timings()
     if not diagnostics_enabled:
