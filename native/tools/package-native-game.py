@@ -1826,7 +1826,8 @@ def main() -> None:
         if staging.exists():
             shutil.rmtree(staging)
     print(f"Packaged {len(audio)} original audio tracks, native game artwork"
-          f" and {'trained-policy assets' if policy_used else 'game-only assets'}"
+          f" and {'trained-policy assets' if policy_used else 'game assets'}"
+          f"{', policy deployment runtime' if args.include_policies and not policy_used else ''}"
           f"{', native MA-POCA training runtime' if args.include_training else ''}"
           f" at {output}: {receipt['files']} verified files, "
           f"{receipt['bytes']} bytes")
