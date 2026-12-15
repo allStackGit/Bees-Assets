@@ -432,12 +432,9 @@ class MlagentsPolicy:
                 # applied actions. Do not download 38 PPO behavior floats
                 # per agent or materialize raw samples just to discard them.
                 return continuous, discrete
-            sampled = action.to_action_tuple()
+            sampled_continuous = action.continuous_tensor.detach().cpu().numpy()
             log_probs = stats["log_probs"].flatten().detach().cpu().numpy()
         if behavior_output is not None:
-            sampled_continuous = sampled.continuous
-            if isinstance(sampled_continuous, torch.Tensor):
-                sampled_continuous = sampled_continuous.detach().cpu().numpy()
             sampled_continuous = np.asarray(sampled_continuous, dtype="<f4")
             if (sampled_continuous.shape != (len(observations), CONTINUOUS) or
                     log_probs.shape != (len(observations), CONTINUOUS + DISCRETE) or
@@ -448,7 +445,7 @@ class MlagentsPolicy:
             behavior_output[behavior_indices, CONTINUOUS:] = log_probs
             return continuous, discrete
         return continuous, discrete, np.concatenate(
-            (sampled.continuous, log_probs), axis=1
+            (sampled_continuous, log_probs), axis=1
         )
 
 
