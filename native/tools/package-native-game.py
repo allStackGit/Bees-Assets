@@ -902,6 +902,25 @@ def file_snapshot(metadata):
     return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
 
 
+def register_release_path(name, spellings):
+    """Require one canonical spelling for every portable path component."""
+    if not isinstance(name, str):
+        raise ValueError("invalid native release path")
+    parts = name.split("/")
+    if (not name or len(name) > 4096 or len(parts) > 64 or "\\" in name or
+            any(ord(char) < 32 or char in '<>:"|?*' for char in name) or any(
+                not part or part in (".", "..") or len(part.encode("utf-8")) > 255 or
+                len(part.encode("utf-16-le")) > 510 or
+                part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+                for part in parts)):
+        raise ValueError(f"unsafe native release path: {name}")
+    for index in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:index])
+        previous = spellings.setdefault(prefix.casefold(), prefix)
+        if previous != prefix:
+            raise ValueError(f"case-conflicting native release path: {name}")
+
+
 def create_manifest(
     output: Path, *, include_training: bool = False, audio_paths: list[Path] | None = None,
     dedicated_server: bool = False, original_source: dict | None = None,
@@ -909,6 +928,7 @@ def create_manifest(
 ) -> dict:
     files = []
     digests = {}
+    spellings = {"manifest.json": "manifest.json"}
     for path in sorted(output.rglob("*")):
         if path.is_symlink():
             raise ValueError(f"native release contains a symbolic link: {path}")
@@ -923,6 +943,7 @@ def create_manifest(
         if before != after:
             raise ValueError(f"native release asset changed during inventory: {path}")
         name = path.relative_to(output).as_posix()
+        register_release_path(name, spellings)
         digests[name] = digest.hexdigest(), after
         files.append({
             "path": name,
@@ -1325,6 +1346,7 @@ def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
         raise ValueError("unsupported native game release manifest")
 
     expected = {}
+    spellings = {"manifest.json": "manifest.json"}
     total_bytes = 0
     for item in manifest["content"]:
         if not isinstance(item, dict):
@@ -1332,6 +1354,7 @@ def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
         name, size, digest = (
             item.get("path"), item.get("bytes"), item.get("sha256")
         )
+        register_release_path(name, spellings)
         if (not isinstance(name, str) or not name or "\\" in name or
                 ":" in name or
                 Path(name).is_absolute() or ".." in Path(name).parts or
@@ -1653,13 +1676,9 @@ def verify_native_archive(archive: Path) -> dict:
         spellings = {}
         for member in members:
             name = member.filename.removesuffix("/") if member.is_dir() else member.filename
-            parts = name.split("/")
             mode = member.external_attr >> 16
-            if (not name or len(name) > 4096 or len(parts) > 64 or "\\" in name or
-                    any(ord(char) < 32 for char in member.orig_filename) or any(
-                    not part or part in (".", "..") or ":" in part or
-                    part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
-                    for part in parts) or member.flag_bits & 1 or
+            register_release_path(name, spellings)
+            if (any(ord(char) < 32 for char in member.orig_filename) or member.flag_bits & 1 or
                     (member.is_dir() and member.file_size != 0) or stat.S_ISLNK(mode) or
                     (stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR))):
                 raise ValueError(f"unsafe native archive entry: {member.filename}")
@@ -1670,11 +1689,6 @@ def verify_native_archive(archive: Path) -> dict:
             if key in names:
                 raise ValueError(f"duplicate native archive entry: {name}")
             names.add(key)
-            for index in range(1, len(parts) + 1):
-                prefix = "/".join(parts[:index])
-                previous = spellings.setdefault(prefix.casefold(), prefix)
-                if previous != prefix:
-                    raise ValueError(f"case-conflicting native archive entry: {name}")
             total += member.file_size
             if total > 32 * 1024**3:
                 raise ValueError("native archive exceeds the 32 GiB extraction limit")
