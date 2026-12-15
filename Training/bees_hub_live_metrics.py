@@ -668,11 +668,14 @@ class PrimaryInferenceLease:
         if self.guard is not None and self._learner_waiting():
             self.close()
         if self.guard is None:
-            # A pending learner requests one opportunity to acquire this
-            # device. Do not immediately reacquire it after yielding.
+            # An in-flight primary cohort must never be refused: the collector
+            # treats that as an error, unlike optional overflow inference.
+            # Yield GPU 1 until the nonblocking learner takes its requested
+            # slot, then resume the same cohort under the normal device lock.
             if self.path and self._learner_waiting():
-                yield False
-                return
+                import fcntl
+                with open(self.path + ".learner-demand", "a+b") as demand:
+                    fcntl.flock(demand, fcntl.LOCK_EX)
             guard = try_overflow_gpu()
             admitted = guard.__enter__()
             if not admitted:
