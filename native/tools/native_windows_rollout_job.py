@@ -201,6 +201,9 @@ def stop_unassigned_windows_process(process):
     on this fallback, never publish a successful worker receipt.
     """
     if os.name != "nt":
+        if not all(hasattr(os, name) for name in (
+                "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")):
+            raise RuntimeError("native process ownership requires waitid with WNOWAIT")
         raise OSError("unassigned Windows process cancellation is Windows-only")
     if process.poll() is None:
         try:
@@ -312,18 +315,13 @@ def run_owned_native_process(command, *, cooperative=False, **kwargs):
             kwargs["env"] = environment
         # A separate POSIX session gives the supervisor one owned process
         # group, rather than relying on the parent Rust PID alone.
-        process = subprocess.Popen(command, start_new_session=True, **kwargs)
         with owned_process_signals():
+            process = subprocess.Popen(command, start_new_session=True, **kwargs)
             try:
-                if all(hasattr(os, name) for name in (
-                        "waitid", "P_PID", "WEXITED", "WNOWAIT")):
-                    # Keep the leader unreaped until its group is retired.
-                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
-                else:
-                    process.wait()
+                # Keep the leader unreaped until its group is retired.
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
             except BaseException:
-                if cooperative and all(hasattr(os, name) for name in (
-                        "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")):
+                if cooperative:
                     # Give the child time to retire its own process groups.
                     # Keep its PID reserved until the final group cleanup.
                     try:
