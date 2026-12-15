@@ -1,0 +1,92 @@
+"""Fixed Bees policy ABI and shared action activity state."""
+
+from dataclasses import dataclass
+import threading
+
+BEES_OBSERVATION_SIZE = 7743
+BEES_CONTINUOUS_ACTIONS = 16
+BEES_DISCRETE_BRANCHES = (2, 2, 2, 2, 2, 5)
+BEES_WEAPON_SLOTS = 5
+BEES_MOVEMENT_CONTINUOUS_ACTIONS = 2
+BEES_WEAPON_AIM_ACTIONS_PER_SLOT = 2
+
+_POLICY_DIMENSION_MASK_STATE = threading.local()
+
+
+@dataclass(frozen=True)
+class NativeBeesActionSpec:
+    continuous_size: int = BEES_CONTINUOUS_ACTIONS
+    discrete_branches: tuple = BEES_DISCRETE_BRANCHES
+
+    @property
+    def discrete_size(self):
+        return len(self.discrete_branches)
+
+    def is_continuous(self):
+        return self.discrete_size == 0 and self.continuous_size > 0
+
+
+@dataclass(frozen=True)
+class NativeBeesObservationSpec:
+    shape: tuple = (BEES_OBSERVATION_SIZE,)
+
+
+@dataclass(frozen=True)
+class NativeBeesBehaviorSpec:
+    observation_specs: tuple = (NativeBeesObservationSpec(),)
+    action_spec: NativeBeesActionSpec = NativeBeesActionSpec()
+
+
+@dataclass(frozen=True)
+class NativeBeesNetworkSettings:
+    normalize: bool = True
+    hidden_units: int = 128
+    num_layers: int = 3
+    vis_encode_type: str = "simple"
+    memory: None = None
+    deterministic: bool = False
+
+
+def _is_bees_action_spec(action_spec):
+    return (
+        action_spec is not None
+        and int(action_spec.continuous_size) == BEES_CONTINUOUS_ACTIONS
+        and tuple(int(value) for value in action_spec.discrete_branches)
+        == BEES_DISCRETE_BRANCHES
+    )
+
+
+def _build_bees_continuous_activity_mask(action_spec, masks, reference):
+    """Return 1 for continuous actions that physically exist for each agent sample.
+
+    The first two continuous actions are movement. Each of the five weapon slots
+    reserves two aim outputs. Unity masks the Fire action of a weapon branch when
+    that slot has no turret, making the matching discrete mask a reliable per-sample
+    signal for whether that aim pair can affect the environment.
+    """
+
+    if masks is None or reference is None or not _is_bees_action_spec(action_spec):
+        return None
+    if masks.ndim != 2 or reference.ndim != 2:
+        return None
+    if reference.shape[1] != BEES_CONTINUOUS_ACTIONS:
+        return None
+    if masks.shape[1] < sum(BEES_DISCRETE_BRANCHES):
+        return None
+
+    activity = reference.new_ones(reference.shape)
+    fire_mask_end = BEES_WEAPON_SLOTS * 2
+    weapon_activity = (
+        masks[:, 1:fire_mask_end:2] > 0.5
+    ).to(activity.dtype)
+    aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
+    aim_end = (
+        aim_start
+        + BEES_WEAPON_SLOTS * BEES_WEAPON_AIM_ACTIONS_PER_SLOT
+    )
+    activity[:, aim_start:aim_end] = weapon_activity.unsqueeze(2).expand(
+        -1,
+        -1,
+        BEES_WEAPON_AIM_ACTIONS_PER_SLOT,
+    ).reshape(activity.shape[0], -1)
+    return activity

@@ -23,7 +23,7 @@ _TRAINING_DIRECTORY = str(Path(__file__).resolve().parents[2] / "Training")
 if _TRAINING_DIRECTORY not in sys.path:
     sys.path.insert(0, _TRAINING_DIRECTORY)
 
-from policy_worker import file_sha256, install_bees_actor, mlagents_behavior_spec, stream_sha256
+from policy_worker import file_sha256, install_bees_actor, stream_sha256
 from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
 from native_training_artifacts import sync_directory, read_pinned_rollout_list
@@ -1910,6 +1910,7 @@ def main(argv=None):
     from bees_native_poca_update import native_poca_update_policy
     from mlagents.trainers.settings import TorchSettings
     from bees_native_actor import NativeBeesActor
+    from bees_native_policy_contract import NativeBeesBehaviorSpec
     from mlagents.torch_utils import set_torch_config
     from bees_mlagents_ppo_compat import (
         native_poca_optimizer_type,
@@ -2105,7 +2106,7 @@ def main(argv=None):
             optimizer_factory=optimizer_factory,
             policy_factory=policy_factory,
         )
-        trainer.load_checkpoint(mlagents_behavior_spec(), checkpoint)
+        trainer.load_checkpoint(NativeBeesBehaviorSpec(), checkpoint)
     policy = trainer.policy
     # The CPU checkpoint is needed only when initializing a fresh learner.
     # Resident rounds already hold the verified checkpoint state in place.

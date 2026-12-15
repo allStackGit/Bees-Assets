@@ -307,7 +307,7 @@ class NativeBeesActionModel(nn.Module):
         return NativeDistributions(continuous, discrete)
 
     def _statistics(self, actions, dists, masks):
-        from bees_mlagents_ppo_compat import (
+        from bees_native_policy_contract import (
             _build_bees_continuous_activity_mask, _POLICY_DIMENSION_MASK_STATE,
         )
 

@@ -9,6 +9,10 @@ from typing import Mapping, Optional
 
 import torch
 from torch import nn
+from bees_native_policy_contract import (
+    BEES_OBSERVATION_SIZE, BEES_CONTINUOUS_ACTIONS, BEES_DISCRETE_BRANCHES,
+    BEES_WEAPON_SLOTS, _is_bees_action_spec,
+)
 
 
 class Initialization(Enum):
@@ -115,11 +119,6 @@ def _observation_fields(buffer):
     from mlagents.trainers.trajectory import ObsUtil
     return ObsUtil.from_buffer(buffer, 1)
 
-
-BEES_OBSERVATION_SIZE = 7743
-BEES_CONTINUOUS_ACTIONS = 16
-BEES_DISCRETE_BRANCHES = (2, 2, 2, 2, 2, 5)
-BEES_WEAPON_SLOTS = 5
 
 SELF_START = 0
 SELF_SIZE = 25
@@ -374,15 +373,6 @@ def _is_bees_observation_specs(observation_specs) -> bool:
     return (
         len(observation_specs) == 1
         and tuple(observation_specs[0].shape) == (BEES_OBSERVATION_SIZE,)
-    )
-
-
-def _is_bees_action_spec(action_spec) -> bool:
-    return (
-        action_spec is not None
-        and int(action_spec.continuous_size) == BEES_CONTINUOUS_ACTIONS
-        and tuple(int(value) for value in action_spec.discrete_branches)
-        == BEES_DISCRETE_BRANCHES
     )
 
 

@@ -25,7 +25,7 @@ from native_training_artifacts import (atomic_json, file_sha256, sync_directory,
                                        verify_frozen_stage_assets)
 from native_training_holdout import write_native_holdout
 from policy_worker import (
-    checked_manifest, install_bees_actor, mlagents_behavior_spec,
+    checked_manifest, install_bees_actor,
 )
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 
@@ -231,6 +231,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
 
     install_bees_actor(native_runtime=True)
     from bees_native_actor import NativeBeesActor
+    from bees_native_policy_contract import NativeBeesBehaviorSpec
     from bees_mlagents_ppo_compat import install_value_estimate_key_fix
     install_value_estimate_key_fix()
     set_torch_config(TorchSettings(device="cpu"))
@@ -325,7 +326,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
 
     policy = NativePocaPolicy(
         100,
-        mlagents_behavior_spec(),
+        NativeBeesBehaviorSpec(),
         network,
         NativeBeesActor,
         {"conditional_sigma": False, "tanh_squash": False},

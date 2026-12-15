@@ -379,32 +379,23 @@ def install_bees_actor(*, native_runtime=False):
     install_continuous_sigma_guard()
 
 
-def mlagents_behavior_spec():
-    from mlagents_envs.base_env import (
-        ActionSpec, BehaviorSpec, DimensionProperty, ObservationSpec, ObservationType,
-    )
-
-    return BehaviorSpec([ObservationSpec(
-        (OBS_FLOATS,), (DimensionProperty.NONE,), ObservationType.DEFAULT, "VectorSensor"
-    )], ActionSpec(CONTINUOUS, (2, 2, 2, 2, 2, 5)))
-
-
 class MlagentsPolicy:
     """Use the same v26 actor and action sampler as the MA-POCA trainer."""
 
     def __init__(self, model_file: Path, config: dict):
         import torch
-        from mlagents.trainers.settings import NetworkSettings
-
-        install_bees_actor(native_runtime=True)
+        training_path = str(Path(__file__).resolve().parents[2] / "Training")
+        if training_path not in sys.path:
+            sys.path.insert(0, training_path)
         from bees_native_actor import NativeBeesActor
+        from bees_native_policy_contract import NativeBeesBehaviorSpec, NativeBeesNetworkSettings
 
-        spec = mlagents_behavior_spec()
+        spec = NativeBeesBehaviorSpec()
         self.torch = torch
         self.device = torch.device(config.get("device", "cpu"))
         self.actor = NativeBeesActor(
             observation_specs=spec.observation_specs,
-            network_settings=NetworkSettings(normalize=True, hidden_units=128, num_layers=3),
+            network_settings=NativeBeesNetworkSettings(),
             action_spec=spec.action_spec,
         ).to(self.device)
         checkpoint = torch.load(model_file, map_location="cpu", weights_only=True)
