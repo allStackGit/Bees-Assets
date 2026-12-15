@@ -10202,8 +10202,25 @@ def _poca_publish_graph_gradients(gradients, *, owned_buffers=None):
             torch._foreach_copy_(targets, sources)
 
 
+def _poca_skip_dual_graph_layout(optimizer, device, counts, slot_limits, batch_rows):
+    _POCA_TIMING_STATE.graph_layout_skips = int(
+        getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)) + 1
+    # Keep the captured layout for later compatible minibatches only if
+    # the measured eager workspace still fits beside its private pool.
+    if device.index == 0:
+        from mlagents.torch_utils import torch
+        shape = _poca_workspace_shape(
+            {"groupmate_counts":counts,"slot_limits":slot_limits},batch_rows)
+        free,total = torch.cuda.mem_get_info(device.index)
+        reserve,comparable = _poca_workspace_reserve(
+            getattr(optimizer,"_bees_single_device_workspace",None),shape,total)
+        if not comparable or free<reserve:
+            _poca_release_dual_graphs(optimizer,device)
+            optimizer._bees_dual_graphs[device.index] = {"disabled":True}
+
+
 def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *,
-                             allow_capture=True, replay_only=False):
+                             allow_capture=True, replay_only=False, bucket_key=None):
     """Capture one device-local forward/backward, never the optimizer step.
 
     The caller serializes graph setup across devices and holds both GPU
@@ -10240,25 +10257,8 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
             _poca_release_dual_graphs(optimizer, device)
             return None
         if state["signature"] != signature:
-            _POCA_TIMING_STATE.graph_layout_skips = int(
-                getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)) + 1
-            # One graph per shard, retained across compatible updates.
-            # A different minibatch shape is not a reason to discard a
-            # reusable capture. The eager path resets and computes its own
-            # gradients. Secondary memory admission already includes the
-            # live graph allocations; on the primary, conservatively check
-            # remaining physical headroom before retaining the private pool.
-            if device.index == 0:
-                shape = _poca_workspace_shape({
-                    "groupmate_counts": counts, "slot_limits": live["slot_limits"],
-                }, live["args"][0][0].shape[0])
-                free, total = torch.cuda.mem_get_info(device.index)
-                reserve, comparable = _poca_workspace_reserve(
-                    getattr(optimizer, "_bees_single_device_workspace", None), shape, total
-                )
-                if not comparable or free < reserve:
-                    _poca_release_dual_graphs(optimizer, device)
-                    states[device.index] = {"disabled": True}
+            _poca_skip_dual_graph_layout(optimizer,device,counts,
+                                         live["slot_limits"],live["args"][0][0].shape[0])
             return None
         _poca_copy_full_cuda_graph_inputs(state["inputs"], leaves)
         state["graph"].replay()
@@ -10375,6 +10375,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         graph=graph, static=static, inputs=static_leaves, outputs=outputs,
         gradients=tuple(gradients),
         used_in_update=True,
+        capture_bucket=bucket_key,
     )
     _POCA_TIMING_STATE.graph_captures = int(
         getattr(_POCA_TIMING_STATE, "graph_captures", 0)
@@ -10775,71 +10776,76 @@ def _poca_dual_device_forward(
                     # gather from the true deduplicated encoding.
                     counts = cached["groupmate_counts"][start:end]
                     dedup = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
-                    graph_plan, _ = _poca_build_group_cuda_graph_plan(
-                        counts, len(groups), focal[0], dedup
-                    )
-                    if graph_plan is not None:
-                        # Large dual shards trade a little inert padding
-                        # for fewer graph signatures across shuffled batches.
-                        # Preserve the small-fixture buckets and absent-family
-                        # gradient participation contract.
-                        quantum = _poca_graph_entity_quantum(focal[0].shape[0])
-                        if focal[0].shape[0]>=2048:
-                            quantum *= 2
-                        graph_dedup = _poca_graph_bucket_dedup(
-                            dedup,quantum,defer_device=device,group_plan=graph_plan)
-                        graph_actions = (None if graph_dedup is not None
-                                         and graph_dedup.get("trajectory_action_tensors") is not None
-                                         else args[4])
-                        graph_args = (*args[:4],graph_actions,
-                                      _poca_graph_bucket_packed_plan(args[5], quantum,defer_device=device))
-                        live = _poca_place_graph_inputs({
-                            "args": graph_args, "targets": targets,
-                            "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
-                            "group_plan": graph_plan, "dedup_plan": graph_dedup,
-                            "slot_limits": dict(slot_limits or {}),
-                        }, device)
-                        module = replica if secondary_shard else shard
-                        tensors = replica_state if secondary_shard else dict(
-                            (*shard.named_parameters(), *shard.named_buffers())
-                        )
-
-                        def execute(inputs, backward=None):
-                            _POCA_GROUP_BATCH_STATE.graph_plan = inputs["group_plan"]
-                            _POCA_GROUP_BATCH_STATE.dedup_plan = inputs["dedup_plan"]
-                            _POCA_GROUP_BATCH_STATE.encoded_cache = {}
-                            _POLICY_DIMENSION_MASK_STATE.mask = inputs["dimension_mask"]
-                            try:
-                                graph_args = inputs["args"]
-                                graph_dedup = inputs["dedup_plan"]
-                                if graph_dedup is not None and graph_dedup.get("trajectory_action_tensors") is not None:
-                                    graph_args = (*graph_args[:4],
-                                                  _poca_group_action_views(graph_dedup["trajectory_action_tensors"]),
-                                                  graph_args[5])
-                                return shard_loss(forward(graph_args), inputs["targets"],
-                                                  backward=backward)
-                            finally:
-                                _POCA_GROUP_BATCH_STATE.graph_plan = None
-                                _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
-                                _POCA_GROUP_BATCH_STATE.encoded_cache = {}
-                                _POLICY_DIMENSION_MASK_STATE.mask = live["dimension_mask"]
-
-                        graph_result = _poca_device_shard_graph(
-                            optimizer, device, live, tensors, module, counts, execute,
-                            allow_capture=(executor is None or graph_setup_possible),
-                            replay_only=replay_only,
-                        )
-                        if graph_result is not None:
-                            output,captured_gradients = graph_result
+                    quantum = _poca_graph_entity_quantum(focal[0].shape[0])
+                    if focal[0].shape[0]>=2048:
+                        quantum *= 2
+                    bucket_key = _poca_graph_bucket_key(
+                        focal[0],counts,len(groups),args[5],dedup,quantum,
+                        POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS)
+                    if (graph_state.get("graph") is not None and bucket_key is not None
+                            and graph_state.get("capture_bucket") is not None
+                            and graph_state["capture_bucket"]!=bucket_key):
+                        _poca_skip_dual_graph_layout(optimizer,device,counts,
+                                                    slot_limits,focal[0].shape[0])
                     else:
-                        # A plan that cannot be safely bucketed remains
-                        # eager. Release its graph pool rather than assume
-                        # the workspace bound covers this unsupported plan.
-                        _poca_release_dual_graphs(optimizer, device)
-                        states = getattr(optimizer, "_bees_dual_graphs", None)
-                        if states is None:
-                            states = optimizer._bees_dual_graphs = {}
-                        states[device.index] = {"disabled": True}
+                        graph_plan, _ = _poca_build_group_cuda_graph_plan(
+                            counts, len(groups), focal[0], dedup
+                        )
+                        if graph_plan is not None:
+                            graph_dedup = _poca_graph_bucket_dedup(
+                                dedup,quantum,defer_device=device,group_plan=graph_plan)
+                            graph_actions = (None if graph_dedup is not None
+                                             and graph_dedup.get("trajectory_action_tensors") is not None
+                                             else args[4])
+                            graph_args = (*args[:4],graph_actions,
+                                          _poca_graph_bucket_packed_plan(args[5], quantum,defer_device=device))
+                            live = _poca_place_graph_inputs({
+                                "args": graph_args, "targets": targets,
+                                "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
+                                "group_plan": graph_plan, "dedup_plan": graph_dedup,
+                                "slot_limits": dict(slot_limits or {}),
+                            }, device)
+                            module = replica if secondary_shard else shard
+                            tensors = replica_state if secondary_shard else dict(
+                                (*shard.named_parameters(), *shard.named_buffers())
+                            )
+
+                            def execute(inputs, backward=None):
+                                _POCA_GROUP_BATCH_STATE.graph_plan = inputs["group_plan"]
+                                _POCA_GROUP_BATCH_STATE.dedup_plan = inputs["dedup_plan"]
+                                _POCA_GROUP_BATCH_STATE.encoded_cache = {}
+                                _POLICY_DIMENSION_MASK_STATE.mask = inputs["dimension_mask"]
+                                try:
+                                    graph_args = inputs["args"]
+                                    graph_dedup = inputs["dedup_plan"]
+                                    if graph_dedup is not None and graph_dedup.get("trajectory_action_tensors") is not None:
+                                        graph_args = (*graph_args[:4],
+                                                      _poca_group_action_views(graph_dedup["trajectory_action_tensors"]),
+                                                      graph_args[5])
+                                    return shard_loss(forward(graph_args), inputs["targets"],
+                                                      backward=backward)
+                                finally:
+                                    _POCA_GROUP_BATCH_STATE.graph_plan = None
+                                    _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
+                                    _POCA_GROUP_BATCH_STATE.encoded_cache = {}
+                                    _POLICY_DIMENSION_MASK_STATE.mask = live["dimension_mask"]
+
+                            graph_result = _poca_device_shard_graph(
+                                optimizer, device, live, tensors, module, counts, execute,
+                                allow_capture=(executor is None or graph_setup_possible),
+                                replay_only=replay_only,bucket_key=bucket_key,
+                            )
+                            if graph_result is not None:
+                                output,captured_gradients = graph_result
+                        else:
+                            # A plan that cannot be safely bucketed remains
+                            # eager. Release its graph pool rather than assume
+                            # the workspace bound covers this unsupported plan.
+                            _poca_release_dual_graphs(optimizer, device)
+                            states = getattr(optimizer, "_bees_dual_graphs", None)
+                            if states is None:
+                                states = optimizer._bees_dual_graphs = {}
+                            states[device.index] = {"disabled": True}
                 if output is None:
                     output = forward(args)
                     if targets is not None:
@@ -12242,6 +12248,34 @@ def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None, group_plan=No
     return result
 
 
+def _poca_graph_bucket_key(reference, counts, group_count, packed, dedup,
+                           quantum, group_quantum):
+    import numpy as np
+    counts = np.asarray(counts)
+    if counts.ndim!=1 or len(counts)!=reference.shape[0]:
+        return None
+
+    def packed_buckets(plan):
+        if plan is None or "full" not in plan:
+            return None
+        def capacity(count):
+            return (count//quantum+1)*quantum if count else 0
+        return tuple((name,entry.get("slot_count"),capacity(int(entry["active"].numel())),
+                      capacity(int(entry["unique"].numel())) if "unique" in entry else None)
+                     for name,entry in sorted(plan["full"].items())
+                     if isinstance(entry,dict) and "active" in entry)
+
+    return (
+        tuple(reference.shape),
+        tuple(_poca_cuda_graph_bucket(int(np.count_nonzero(counts>i)),
+                                     group_quantum,len(counts)) for i in range(group_count)),
+        packed_buckets(packed),
+        None if dedup is None else (
+            (len(dedup["unique_obs"][0])+quantum-1)//quantum*quantum,
+            packed_buckets(dedup.get("packed_entity_plan"))),
+    )
+
+
 def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, dedup=None,
                                       *, quantum=POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS):
     import numpy as np
@@ -12293,10 +12327,9 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, 
             )
         positions.append(entry)
         signature.append(bucket)
-    return _poca_place_graph_inputs({
-        "group_count": int(group_count),
-        "positions": tuple(positions),
-    },reference.device), tuple(signature)
+    # The caller places all graph inputs together, including these index
+    # leaves. Do not separately upload the group plan before layout admission.
+    return {"group_count":int(group_count),"positions":tuple(positions)},tuple(signature)
 
 
 def _poca_graph_inputs_layout(value, tensors):
@@ -12638,29 +12671,10 @@ def _poca_full_cuda_graph_update(
     if not graph_eager:
         # Reject incompatible buckets before padding/remapping/placing
         # their GPU inputs. The exact signature still controls every replay.
-        import numpy as np
-        def packed_buckets(plan):
-            if plan is None or "full" not in plan:
-                return None
-            return tuple((name,entry.get("slot_count"),
-                          (int(entry["active"].numel())//quantum+1)*quantum
-                          if entry["active"].numel() else 0,
-                          ((int(entry["unique"].numel())//quantum+1)*quantum
-                           if entry["unique"].numel() else 0) if "unique" in entry else None)
-                         for name,entry in sorted(plan["full"].items())
-                         if isinstance(entry,dict) and "active" in entry)
-        counts = np.asarray(cached.get("groupmate_counts"))
-        if counts.ndim==1:
-            bucket_key = (
-                tuple(current_obs[0].shape),
-                tuple(_poca_cuda_graph_bucket(int(np.count_nonzero(counts>i)),
-                        group_quantum,len(counts))
-                      for i in range(len(groupmate_obs))),
-                packed_buckets(packed),
-                None if dedup is None else (
-                    (len(dedup["unique_obs"][0])+quantum-1)//quantum*quantum,
-                    packed_buckets(dedup.get("packed_entity_plan"))),
-            )
+        bucket_key = _poca_graph_bucket_key(
+            current_obs[0],cached.get("groupmate_counts"),len(groupmate_obs),
+            packed,dedup,quantum,group_quantum)
+        if bucket_key is not None:
             if state["graph"] is not None:
                 if state.get("capture_bucket")!=bucket_key:
                     skip_layout()
@@ -12678,8 +12692,7 @@ def _poca_full_cuda_graph_update(
                     seen.add(bucket_key)
                     state["discovery_attempts"] = attempts+1
                     return None
-    packed,dedup = _poca_place_graph_inputs(
-        (_poca_graph_bucket_packed_plan(packed, quantum,defer_device=device),dedup),device)
+    packed = _poca_graph_bucket_packed_plan(packed,quantum,defer_device=device)
     if dedup is not None:
         if (len(dedup.get("unique_obs", ())) != 1
                 or dedup["current_inverse"].numel() != current_obs[0].shape[0]):
@@ -12703,7 +12716,7 @@ def _poca_full_cuda_graph_update(
         ) + 1
         return None
 
-    live = {
+    live = _poca_place_graph_inputs({
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
         "actions": actions,
@@ -12722,9 +12735,9 @@ def _poca_full_cuda_graph_update(
         "coefficients": _poca_graph_coefficients(current_obs[0], decay_eps, decay_bet),
         "group_plan": group_plan,
         "packed_plan": packed,
-        "dedup_plan": _poca_place_graph_inputs(
-            _poca_graph_bucket_dedup(dedup,quantum,defer_device=device,group_plan=group_plan),device),
-    }
+        "dedup_plan": _poca_graph_bucket_dedup(
+            dedup,quantum,defer_device=device,group_plan=group_plan),
+    },device)
     live_tensors = []
     signature = (
         _poca_graph_inputs_layout(live, live_tensors),
