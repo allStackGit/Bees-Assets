@@ -19,7 +19,9 @@ from native_training_artifacts import (
     check_learner, file_sha256, native_source_contract_sha256,
     normalized_python_source_sha256, sync_directory,
 )
-from native_distributed_collection import verify_bundle, read_bundle_receipt
+from native_distributed_collection import (
+    verify_bundle, read_bundle_receipt, load_unique_json, same_json_value,
+)
 from transfer_policy_bundle import (
     export_bundle_archive, verified_existing_bundle_archive,
     checked_order, verify_bundle_files,
@@ -86,7 +88,9 @@ def persist_delivery_acknowledgement(inbox, hub_job_id, job, orders, bundle, del
     if target.exists() or target.is_symlink():
         if (target.is_symlink() or not target.is_file() or
                 target.stat().st_size > 4096 or
-                json.loads(target.read_text(encoding="utf-8")) != document):
+                not same_json_value(
+                    load_unique_json(target.read_text(encoding="utf-8")), document,
+                )):
             raise ValueError("previous native collector upload acknowledgement differs")
         sync_directory(root)
         return
@@ -105,7 +109,9 @@ def persist_delivery_acknowledgement(inbox, hub_job_id, job, orders, bundle, del
         except FileExistsError:
             if (target.is_symlink() or not target.is_file() or
                     target.stat().st_size > 4096 or
-                    json.loads(target.read_text(encoding="utf-8")) != document):
+                    not same_json_value(
+                        load_unique_json(target.read_text(encoding="utf-8")), document,
+                    )):
                 raise ValueError("concurrent collector delivery published conflicting proof")
         sync_directory(root)
     finally:
@@ -130,7 +136,7 @@ def reusable_collection(receipt_path, job, orders, leased_gpu_inference=False,
         raw = read_bundle_receipt(receipt_path)
         if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
             return None
-        document = json.loads(raw)
+        document = load_unique_json(raw)
         if bool(document.get("leased_gpu_inference", False)) != leased_gpu_inference:
             return None
         if leased_gpu_inference and document.get("leased_gpu_count", 1) != leased_gpu_count:
@@ -336,7 +342,7 @@ def main():
             )
         if previous_complete is not None:
             from train_policy_round import deliver_bundle
-            old_receipt = json.loads(
+            old_receipt = load_unique_json(
                 (old_directory / "rollout-bundle.json").read_text(encoding="utf-8")
             )
             deliver_bundle(
@@ -352,7 +358,7 @@ def main():
             }), flush=True)
         elif local_complete is not None:
             from train_policy_round import deliver_bundle
-            previous = json.loads(
+            previous = load_unique_json(
                 (output / "rollout-bundle.json").read_text(encoding="utf-8")
             )
             deliver_bundle(

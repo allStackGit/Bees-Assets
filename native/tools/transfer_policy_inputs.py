@@ -24,6 +24,7 @@ from native_training_artifacts import (
     check_learner, file_sha256, native_source_contract_sha256, sync_directory,
 )
 from transfer_policy_bundle import checked_order
+from native_distributed_collection import load_unique_json
 
 CHUNK = 1024 * 1024
 MAX_BYTES = 8 * 1024 ** 3 - 1024 * 1024  # leave room for tar headers/padding
@@ -154,9 +155,10 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
     if collector_id == "@round":
         # All collectors in one issued round share source scenes and weights.
         # One immutable archive avoids N duplicate disk copies and SHA scans.
-        document = json.loads(orders_path.read_text(encoding="utf-8"))
+        document = load_unique_json(orders_path.read_text(encoding="utf-8"))
         if (document.get("kind") != "native_distributed_collection_orders" or
-                document.get("schema_version") != 1 or
+                type(document.get("schema_version")) is not int or
+                document["schema_version"] != 1 or
                 not isinstance(document.get("jobs"), list) or
                 not 1 <= len(document["jobs"]) <= 256):
             raise ValueError("invalid issued native distributed collection round")

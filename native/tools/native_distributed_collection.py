@@ -504,18 +504,18 @@ def read_bundle_receipt(path):
     return raw
 
 
-def _same_json_value(actual, expected):
+def same_json_value(actual, expected):
     """Compare receipt values without Python's bool-as-int equivalence."""
     if type(actual) is not type(expected):
         return False
     if isinstance(expected, dict):
         return actual.keys() == expected.keys() and all(
-            _same_json_value(actual[key], value)
+            same_json_value(actual[key], value)
             for key, value in expected.items()
         )
     if isinstance(expected, list):
         return len(actual) == len(expected) and all(
-            _same_json_value(left, right)
+            same_json_value(left, right)
             for left, right in zip(actual, expected)
         )
     return actual == expected
@@ -549,27 +549,27 @@ def verify_bundle(path, job, orders):
             receipt.get("source_run_contract_sha256"),
         ) == orders["source_run_contract_sha256"]
     expected = (
-        _same_json_value(receipt.get("schema_version"), 1) and
+        same_json_value(receipt.get("schema_version"), 1) and
         receipt.get("kind") == "native_rollout_bundle" and
         receipt.get("collection_id") == job["collection_id"] and
         receipt.get("input_manifest_sha256") == orders["input_manifest_sha256"] and
         receipt.get("input_checkpoint_sha256") == orders["input_checkpoint_sha256"] and
         source_matches and
-        _same_json_value(receipt.get("seed_offset"), orders["seed_offset"]) and
-        _same_json_value(receipt.get("learner_slot"), orders["learner_slot"]) and
-        _same_json_value(receipt.get("rollout_worlds"), job["world_count"]) and
-        _same_json_value(receipt.get("rollout_processes"), job["rollout_workers"]) and
-        _same_json_value(receipt.get("gpu_allocation"), expected_gpu_allocation(job)) and
+        same_json_value(receipt.get("seed_offset"), orders["seed_offset"]) and
+        same_json_value(receipt.get("learner_slot"), orders["learner_slot"]) and
+        same_json_value(receipt.get("rollout_worlds"), job["world_count"]) and
+        same_json_value(receipt.get("rollout_processes"), job["rollout_workers"]) and
+        same_json_value(receipt.get("gpu_allocation"), expected_gpu_allocation(job)) and
         # Resource constraints belong to the signed work order. Verify
         # explicit allocations rather than trusting collector assertions.
         ("physics_workers" not in job or
-         _same_json_value(
+         same_json_value(
              receipt.get("physics_workers_per_process"), job["physics_workers"],
          )) and
         isinstance(partition, dict) and
         partition.get("source_run_id") == orders["source_run_id"] and
-        _same_json_value(partition.get("world_start"), job["world_start"]) and
-        _same_json_value(partition.get("world_count"), job["world_count"]) and
+        same_json_value(partition.get("world_start"), job["world_start"]) and
+        same_json_value(partition.get("world_count"), job["world_count"]) and
         isinstance(receipt.get("captures"), list) and receipt["captures"]
     )
     if not expected:

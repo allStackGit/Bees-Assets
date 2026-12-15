@@ -37,7 +37,10 @@ from native_training_artifacts import (
     verified_physics_collision_work, combined_physics_collision_work,
     RolloutProcessSampler, native_cargo_release_args,
 )
-from native_distributed_collection import verify_bundle, aggregate_collection_metrics
+from native_distributed_collection import (
+    verify_bundle, aggregate_collection_metrics, load_unique_json,
+    same_json_value,
+)
 from transfer_policy_bundle import artifact_paths, verify_bundle_files
 from native_windows_rollout_job import (
     NativeWindowsRolloutJob, stop_unassigned_windows_process,
@@ -1891,9 +1894,10 @@ def main() -> None:
             rollout_args.extend(["--pinned-rollout-list", *args.pinned_rollout_list])
         if args.collection_orders is not None:
             order_path = args.collection_orders.resolve(strict=True)
-            orders = json.loads(order_path.read_text(encoding="utf-8"))
+            orders = load_unique_json(order_path.read_text(encoding="utf-8"))
             if (orders.get("kind") != "native_distributed_collection_orders" or
-                    orders.get("schema_version") != 1 or
+                    type(orders.get("schema_version")) is not int or
+                    orders["schema_version"] != 1 or
                     orders.get("input_checkpoint_sha256") != input_checkpoint_sha or
                     orders.get("input_manifest_sha256") != input_manifest_sha or
                     orders.get("learner_slot") != args.learner_slot or
@@ -2069,17 +2073,23 @@ def main() -> None:
                              "rollout-bundle.json" if inbox is not None else None)
                 committed = receipt_path if receipt_path.exists() else delivered
                 if committed is not None and committed.exists():
-                    receipt = json.loads(committed.read_text(encoding="utf-8"))
-                    if (receipt.get("kind") != "native_rollout_bundle" or
-                            any(receipt.get(key) != identity[key] for key in (
+                    receipt = load_unique_json(committed.read_text(encoding="utf-8"))
+                    if (type(receipt.get("schema_version")) is not int or
+                            receipt["schema_version"] != 1 or
+                            receipt.get("kind") != "native_rollout_bundle" or
+                            any(not same_json_value(receipt.get(key), identity[key]) for key in (
                                 "input_checkpoint_sha256", "input_manifest_sha256",
                                 "run_config_sha256", "source_run_contract_sha256",
                                 "native_runner_sha256", "policy_worker_sha256",
                                 "learner_slot", "seed_offset", "collection_id",
                                 "rollout_worlds", "rollout_processes",
                                 "physics_workers_per_process")) or
-                            receipt.get("partition", {}).get("world_start") != world_start or
-                            receipt.get("partition", {}).get("world_count") != len(levels)):
+                            not same_json_value(
+                                receipt.get("partition", {}).get("world_start"), world_start,
+                            ) or
+                            not same_json_value(
+                                receipt.get("partition", {}).get("world_count"), len(levels),
+                            )):
                         raise ValueError("published native collection differs from the resumed work order")
                     # A crash after delivery but before local publication
                     # must not regenerate timing fields or a receipt digest.
@@ -2093,7 +2103,9 @@ def main() -> None:
                         if delivered.exists():
                             if committed != delivered:
                                 verify_bundle_files(delivered)
-                            if json.loads(delivered.read_text(encoding="utf-8")) != receipt:
+                            if not same_json_value(
+                                    load_unique_json(delivered.read_text(encoding="utf-8")),
+                                    receipt):
                                 raise ValueError("delivered collection receipt differs from local receipt")
                         else:
                             deliver_bundle(output, inbox, receipt, args.bundle_delivery_name,
