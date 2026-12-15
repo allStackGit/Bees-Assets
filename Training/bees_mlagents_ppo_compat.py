@@ -6355,137 +6355,17 @@ def _native_poca_distributed_context():
 
 
 def _native_poca_global_loss_scales(poca_optimizer, denominators):
-    """Use the true masked-loss denominators for the global PPO minibatch.
+    """Compatibility entry point for the shared distributed loss reducer."""
+    from bees_native_poca_optimizer import native_poca_global_loss_scales
 
-    Each rank computes a separately normalized actor/critic/entropy loss.
-    Their active-action and inverse-group-size weights can differ even
-    when the global minibatch has equally many rows per GPU. Averaging
-    those locally normalized gradients without reweighting changes PPO.
-    The stock reducer divides gradients by world_size, so scale each
-    component by world_size * local_denominator / global_denominator.
-
-    A single tiny packed collective covers all components. Keep these
-    factors as device tensors: no CUDA->CPU synchronization in the PPO
-    minibatch loop. Zero-weight shards contribute zero numerator.
-    """
-    from mlagents.torch_utils import torch
-
-    sync_started = time.perf_counter()
-    distributed = torch.distributed
-    world_size = distributed.get_world_size()
-    if any(value is None for value in denominators):
-        raise RuntimeError("Native distributed MA-POCA loss lacks masked normalization evidence")
-    parameters = [p for group in poca_optimizer.optimizer.param_groups
-                  for p in group["params"] if p.requires_grad]
-    if not parameters:
-        raise RuntimeError("Native distributed learner has no trainable PPO parameters")
-    device = parameters[0].device
-    backend = distributed.get_backend()
-    collective_device = torch.device("cpu") if backend == "gloo" else device
-    local = torch.stack([
-        value.detach().to(device=collective_device, dtype=torch.float32)
-        for value in denominators
-    ])
-    global_denominators = local.clone()
-    distributed.all_reduce(global_denominators, op=distributed.ReduceOp.SUM)
-    factors = (
-        world_size * torch.clamp(local, min=1.0) /
-        torch.clamp(global_denominators, min=1.0)
-    )
-    if collective_device != device:
-        factors = factors.to(device)
-    poca_optimizer._bees_distributed_masked_loss_syncs = (
-        getattr(poca_optimizer, "_bees_distributed_masked_loss_syncs", 0) + 1
-    )
-    # NCCL/RCCL operations are asynchronous. Record CPU submission and
-    # staging time, never mislabel it as GPU synchronization wall time.
-    poca_optimizer._bees_distributed_masked_loss_submission_seconds = (
-        getattr(poca_optimizer, "_bees_distributed_masked_loss_submission_seconds", 0.0)
-        + time.perf_counter() - sync_started
-    )
-    return factors.unbind()
+    return native_poca_global_loss_scales(poca_optimizer, denominators)
 
 
 def _native_poca_average_gradients(poca_optimizer):
-    """Synchronize the stock actor and critic gradients before their one Adam step.
+    """Compatibility entry point for the shared distributed gradient reducer."""
+    from bees_native_poca_optimizer import native_poca_average_gradients
 
-    The native sampler partitions each *global* MA-POCA minibatch across
-    ranks, rather than duplicating the loss. Component gradients have
-    already been scaled to the global masked-loss denominator above.
-    An absent gradient participates
-    as zero only if another rank actually trained that parameter; parameters
-    unused by every rank remain grad=None, retaining original Adam state.
-    A contiguous reduction per dtype avoids one NCCL collective per weight
-    matrix. Model weights and checkpoint structure are unchanged.
-    """
-    from mlagents.torch_utils import torch
-
-    distributed = torch.distributed
-    if not distributed.is_available() or not distributed.is_initialized():
-        return
-    world_size = distributed.get_world_size()
-    if world_size <= 1:
-        return
-    sync_started = time.perf_counter()
-    optimizer = poca_optimizer.optimizer
-    parameters = [
-        parameter for group in optimizer.param_groups
-        for parameter in group["params"] if parameter.requires_grad
-    ]
-    if not parameters or any(parameter.device.type != "cuda" for parameter in parameters):
-        raise RuntimeError("Native distributed MA-POCA needs CUDA/ROCm actor and critic parameters")
-    device = parameters[0].device
-    if any(parameter.device != device for parameter in parameters):
-        raise RuntimeError("Native distributed optimizer parameters span local devices")
-    # All ranks have the same parameter order. The MAX reduction only
-    # decides which parameters had a real backward contribution.
-    backend = distributed.get_backend()
-    # PyTorch's Windows distributed backend is Gloo. Reduce CPU tensors
-    # there, while NCCL/RCCL keeps the same packed reductions entirely on
-    # the selected GPU under Linux. The policy and Adam remain GPU-resident.
-    collective_device = torch.device("cpu") if backend == "gloo" else device
-    presence = torch.tensor(
-        [int(parameter.grad is not None) for parameter in parameters],
-        device=collective_device, dtype=torch.int32,
-    )
-    distributed.all_reduce(presence, op=distributed.ReduceOp.MAX)
-    # Transfer presence to the host only once rather than triggering one
-    # synchronization per weight matrix during GPU gradient scattering.
-    active = presence.tolist()
-    groups = {}
-    for index, parameter in enumerate(parameters):
-        if active[index]:
-            groups.setdefault(parameter.dtype, []).append((index, parameter))
-    for dtype, entries in groups.items():
-        # Every rank reduces exactly the same ordered parameter shapes.
-        flattened = torch.cat([
-            (parameter.grad.detach() if parameter.grad is not None
-             else torch.zeros_like(parameter)).reshape(-1)
-            for _, parameter in entries
-        ])
-        reduced = flattened.to(collective_device)
-        distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
-        if collective_device != device:
-            reduced = reduced.to(device)
-        reduced.mul_(1.0 / world_size)
-        offset = 0
-        for index, parameter in entries:
-            count = parameter.numel()
-            value = reduced[offset:offset + count].view_as(parameter)
-            if parameter.grad is None:
-                parameter.grad = value.clone()
-            else:
-                parameter.grad.copy_(value)
-            offset += count
-    poca_optimizer._bees_distributed_grad_syncs = (
-        getattr(poca_optimizer, "_bees_distributed_grad_syncs", 0) + 1
-    )
-    # NCCL/RCCL operations are GPU-asynchronous. This is the host-side
-    # submission/copy time; do not mislabel it as synchronized GPU wall time.
-    poca_optimizer._bees_distributed_sync_submission_seconds = (
-        getattr(poca_optimizer, "_bees_distributed_sync_submission_seconds", 0.0)
-        + time.perf_counter() - sync_started
-    )
+    return native_poca_average_gradients(poca_optimizer)
 
 
 def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
