@@ -13659,8 +13659,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
     def _schedule_poca_next_cache(trainer):
         """Prepare one complete upcoming native update on an existing CPU lane."""
-        if _poca_profile_pending():
-            # This one-off synchronous update bypasses async cache admission.
+        if _poca_profile_pending() or trainer.update_buffer.num_experiences:
+            # Only preview an untouched update's authoritative FIFO prefix.
             return
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if plan is False:
@@ -13689,7 +13689,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return
         # Only a narrow metadata union and final numerical tensors are
         # allocated. Leave the normal reserve and room for the active PPO.
-        trainer._bees_poca_next_cache = False
         if (cpus<8 or available is None
                 or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+2*1024**3):
             return
@@ -13705,6 +13704,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     or getattr(buffer,"_bees_completed_observation_rows",None) is None
                     or "fingerprints" not in part or "weapons" not in part
                     or (part["groups"].shape[1] and part.get("wire_identities") is None)):
+                # An incompatible immutable FIFO record cannot become a
+                # compatible preview during this update. Capacity failures,
+                # in contrast, can be retried when existing work retires.
+                trainer._bees_poca_next_cache = False
                 return
             parts.append(part)
             actions.append(action)
@@ -13754,11 +13757,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         future._bees_preload_gate = getattr(active,"_bees_preload_gate",None)
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
 
-    def _ready_poca_shared_cache(trainer):
+    def _poca_shared_critic_eligible(trainer):
         from bees_hub_live_metrics import secondary_learner_share
+        from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
+        body = trainer.optimizer.critic.network_body
+        return (not secondary_learner_share()
+                and type(body) is MultiAgentNetworkBody
+                and getattr(body.observation_encoder,"_bees",False)
+                and hasattr(body,"_current_max_agents")
+                and len(getattr(body.observation_encoder,"processors",()))==1
+                and set(trainer.optimizer.reward_signals)=={"extrinsic"}
+                and trainer.optimizer.reward_signals["extrinsic"].gamma==1.0
+                and trainer.hyperparameters.lambd==1.0)
+
+    def _ready_poca_shared_cache(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if (not plan or plan[0] is None or not plan[2].done()
-                or plan[2].cancelled() or secondary_learner_share()):
+                or plan[2].cancelled() or not _poca_shared_critic_eligible(trainer)):
             return None
         cache = plan[2].result()
         if cache is None or not cache.get("compact_observations_staged"):
@@ -13773,16 +13788,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         ready = _ready_poca_shared_cache(trainer)
         if ready is None or not buffers:
-            return None
-        from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
-        body = trainer.optimizer.critic.network_body
-        if (type(body) is not MultiAgentNetworkBody
-                or not getattr(body.observation_encoder,"_bees",False)
-                or not hasattr(body,"_current_max_agents")
-                or len(getattr(body.observation_encoder,"processors",()))!=1
-                or set(trainer.optimizer.reward_signals)!={"extrinsic"}
-                or trainer.optimizer.reward_signals["extrinsic"].gamma!=1.0
-                or trainer.hyperparameters.lambd!=1.0):
             return None
         plan,cache = ready
         if any(getattr(buffer,"_bees_prepared_mc",None) is None for buffer in buffers):
@@ -13912,6 +13917,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from collections import deque
             pending = trainer._bees_poca_value_input = deque()
         if not staged or len(pending)>=2:
+            return
+        preview = getattr(trainer,"_bees_poca_next_cache",None)
+        active = getattr(trainer,"_bees_poca_update_future",None)
+        if (preview and preview[0] is not None and not preview[2].done()
+                and active is not None and not active.done()
+                and not trainer.update_buffer.num_experiences
+                and _poca_shared_critic_eligible(trainer)):
+            # The previous optimizer still owns the model. Prefer the
+            # one full-update numerical cache over duplicate cohort plans.
+            # Once the model is available, ordinary critic preparation
+            # resumes immediately if the preview has not completed.
             return
         ready = _ready_poca_shared_cache(trainer)
         if ready is not None:
@@ -14228,9 +14244,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if update is not None and update.done():
             return queried
         if trainer.threaded:
-            # Critic-ready work is on the consumer's immediate critical
-            # path. Submit it before filling every spare staging lane.
+            # At the untouched FIFO boundary, admit the shared full-update
+            # cache before reserving separate critic or trajectory lanes.
+            # A projected step during cohort retirement is not a boundary.
             if value_step is None:
+                _schedule_poca_next_cache(trainer)
                 value_step = trainer.get_step
                 value_boundary = _poca_bookkeeping_boundary(trainer)
             _schedule_poca_value_input(trainer,value_step,value_boundary)
@@ -14658,10 +14676,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         update = getattr(trainer, "_bees_poca_update_future", None)
         preparing = getattr(trainer, "_bees_poca_preparation", None)
         preview = getattr(trainer,"_bees_poca_next_cache",None)
+        critic_work = [future for _,future in
+                       (getattr(trainer,"_bees_poca_value_input",None) or ())
+                       if not future.done()]
         if (update is not None and not preparing
                 and trainer._bees_poca_staged_experiences >=
                     int(trainer.hyperparameters.buffer_size)+POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
-                and (preview is False or (preview and preview[0] is not None))):
+                and (preview is False or (preview and preview[0] is not None)
+                     or not critic_work)):
             # The full ready window has no additional admissible work.
             # Collection/ingress and the existing preview workers progress
             # independently. Polling the same queue and capacity here only
@@ -14676,6 +14698,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             time.sleep(0.0001)
             return
         futures = ([update] if update is not None else [])
+        futures.extend(critic_work)
         if preparing:
             # FIFO retirement still depends on the head, but a completed
             # follower frees a preparation lane. Wake to refill it without
@@ -14753,8 +14776,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         with hierarchical_timer("process_trajectory"):
             queried = _stage_poca_trajectories(self)
             if self.threaded:
-                if not self.update_buffer.num_experiences:
-                    _schedule_poca_next_cache(self)
                 # Staging can finish after the optimizer; publish completion
                 # and resume value evaluation on this advance, not the next.
                 if _finish_poca_async_update(self):
