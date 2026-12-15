@@ -3,7 +3,7 @@
 import argparse
 from array import array
 from bisect import bisect_left, bisect_right, insort
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 import hashlib
 from itertools import chain, pairwise
 import json
@@ -115,6 +115,7 @@ class _CaptureFrameView:
 # occasional batch compaction also releases the otherwise-growing list slots.
 DYNAMIC_OBSERVATION_COMPACT_INTERVAL = 4096
 OBSERVATION_VALIDATION_CHUNK_ROWS = 256
+ACTION_MASK_CACHE_MAX_ENTRIES = 4096
 _CAPTURE_DECISION_INDEX = struct.Struct("<QQIIQQBB")
 
 
@@ -128,7 +129,7 @@ def _validate_finite_observations(rows):
 
 
 def _cached_action_masks(row, cache):
-    """Reuse flattened learner masks across the bounded ABI mask space."""
+    """Reuse flattened masks with a fixed cap across long learner rounds."""
     key = bytes(row["fire_allowed"]), bytes(row["special_allowed"])
     mask = cache.get(key)
     if mask is None:
@@ -143,7 +144,13 @@ def _cached_action_masks(row, cache):
         # AgentBuffer retains its input array. Shared cache entries are safe
         # because the trajectory and PPO paths only read action masks.
         mask.flags.writeable = False
+        if len(cache) >= ACTION_MASK_CACHE_MAX_ENTRIES:
+            del cache[next(iter(cache))]
         cache[key] = mask
+    else:
+        move_to_end = getattr(cache, "move_to_end", None)
+        if move_to_end is not None:
+            move_to_end(key)
     return mask
 
 
@@ -1576,7 +1583,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
     )
 
     if action_mask_cache is None:
-        action_mask_cache = {}
+        action_mask_cache = OrderedDict()
     for rollout in rollouts:
         if len(rollout) == 8:
             yield from _dynamic_trajectories(
@@ -2152,7 +2159,7 @@ def main(argv=None):
 
     episode_keys = set()
     capture_stats = {}
-    action_mask_cache = {}
+    action_mask_cache = OrderedDict()
     capture_read_wall_seconds = 0.0
     trajectory_ingest_wall_seconds = 0.0
     capture_read_cpu_seconds = 0.0
