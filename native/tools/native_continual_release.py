@@ -19,7 +19,7 @@ from native_device_config import TORCH_DEVICE_CHOICES
 from evaluate_native_champion import document, gate, pinned_model
 from native_training_artifacts import (
     atomic_json, file_sha256, native_input_dependencies, publish_new_directory, sync_directory,
-    native_file_digests,
+    native_file_digests, read_json_snapshot,
 )
 from package_policy_manifest import export_model
 from native_deployed_game import deployment_lock, verify_deployment, verified_deployment_policy
@@ -121,25 +121,28 @@ def migrate_frozen_model(store, model_id):
 
 def physical_suite(path):
     path = path.resolve(strict=True)
-    run = document(path)
+    raw, run = read_json_snapshot(path, 256 << 20)
+    source_sha256 = hashlib.sha256(raw).hexdigest()
     levels = run.get("levels")
     episodes = run.get("episodes_per_world", 1)
     if not isinstance(levels, list) or not levels or type(episodes) is not int or episodes < 1:
         raise ValueError("native promotion suite needs explicit physical episodes")
-    dependencies = native_input_dependencies({"path": str(path)})
+    dependencies = native_input_dependencies({"path": str(path), "sha256": source_sha256})
     # Store stable source content identities in the existing permanent
     # competency contract. Do not interpret legacy Unity CLI arguments
     # as native gameplay configuration.
     identity = {
-        "source_sha256": file_sha256(path),
+        "source_sha256": source_sha256,
         "dependency_sha256": sorted(item["sha256"] for item in dependencies),
     }
     digest = hashlib.sha256(canonical_json(identity).encode("utf-8")).hexdigest()
     return path, len(levels) * episodes * 2, digest
 
 
-def competency_contract(path):
-    source = document(path)
+def competency_contract(path, *, expected_sha256=None):
+    raw, source = read_json_snapshot(path.resolve(strict=True), 256 << 20)
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("native competency suite changed after selection")
     if source.get("schema_version") != 1 or not isinstance(source.get("cases"), list):
         raise ValueError("native competency suite must contain schema_version 1 and cases")
     paths = {}

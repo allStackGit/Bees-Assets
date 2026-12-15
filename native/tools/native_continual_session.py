@@ -14,21 +14,30 @@ from pathlib import Path
 
 from native_device_config import TORCH_DEVICE_CHOICES
 from native_continual_release import (
-    competency_contract, document, immutable_json, load_config, native_model,
+    competency_contract, document, immutable_json, native_model,
     physical_suite, publish_champion, register, release, ContinualLearningStore,
     canonical_json,
 )
 from native_training_artifacts import (
     atomic_json, file_sha256, check_learner, publish_verified_snapshot,
-    native_manifest_model_dependencies,
+    native_manifest_model_dependencies, read_json_snapshot,
 )
+from bees_continual_learning import validate_continual_config
 from bees_continual_historical import _historical_training_weights, _validate_ratio, HistoricalOpponentScheduler
 from train_policy_session import session_lock
 
 
+def load_pinned_continual_config(plan):
+    path = Path(plan["config"])
+    raw, config = read_json_snapshot(path, 256 << 20)
+    if hashlib.sha256(raw).hexdigest() != plan["config_sha256"]:
+        raise ValueError("native continual input changed: config")
+    return validate_continual_config(config)
+
+
 def load_plan(path, initial_checkpoint, self_play, *, standalone_round=False):
     path = path.resolve(strict=True)
-    source = document(path)
+    plan_bytes, source = read_json_snapshot(path, 256 << 20)
     required = {
         "schema_version", "registry", "config", "champion_suite",
         "historical_suite", "competency_suite", "rounds_per_generation",
@@ -53,7 +62,8 @@ def load_plan(path, initial_checkpoint, self_play, *, standalone_round=False):
             not source["game_build_version"].strip()):
         raise ValueError("invalid native continual generation or evaluation allocation")
     config = Path(source["config"])
-    store = ContinualLearningStore(Path(source["registry"]), load_config(config))
+    config_bytes, config_document = read_json_snapshot(config, 256 << 20)
+    store = ContinualLearningStore(Path(source["registry"]), validate_continual_config(config_document))
     # The initial optimizer state must belong to a registered native model.
     # Do not silently label a foreign training checkpoint a champion child.
     digest = file_sha256(initial_checkpoint)
@@ -62,7 +72,9 @@ def load_plan(path, initial_checkpoint, self_play, *, standalone_round=False):
     if len(registered) != 1:
         raise ValueError("initial native training checkpoint must already be registered")
     parent, _, _ = native_model(store, registered[0]["model_id"])
-    contract, _ = competency_contract(Path(source["competency_suite"]))
+    competency_bytes, _ = read_json_snapshot(Path(source["competency_suite"]), 256 << 20)
+    competency_sha = hashlib.sha256(competency_bytes).hexdigest()
+    contract, _ = competency_contract(Path(source["competency_suite"]), expected_sha256=competency_sha)
     if contract != store.permanent_competency_suite():
         raise ValueError("native continual plan does not match permanent competency suite")
     if not store.current_compatible_champion_id():
@@ -74,14 +86,14 @@ def load_plan(path, initial_checkpoint, self_play, *, standalone_round=False):
         raise ValueError("native continual historical league requires the existing self-play opponent refresh schedule")
     return {
         "historical_training_ratio": ratio,
-        **source, "plan_sha256": file_sha256(path), "plan_path": str(path),
+        **source, "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(), "plan_path": str(path),
         "initial_parent_model_id": parent["model_id"],
         "initial_parent_training_step": parent["training_step"],
-        "config_sha256": file_sha256(config),
+        "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
         "binary_sha256": file_sha256(Path(source["evaluation_binary"])),
         "champion_suite_sha256": physical_suite(Path(source["champion_suite"]))[2],
         "historical_suite_sha256": physical_suite(Path(source["historical_suite"]))[2],
-        "competency_suite_sha256": file_sha256(Path(source["competency_suite"])),
+        "competency_suite_sha256": competency_sha,
         "competency_contract": contract,
     }
 
@@ -95,7 +107,8 @@ def check_plan(plan, store):
     for key in ("champion_suite", "historical_suite"):
         if physical_suite(Path(plan[key]))[2] != plan[key + "_sha256"]:
             raise ValueError("native continual physical suite changed: " + key)
-    contract, _ = competency_contract(Path(plan["competency_suite"]))
+    contract, _ = competency_contract(Path(plan["competency_suite"]),
+                                      expected_sha256=plan["competency_suite_sha256"])
     if contract != plan["competency_contract"] or contract != store.permanent_competency_suite():
         raise ValueError("native continual competency contract changed")
 
@@ -143,7 +156,7 @@ def select_round_manifest(root, plan, self_play, round_number, previous_manifest
         return selected
     if not create:
         raise ValueError("completed native historical swap lacks its pinned selection")
-    store = ContinualLearningStore(Path(plan["registry"]), load_config(Path(plan["config"])))
+    store = ContinualLearningStore(Path(plan["registry"]), load_pinned_continual_config(plan))
     lock = store.root / "native-release"
     lock.mkdir(exist_ok=True)
     selected_id = None
@@ -278,7 +291,7 @@ def complete_generations(root, recipe, completed, *, final=False):
     plan = recipe.get("continual_release")
     if plan is None or not completed:
         return []
-    store = ContinualLearningStore(Path(plan["registry"]), load_config(Path(plan["config"])))
+    store = ContinualLearningStore(Path(plan["registry"]), load_pinned_continual_config(plan))
     lock = store.root / "native-release"
     lock.mkdir(exist_ok=True)
     interval = plan["rounds_per_generation"]

@@ -114,6 +114,12 @@ def load_config(path: Optional[os.PathLike[str] | str] = None) -> Dict[str, Any]
     except json.JSONDecodeError as exc:
         raise ContinualLearningError(f"Invalid JSON in continual-learning config {config_path}: {exc}") from exc
 
+    return validate_continual_config(raw)
+
+
+def validate_continual_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ContinualLearningError("Continual-learning config must be an object")
     required = {
         "behavior_name",
         "policy_abi_version",

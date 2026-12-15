@@ -491,7 +491,7 @@ def native_input_dependencies(*runs):
             continue
         source_path = Path(source["path"]).resolve(strict=True)
         base = source_path.parent
-        raw = source_path.read_bytes()
+        raw = read_bounded_snapshot(source_path, 256 << 20)
         digest = hashlib.sha256(raw).hexdigest()
         if source.get("sha256", digest) != digest:
             raise ValueError(f"native source run changed after selection: {source_path}")
