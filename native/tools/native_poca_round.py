@@ -459,6 +459,11 @@ class NativePocaRound:
             raise ValueError("native POCA trajectory fields have unequal lengths")
         if self.sequence_length is None:
             self._check_update_buffer_capacity(trajectory_buffer.num_experiences)
+            # Bootstrap values and returns have already been computed. The
+            # feed-forward optimizer consumes current observations only.
+            # Avoid packing a second full set of observation rows per update.
+            trajectory_buffer.discard_bootstrap_observations()
+            fields = trajectory_buffer.keys()
             self.update_buffer.append_buffer(trajectory_buffer, fields)
             return
         experiences = trajectory_buffer.num_experiences

@@ -1405,6 +1405,16 @@ class NativePocaBuffer(MutableMapping):
         )
         return [self[(prefix, index)] for index in range(count)]
 
+    def discard_bootstrap_observations(self):
+        """Release trajectory-only observations after bootstrap targets are computed."""
+        prefixes = (
+            NativePocaObservationPrefix.NEXT_OBSERVATION,
+            NativePocaObservationPrefix.NEXT_GROUP_OBSERVATION,
+        )
+        for key in tuple(self._fields):
+            if isinstance(key, tuple) and len(key) == 2 and key[0] in prefixes:
+                del self._fields[key]
+
     def group_observation_batches(self, count, *, next_observations=False):
         """Pad ragged group rows and transpose them to ML-Agents POCA shape."""
         import numpy as np
