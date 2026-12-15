@@ -31,6 +31,7 @@ if __name__ == "__main__":
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
+from native_windows_rollout_job import owned_process_signals, start_windows_owned_process
 from native_training_artifacts import (atomic_json, check_learner, file_sha256,
                                        native_input_dependencies,
                                        learner_runtime_sha256,
@@ -1889,23 +1890,34 @@ def launch_round(command, log_path, *, finish_optimizer=False):
         if finish_optimizer:
             stream.write('{"kind":"native_optimizer_finalization_recovered"}\n')
             stream.flush()
-        process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
-        try:
-            code = process.wait()
-        except KeyboardInterrupt:
-            # A foreground Ctrl+C also reaches the child, which owns its
-            # collector process trees and stops them. Allow that cleanup.
-            if process.poll() is None:
-                if os.name == "nt":
-                    process.terminate()
-                else:
-                    process.send_signal(signal.SIGINT)
-                try:
-                    process.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+        with owned_process_signals():
+            if os.name == "nt":
+                process, job = start_windows_owned_process(
+                    command, stdout=stream, stderr=subprocess.STDOUT,
+                )
+            else:
+                process = subprocess.Popen(
+                    command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                job = None
+            try:
+                code = process.wait()
+            except BaseException as error:
+                # The round owns separate process groups for its stages.
+                # Let it unwind and retire them before forcing termination.
+                if job is None and process.poll() is None:
+                    process.send_signal(signal.SIGINT if isinstance(error, KeyboardInterrupt)
+                                        else signal.SIGTERM)
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                raise
+            finally:
+                if job is not None:
+                    job.close()
                     process.wait()
-            raise
     if code:
         raise subprocess.CalledProcessError(code, command)
 

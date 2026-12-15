@@ -323,6 +323,7 @@ def learner_runtime_sha256(*, root: Path | None = None) -> str:
         "native/tools/native_training_artifacts.py",
         "native/tools/native_training_outcomes.py",
         "native/tools/native_gpu_allocation.py",
+        "native/tools/native_windows_rollout_job.py",
         "native/tools/native_device_config.py",
         "native/tools/native_mission_contract.py",
         "Training/bees_native_actor.py",

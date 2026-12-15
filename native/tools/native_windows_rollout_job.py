@@ -8,9 +8,31 @@ independent job; no machine-wide process enumeration or other jobs are touched.
 
 import ctypes
 from ctypes import wintypes
+from contextlib import contextmanager
 import os
 import subprocess
 import signal
+import threading
+
+
+@contextmanager
+def owned_process_signals():
+    """Unwind through owned-child cleanup when a POSIX supervisor stops."""
+    previous = {}
+    if os.name != "nt" and threading.current_thread() is threading.main_thread():
+        def stop(signum, _frame):
+            for owned in previous:
+                signal.signal(owned, signal.SIG_IGN)
+            raise SystemExit(128 + signum)
+
+        for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+                previous[signum] = signal.signal(signum, stop)
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 class _BasicLimit(ctypes.Structure):
@@ -263,23 +285,21 @@ def run_owned_native_process(command, **kwargs):
         # A separate POSIX session gives the supervisor one owned process
         # group, rather than relying on the parent Rust PID alone.
         process = subprocess.Popen(command, start_new_session=True, **kwargs)
-        try:
-            if all(hasattr(os, name) for name in (
-                    "waitid", "P_PID", "WEXITED", "WNOWAIT")):
-                # Linux can observe the exited group leader WITHOUT reaping
-                # its PID. That prevents its numeric process-group ID from
-                # being recycled before orphan cleanup.
-                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
-            else:
-                process.wait()
-        finally:
+        with owned_process_signals():
             try:
-                # Only the process group created for this invocation. The
-                # source host has exited, so any survivor is a leaked actor.
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
+                if all(hasattr(os, name) for name in (
+                        "waitid", "P_PID", "WEXITED", "WNOWAIT")):
+                    # Keep the leader unreaped until its group is retired.
+                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                else:
+                    process.wait()
+            finally:
+                try:
+                    # Only this invocation's process group is owned here.
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
         if process.returncode != 0:
             raise subprocess.CalledProcessError(process.returncode, command)
         return subprocess.CompletedProcess(command, process.returncode)
