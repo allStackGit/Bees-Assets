@@ -504,6 +504,7 @@ class SecondaryLearnerLease:
         self.guard = None
         self.count = 0
         self.started = 0.0
+        self.memory_admission = None
 
     def _inference_waiting(self):
         import fcntl
@@ -518,6 +519,7 @@ class SecondaryLearnerLease:
         if self.guard is not None:
             guard, self.guard = self.guard, None
             self.count = 0
+            self.memory_admission = None
             guard.__exit__(None, None, None)
 
     @contextmanager
@@ -540,6 +542,7 @@ class SecondaryLearnerLease:
             self.guard = guard
             self.started = time.monotonic()
             self.count = 0
+            self.memory_admission = None
         try:
             yield True
         except BaseException:
