@@ -48,6 +48,20 @@ function options(machine) {
     return {root,machine,artifacts:directory(path.join(root,'artifacts','bees_native')),
         dockerSudo:env.EXPERIMENT_HUB_DOCKER_SUDO==='1'};
 }
+function hasDurableWork(o,jobId) {
+    if(!UUID.test(String(jobId||'')))return false;
+    const root=path.join(o.artifacts,jobId);
+    return fs.existsSync(root)&&hasPendingExternalEvaluation(root);
+}
+// Terminal jobs may acquire new queue entries after the last owner report.
+function queuedJobIds(machine,jobs) {
+    if(!jobs.length)return [];
+    const o=options(machine);
+    return jobs.filter(job=>{
+        try {return hasDurableWork(o,job.id);}
+        catch {return true;} // Inventory will expose any invalid queue.
+    }).map(job=>job.id);
+}
 async function docker(o,args,timeout=20000) {
     const executable=o.dockerSudo?'/usr/bin/sudo':'/usr/bin/docker';
     const prefix=o.dockerSudo?['-n','/usr/bin/docker']:[];
@@ -233,7 +247,7 @@ async function reconcile(hub,machine) {
     if(host?.status!=='connected'||host.native_preflight_passed!==true)return issues;
     const targets=new Map();
     for(const suite of Object.values(SUITES))
-        for(const target of hub.evaluationTargets('bees_native',machine,suite))
+        for(const target of hub.evaluationTargets('bees_native',machine,suite,true))
             targets.set(target.job_id,{target,suite});
     // Keep each job's checkpoint sequence ordered. Separate cases within
     // the selected checkpoint run in parallel under its own CPU reservation.
@@ -242,6 +256,8 @@ async function reconcile(hub,machine) {
         const root=path.join(o.artifacts,job.id);
         if(!fs.existsSync(path.join(root,'job.json')))continue;
         try {
+            if(['finished','stopped','failed'].includes(job.status)&&
+                !hasDurableWork(o,job.id))continue;
             const blocked=hub.beesEvaluationBlock(machine,job.id);
             if(blocked) {
                 note(job.id,blocked);
@@ -249,7 +265,7 @@ async function reconcile(hub,machine) {
             }
             const frozen=frozenJob(o,target,job);
             if(!frozen)continue;
-            const lease=hub.reserveBeesEvaluator(machine,job.id,suite,frozen.cases,frozen.image);
+            const lease=hub.reserveBeesEvaluator(machine,job.id,suite,frozen.cases,frozen.image,true);
             if(!lease) {
                 note(job.id,'Waiting for independent Bees evaluator CPU/RAM capacity or software activation.');
                 continue;
@@ -329,4 +345,4 @@ async function inventory(machine,jobs,leases) {
     }
     return result;
 }
-module.exports={reconcile,inventory};
+module.exports={reconcile,inventory,queuedJobIds};

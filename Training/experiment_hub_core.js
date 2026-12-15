@@ -3889,7 +3889,8 @@ class ExperimentHub {
             return this.automationStatus();
         }
     }
-    evaluationTargets(projectId,machineId,suiteId) {
+    // Only the local Bees scheduler opts in, after inspecting the durable queue.
+    evaluationTargets(projectId,machineId,suiteId,includeTerminalBeesQueue=false) {
         this.project(projectId);
         if(projectId==='ants')return [];
         if(!ID.test(machineId||'')||!ID.test(suiteId||'')||
@@ -3917,7 +3918,9 @@ class ExperimentHub {
                 evaluationRules(activeEvaluation(job)).some(rule=>rule.suite_id===suiteId)&&
                 UUID.test(job.dispatch_id||'')&&UUID.test(job.artifact_lineage_root_id||job.id)&&
                 ((finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)||
-                    beesEvaluationArchivePending(job,observedAt))&&snapshot.reservations.some(lease=>
+                    beesEvaluationArchivePending(job,observedAt)||
+                    includeTerminalBeesQueue&&projectId==='bees_native'&&
+                    ['finished','stopped','failed'].includes(job.status))&&snapshot.reservations.some(lease=>
                     lease.id===job.lease_id&&lease.job_id===job.id&&lease.machine_id===machineId&&
                     (lease.status==='released'&&lease.released_at||
                      lease.status==='acknowledged'&&verifiedTinyBrainsTerminal(job)))||
@@ -4182,7 +4185,7 @@ class ExperimentHub {
     }
     // Local coordinator-owned CPU evaluator. The reservation is separate
     // from the learner's job claim and survives coordinator restarts.
-    reserveBeesEvaluator(machineId,jobId,suiteId,caseCount,imageId) {
+    reserveBeesEvaluator(machineId,jobId,suiteId,caseCount,imageId,includeTerminalBeesQueue=false) {
         if(!UUID.test(String(jobId||''))||!ID.test(String(machineId||''))||
             !ID.test(String(suiteId||''))||!Number.isSafeInteger(caseCount)||
             caseCount<1||caseCount>768||!/^sha256:[a-f0-9]{64}$/.test(imageId||''))
@@ -4194,7 +4197,7 @@ class ExperimentHub {
             ['offered','acknowledged'].includes(lease.status)))
             return null;
         const machine=this.snapshot().machines.find(m=>m.id===machineId);
-        const target=this.evaluationTargets('bees_native',machineId,suiteId)
+        const target=this.evaluationTargets('bees_native',machineId,suiteId,includeTerminalBeesQueue)
             .find(item=>item.job_id===jobId);
         if(!target||machine?.agent_platform!=='linux'||machine.native_preflight_passed!==true||
             this.softwareMaintenance||machine.software_update_blocked)return null;

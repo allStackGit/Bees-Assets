@@ -290,11 +290,15 @@ async function status(hub) {
             for(const target of hub.evaluationTargets('bees_native',localId,suite))
                 eligibleBeesJobs.add(target.job_id);
     }
+    let queuedBeesJobs=new Set();
+    if(beesAvailable)try {
+        queuedBeesJobs=new Set(beesEvaluators.queuedJobIds(localId,localBeesJobs));
+    }catch { /* Existing inventory reports machine enrollment failures. */ }
     const beesLeases=snapshot.reservations.filter(lease=>lease.evaluator_owner==='bees-local'&&
         ['offered','acknowledged'].includes(lease.status));
     const localBeesLeases=beesLeases.filter(lease=>lease.machine_id===localId);
     const workJobs=localBeesJobs.filter(job=>eligibleBeesJobs.has(job.id)||
-        job.bees_evaluation_work_pending||
+        queuedBeesJobs.has(job.id)||job.bees_evaluation_work_pending||
         job.bees_evaluation_history_pending||job.bees_evaluation_failure_pending||
         job.bees_evaluation_paused||BUSY.has(job.status)||
         beesLeases.some(lease=>lease.evaluator_job_id===job.id));
