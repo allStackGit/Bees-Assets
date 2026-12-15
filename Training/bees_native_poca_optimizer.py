@@ -144,7 +144,7 @@ def native_poca_tensor(values, *, device, dtype=None):
     numeric_view = getattr(values, "_numeric_array_view", None)
     array = numeric_view() if callable(numeric_view) else None
     if array is None:
-        array = np.asarray(values)
+        array = np.asanyarray(values)
     if dtype is None:
         dtype = torch.float32
     return torch.as_tensor(array, dtype=dtype, device=device)
