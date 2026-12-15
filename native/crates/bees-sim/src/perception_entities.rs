@@ -123,6 +123,23 @@ fn write_ship(
         !observed_ship_valid(&ship) || !observer_position.is_finite() {
         return Err(PerceptionError::InvalidSource);
     }
+    write_validated_ship(output, ship, observer_position, frame,
+        side_starting_tsv)
+}
+
+/// Writes a ship already validated by `EntitySlotEncoder::prepare`.
+/// Carrier observations use `write_ship` because their source bypasses that
+/// candidate validation pass.
+fn write_validated_ship(
+    output: &mut [f32],
+    ship: ObservedShip,
+    observer_position: Vec2,
+    frame: PolicyFrame,
+    side_starting_tsv: i32,
+) -> Result<(), PerceptionError> {
+    if output.len() != ENEMY_LEN {
+        return Err(PerceptionError::InvalidSource);
+    }
     let relative = frame.world_to_policy(ship.position - observer_position);
     let heading = policy_heading(ship.rotation_degrees, frame);
     let observed_speed = if ship.linear_velocity.length_squared() <= 0.0001 {
@@ -236,7 +253,7 @@ impl EntitySlotEncoder {
         let mut used = 0;
         for &(_, ship) in &self.sorted {
             let start = ALLIES_START + used * ALLY_LEN;
-            write_ship(&mut row[start..start + ENEMY_LEN],
+            write_validated_ship(&mut row[start..start + ENEMY_LEN],
                 ship, observer_position, frame, side_starting_tsv)?;
             let communication = ship.communication.unwrap_or([0.0; 4]);
             row[start + ENEMY_LEN..start + ALLY_LEN]
@@ -268,7 +285,7 @@ impl EntitySlotEncoder {
         let mut used = 0;
         for &(_, ship) in &self.sorted {
             let start = ENEMIES_START + used * ENEMY_LEN;
-            write_ship(&mut row[start..start + ENEMY_LEN],
+            write_validated_ship(&mut row[start..start + ENEMY_LEN],
                 ship, observer_position, frame, side_starting_tsv)?;
             used += 1;
         }
