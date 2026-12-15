@@ -889,7 +889,10 @@ def native_poca_complete_trajectory(
 
     if not isinstance(buffer, NativePocaBuffer):
         raise TypeError("native POCA completion requires a NativePocaBuffer")
-    validate_native_poca_trajectory_rewards(buffer, buffer.num_experiences)
+    # The batch preparation path validates these same reward rows before
+    # evaluating them. Avoid scanning groupmate rows a second time.
+    if prepared_returns is None:
+        validate_native_poca_trajectory_rewards(buffer, buffer.num_experiences)
     agent_id = trajectory.agent_id
     reward_signals = getattr(trainer, "reward_signals", None)
     if reward_signals is None:
