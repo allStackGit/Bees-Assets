@@ -20,11 +20,10 @@ from native_continual_release import (
 )
 from native_training_artifacts import (
     atomic_json, file_sha256, check_learner, publish_verified_snapshot,
-    native_manifest_model_dependencies, read_json_snapshot,
+    native_manifest_model_dependencies, read_json_snapshot, session_lock,
 )
 from bees_continual_learning import validate_continual_config
 from bees_continual_historical import _historical_training_weights, _validate_ratio, HistoricalOpponentScheduler
-from train_policy_session import session_lock
 
 
 def load_pinned_continual_config(plan):

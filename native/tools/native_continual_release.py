@@ -19,11 +19,10 @@ from native_device_config import TORCH_DEVICE_CHOICES
 from evaluate_native_champion import document, gate, pinned_model
 from native_training_artifacts import (
     atomic_json, file_sha256, native_input_dependencies, publish_new_directory, sync_directory,
-    native_file_digests, read_json_snapshot,
+    native_file_digests, read_json_snapshot, session_lock,
 )
 from package_policy_manifest import export_model
 from native_deployed_game import deployment_lock, verify_deployment, verified_deployment_policy
-from train_policy_session import session_lock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Training"))
 from bees_continual_learning import ContinualLearningStore, canonical_json, load_config, STATE_CHAMPION

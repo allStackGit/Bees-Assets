@@ -719,7 +719,7 @@ def native_source_contract_sha256(
     Reject missing files rather than trusting path spellings or empty hashes.
     """
     path = path.resolve(strict=True)
-    source = (load_unique_json(path.read_text(encoding="utf-8"))
+    source = (read_json_snapshot(path, 256 << 20)[1]
               if source_document is None else source_document)
     if not isinstance(source, dict) or not isinstance(source.get("levels"), list) or not source["levels"]:
         raise ValueError("native source contract requires explicit physical Levels")
@@ -738,7 +738,7 @@ def native_source_contract_sha256(
             # Inspect and fingerprint the same parsed document. Reading the
             # scene again for its digest could bind a different revision from
             # the one whose frozen-policy status was checked.
-            document = load_unique_json(file.read_text(encoding="utf-8"))
+            document = load_unique_json(read_bounded_snapshot(file, 256 << 20).decode("utf-8"))
             packed = json.dumps(
                 document, sort_keys=True, separators=(",", ":"), allow_nan=False,
             )
