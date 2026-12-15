@@ -6529,7 +6529,7 @@ def _prepare_poca_observation_union(chunks):
     return chunks.finish_segmented(),time.perf_counter()-started
 
 
-def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, build_lookup=False,
+def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_size, *, build_lookup=False,
                                    active_update=None):
     """Overlap immutable observations, actions and masks with the preceding update.
 
@@ -6579,10 +6579,12 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
             gate["peak_before"] = int(torch.cuda.max_memory_allocated(device))
             gate["started"] = True
         started = time.perf_counter()
-        stream = getattr(_POCA_PREPARATION_LOCAL,"observation_preload_stream",None)
+        # Stage workers can rotate between updates. Keep one transfer
+        # stream on the optimizer so its allocator working set can be
+        # reused instead of warming a new stream's allocations.
+        stream = getattr(optimizer,"_bees_observation_preload_stream",None)
         if stream is None or stream.device != device:
-            stream = torch.cuda.Stream(device=device)
-            _POCA_PREPARATION_LOCAL.observation_preload_stream = stream
+            stream = optimizer._bees_observation_preload_stream = torch.cuda.Stream(device=device)
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device)
@@ -6647,8 +6649,12 @@ def _prepare_poca_static_lookahead(optimizer, source,
             # them on the existing CPU lane, not between optimizer updates.
             if prepare_dual:
                 _poca_estimate_row_work(cache)
+            elif _poca_dual_options_compatible():
+                # Exact team identities do not depend on the model or
+                # GPU placement. Prepare them before the GPU lease.
+                cache["_bees_team_groups"] = _poca_minibatch_team_groups(cache)
         if active_update is not None and not active_update.done():
-            _preload_poca_observation_pool(cache,preload_device,workspace,batch_size,
+            _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
                                            build_lookup=build_lookup,active_update=active_update)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
@@ -13700,7 +13706,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return 0
         # The one worker may use the bounded observation CPU lane.
         lanes = (0 if plan[2].done() else
-                 1 if getattr(plan[2],"_bees_prefix_rows",0) else 2)
+                 1 if getattr(plan[2],"_bees_observation_prefix",0) else 2)
         if not lanes and plan[0] is None:
             # Release the retired numerical batch once its worker finishes.
             trainer._bees_poca_next_cache = None
@@ -13725,22 +13731,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if _poca_profile_pending() or trainer.update_buffer.num_experiences:
             # A partial preview is useful only before admission starts.
             # A complete preview must survive until the frozen FIFO handoff.
-            if plan and plan[0] is not None and getattr(plan[2],"_bees_prefix_rows",0):
+            if plan and plan[0] is not None and getattr(plan[2],"_bees_observation_prefix",0):
                 _retire_poca_next_cache(trainer,plan)
             return
         if plan is False:
             return
         prior_parts,prior_actions,prior_rows = (),(),0
-        registered = None
+        prior_metadata = registered = None
         if plan:
             if plan[0] is None:
                 if _poca_next_cache_lanes(trainer):
                     return
                 trainer._bees_poca_next_cache = None
             else:
-                prior_rows = getattr(plan[2],"_bees_prefix_rows",0)
-                if not prior_rows or not plan[2].done():
+                prior_metadata = getattr(plan[2],"_bees_observation_prefix",None)
+                if prior_metadata is None or not plan[2].done():
                     return
+                prior_rows = prior_metadata[0]
                 prior_parts,prior_actions = plan[:2]
                 registered = plan[2].result()
         # Stock POCA 1.1.0 requires size > buffer_size.
@@ -13772,9 +13779,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if (cpus<8 or available is None
                 or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+2*1024**3):
             return
+        # The ready deque only grows while the previous optimizer owns
+        # the model. Extend partial registration from its new suffix;
+        # scan and verify the entire exact FIFO only at final admission.
+        staged = trainer._bees_poca_staged_trajectories
+        continuing = not full and registered is not None
         parts,actions = [],[]
-        rows = 0
-        for trajectory,buffer in trainer._bees_poca_staged_trajectories:
+        if continuing:
+            from itertools import islice
+            rows,pool_rows,group_width,presence_widths = prior_metadata
+            presence_widths = dict(presence_widths)
+            records = islice(staged,len(prior_parts),None)
+        else:
+            rows = pool_rows = group_width = 0
+            presence_widths = {}
+            records = iter(staged)
+        for trajectory,buffer in records:
             part = getattr(buffer,"_bees_prepared_observations",None)
             action = getattr(buffer,"_bees_prepared_actions",None)
             count = len(trajectory.steps)
@@ -13792,11 +13812,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             parts.append(part)
             actions.append(action)
             rows += count
+            pool_rows += len(part["pool"])
+            group_width = max(group_width,part["groups"].shape[1])
+            for name,mask in part["presence"].items():
+                presence_widths[name] = max(presence_widths.get(name,0),
+                                            mask.shape[1]*mask.dtype.itemsize)
             if rows>=target:
                 break
         if not parts or (full and rows<target):
             return
-        if (registered is not None
+        if continuing:
+            parts = prior_parts+tuple(parts)
+            actions = prior_actions+tuple(actions)
+        if (not continuing and registered is not None
                 and (len(parts)<len(prior_parts)
                      or not all(a is b for a,b in zip(parts,prior_parts))
                      or not all(a is b for a,b in zip(actions,prior_actions)))):
@@ -13807,12 +13835,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Bound final row metadata and the worst-case padded group actions
         # independently of the shared packed blocks. Large fleets can use
         # the ordinary sequential assembly when headroom is tight.
-        pool_rows = sum(len(part["pool"]) for part in parts)
-        group_width = max(part["groups"].shape[1] for part in parts)
-        presence_width = sum(max(part["presence"][name].shape[1] *
-                                 part["presence"][name].dtype.itemsize for part in parts)
-                             for name in parts[0]["presence"])
-        metadata_bytes = pool_rows*(512+presence_width) + rows*(512+160*group_width)
+        metadata_bytes = (pool_rows*(512+sum(presence_widths.values()))
+                          +rows*(512+160*group_width))
         if available < POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+max(
                 2*1024**3,2*metadata_bytes+256*1024**2):
             return
@@ -13826,7 +13850,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # Transfer only new descriptors to the existing registration.
             future = executor.submit(_poca_register_observation_prefix,registered,
                                      [dict(part) for part in parts[prefix_parts:]])
-            future._bees_prefix_rows = rows
+            future._bees_observation_prefix = (rows,pool_rows,group_width,presence_widths)
             trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
             return
         # Snapshot descriptors, not their arrays. A compatibility fallback
@@ -13870,7 +13894,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def _ready_poca_shared_cache(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if (not plan or plan[0] is None or not plan[2].done()
-                or getattr(plan[2],"_bees_prefix_rows",0)
+                or getattr(plan[2],"_bees_observation_prefix",0)
                 or plan[2].cancelled() or not _poca_shared_critic_eligible(trainer)):
             return None
         cache = plan[2].result()
@@ -14080,7 +14104,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         preview = getattr(trainer,"_bees_poca_next_cache",None)
         active = getattr(trainer,"_bees_poca_update_future",None)
         if (preview and preview[0] is not None and not preview[2].done()
-                and not getattr(preview[2],"_bees_prefix_rows",0)
+                and not getattr(preview[2],"_bees_observation_prefix",0)
                 and active is not None and not active.done()
                 and not trainer.update_buffer.num_experiences
                 and _poca_shared_critic_eligible(trainer)):
@@ -14732,7 +14756,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             parts,actions,prepared_future = plan
             observations = getattr(frozen_buffer,"_bees_observation_chunks",None)
             actual_actions = getattr(frozen_buffer,"_bees_action_chunks",None)
-            if (parts is not None and not getattr(prepared_future,"_bees_prefix_rows",0)
+            if (parts is not None and not getattr(prepared_future,"_bees_observation_prefix",0)
                     and isinstance(frozen_buffer,_PocaPreparedUpdateBuffer)
                     and frozen_buffer._stock is None
                     and observations is not None and observations.rows==frozen_experiences
@@ -14828,7 +14852,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and trainer._bees_poca_staged_experiences >=
                     int(trainer.hyperparameters.buffer_size)+POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
                 and (preview is False or (preview and preview[0] is not None
-                     and not getattr(preview[2],"_bees_prefix_rows",0))
+                     and not getattr(preview[2],"_bees_observation_prefix",0))
                      or not critic_work)):
             # Completion of the shared numerical batch unlocks critic
             # planning, even when collection has filled the ready window.
@@ -15267,9 +15291,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # Only a split-device update uses row work to choose placement.
             # Single-device packed minibatches still need presence metadata,
             # but never consume a whole-buffer placement cost estimate.
-            if requested_secondary_share:
+            if (requested_secondary_share and tensor_cache is not None
+                    and "row_work" not in tensor_cache):
                 _poca_estimate_row_work(tensor_cache)
             _poca_compact_frozen_observations(tensor_cache)
+            if (not requested_secondary_share and tensor_cache is not None
+                    and "_bees_team_groups" not in tensor_cache):
+                tensor_cache["_bees_team_groups"] = _poca_minibatch_team_groups(tensor_cache)
         cpu_preparation_seconds = time.perf_counter() - update_started
         wait_started = time.perf_counter()
         with learner_gpu_priority():
@@ -15679,9 +15707,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             and torch.cuda.current_device() == 0
             and _poca_dual_options_compatible()
         )
-        team_groups = (_poca_minibatch_team_groups(tensor_cache)
-                       if packed_lookahead and self.policy.sequence_length==1
-                       and not dual_enabled else None)
+        team_groups = None
+        if packed_lookahead and self.policy.sequence_length==1 and not dual_enabled:
+            if "_bees_team_groups" in tensor_cache:
+                team_groups = tensor_cache.pop("_bees_team_groups")
+            else:
+                # Placement may have changed after the CPU preparation.
+                team_groups = _poca_minibatch_team_groups(tensor_cache)
+        elif tensor_cache is not None:
+            tensor_cache.pop("_bees_team_groups",None)
         cpu_preparer = (
             _PocaCpuMinibatchPreparer(tensor_cache)
             if tensor_cache is not None and not dual_enabled and not packed_lookahead
