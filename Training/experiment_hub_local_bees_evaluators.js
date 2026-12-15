@@ -9,6 +9,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {execFile}=require('node:child_process');
 const {promisify}=require('node:util');
+const {Worker,isMainThread,parentPort,workerData}=require('node:worker_threads');
 const exec=promisify(execFile);
 const {SUITES,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
 const {fileHash}=require('./experiment_hub_bees_immutable_runtime');
@@ -193,6 +194,25 @@ function frozenJob(o,target,job) {
         ?cases*Math.min(16,frozen.evaluation_matches):Math.min(8,cases);
     return {input,root,runtime,worker,script,image:record.image_id,cases:groups};
 }
+// Frozen byte identity checks can read the entire Unity player. Run them on
+// a worker so the coordinator keeps serving heartbeats and administrator HTTP.
+function verifyFrozenJob(o,target,job) {
+    const owner={id:job.id,dispatch_id:job.dispatch_id,lease_id:job.lease_id,
+        frozen_parameters:job.frozen_parameters};
+    return new Promise((resolve,reject)=>{
+        const worker=new Worker(__filename,{workerData:{verify:true,o,target,job:owner}});
+        let received=false;
+        worker.once('message',result=>{
+            received=true;
+            if(result.error)reject(Error(result.error));
+            else resolve(result.value);
+        });
+        worker.once('error',reject);
+        worker.once('exit',code=>{
+            if(!received)reject(Error('Bees evaluator verification exited without a result (status '+code+').'));
+        });
+    });
+}
 async function launch(hub,o,lease,job) {
     const flags=['create','--name='+name(lease),'--label=bees.hub.evaluator.lease='+lease.id,
         '--label=bees.hub.evaluator.job='+lease.evaluator_job_id,
@@ -257,14 +277,13 @@ async function reconcile(hub,machine) {
         const root=path.join(o.artifacts,job.id);
         if(!fs.existsSync(path.join(root,'job.json')))continue;
         try {
-            if(['finished','stopped','failed'].includes(job.status)&&
-                !hasDurableWork(o,job.id))continue;
+            if(!hasDurableWork(o,job.id))continue;
             const blocked=hub.beesEvaluationBlock(machine,job.id);
             if(blocked) {
                 note(job.id,blocked);
                 continue;
             }
-            const frozen=frozenJob(o,target,job);
+            const frozen=await verifyFrozenJob(o,target,job);
             if(!frozen)continue;
             const lease=hub.reserveBeesEvaluator(machine,job.id,suite,frozen.cases,frozen.image,true);
             if(!lease) {
@@ -345,5 +364,13 @@ async function inventory(machine,jobs,leases) {
         }
     }
     return result;
+}
+// Only the coordinator launches this bounded trusted verification worker.
+if(!isMainThread&&workerData?.verify===true) {
+    try {
+        parentPort.postMessage({value:frozenJob(workerData.o,workerData.target,workerData.job)});
+    }catch(error) {
+        parentPort.postMessage({error:String(error.message||error)});
+    }
 }
 module.exports={reconcile,inventory,queuedJobIds};
