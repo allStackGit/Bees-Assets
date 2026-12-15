@@ -8689,16 +8689,23 @@ def install_inactive_continuous_action_masking(
 
             action_mask_key = BufferKey.ACTION_MASK
             discrete_action_key = BufferKey.DISCRETE_ACTION
-        action_masks = ModelUtils.list_to_tensor(batch[action_mask_key])
+        if isinstance(batch, NativePocaBuffer):
+            from bees_native_poca_optimizer import native_poca_tensor
+
+            device = next(optimizer.policy.actor.parameters()).device
+            tensorize = lambda field, dtype=None: native_poca_tensor(
+                field, device=device, dtype=dtype,
+            )
+        else:
+            tensorize = ModelUtils.list_to_tensor
+        action_masks = tensorize(batch[action_mask_key])
         movement_activity = _bees_movement_activity(
             optimizer.policy,
             batch,
         )
         if movement_activity is not None:
             movement_activity = action_masks.new_tensor(movement_activity)
-        discrete_actions = ModelUtils.list_to_tensor(
-            batch[discrete_action_key]
-        )
+        discrete_actions = tensorize(batch[discrete_action_key])
         if communication_activity is not None:
             communication_activity = action_masks.new_tensor(
                 communication_activity
@@ -8924,6 +8931,7 @@ def install_inactive_continuous_action_masking(
         native_buffer = isinstance(batch, NativePocaBuffer)
         if native_buffer:
             from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+            from bees_native_poca_optimizer import native_poca_tensor
 
             action_mask_key = FieldKey.ACTION_MASK
             memory_key = FieldKey.MEMORY
@@ -8934,6 +8942,10 @@ def install_inactive_continuous_action_masking(
             value_prefix = NativePocaRewardKeyPrefix.VALUE_ESTIMATES
             returns_prefix = NativePocaRewardKeyPrefix.RETURNS
             baselines_prefix = NativePocaRewardKeyPrefix.BASELINES
+            tensor_device = next(self.policy.actor.parameters()).device
+            tensorize = lambda field, dtype=None: native_poca_tensor(
+                field, device=tensor_device, dtype=dtype,
+            )
         else:
             from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
 
@@ -8945,6 +8957,7 @@ def install_inactive_continuous_action_masking(
             baseline_memory_key = BufferKey.BASELINE_MEMORY
             loss_mask_key = BufferKey.MASKS
             advantages_key = BufferKey.ADVANTAGES
+            tensorize = ModelUtils.list_to_tensor
 
         cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
         actor_update = bool(
@@ -8971,15 +8984,9 @@ def install_inactive_continuous_action_masking(
                     value_key = RewardSignalUtil.value_estimates_key(name)
                     returns_key = RewardSignalUtil.returns_key(name)
                     baseline_key = RewardSignalUtil.baseline_estimates_key(name)
-                old_values[name] = ModelUtils.list_to_tensor(
-                    batch[value_key]
-                )
-                returns[name] = ModelUtils.list_to_tensor(
-                    batch[returns_key]
-                )
-                old_baseline_values[name] = ModelUtils.list_to_tensor(
-                    batch[baseline_key]
-                )
+                old_values[name] = tensorize(batch[value_key])
+                returns[name] = tensorize(batch[returns_key])
+                old_baseline_values[name] = tensorize(batch[baseline_key])
         else:
             returns = cached["returns"]
             old_values = cached["old_values"]
@@ -8993,7 +9000,7 @@ def install_inactive_continuous_action_masking(
                 batch.observation_fields(n_obs) if native_buffer else
                 ObsUtil.from_buffer(batch, n_obs)
             )
-            current_obs = [ModelUtils.list_to_tensor(obs) for obs in current_obs]
+            current_obs = [tensorize(obs) for obs in current_obs]
         else:
             current_obs = cached["current_obs"]
         _poca_record_timing("current_obs", time.perf_counter() - started)
@@ -9011,14 +9018,14 @@ def install_inactive_continuous_action_masking(
         started = time.perf_counter()
         if cached is None:
             groupmate_obs = [
-                [ModelUtils.list_to_tensor(obs) for obs in _groupmate_obs]
+                [tensorize(obs) for obs in _groupmate_obs]
                 for _groupmate_obs in groupmate_obs
             ]
         _poca_record_timing("group_obs_tensors", time.perf_counter() - started)
 
         started = time.perf_counter()
         act_masks = (
-            ModelUtils.list_to_tensor(batch[action_mask_key])
+            tensorize(batch[action_mask_key])
             if cached is None
             else cached["action_masks"]
         )
@@ -9059,7 +9066,7 @@ def install_inactive_continuous_action_masking(
         started = time.perf_counter()
         if cached is None:
             memories = [
-                ModelUtils.list_to_tensor(batch[memory_key][i])
+                tensorize(batch[memory_key][i])
                 for i in range(
                     0,
                     len(batch[memory_key]),
@@ -9069,7 +9076,7 @@ def install_inactive_continuous_action_masking(
             if len(memories) > 0:
                 memories = torch.stack(memories).unsqueeze(0)
             value_memories = [
-                ModelUtils.list_to_tensor(batch[critic_memory_key][i])
+                tensorize(batch[critic_memory_key][i])
                 for i in range(
                     0,
                     len(batch[critic_memory_key]),
@@ -9077,7 +9084,7 @@ def install_inactive_continuous_action_masking(
                 )
             ]
             baseline_memories = [
-                ModelUtils.list_to_tensor(batch[baseline_memory_key][i])
+                tensorize(batch[baseline_memory_key][i])
                 for i in range(
                     0,
                     len(batch[baseline_memory_key]),
@@ -9107,13 +9114,10 @@ def install_inactive_continuous_action_masking(
                 )
 
                 old_log_probs = ActionLogProbs.from_buffer(batch).flatten()
-            loss_masks = ModelUtils.list_to_tensor(
-                batch[loss_mask_key],
-                dtype=torch.bool,
+            loss_masks = tensorize(
+                batch[loss_mask_key], dtype=torch.bool,
             )
-            advantages = ModelUtils.list_to_tensor(
-                batch[advantages_key]
-            )
+            advantages = tensorize(batch[advantages_key])
         else:
             old_log_probs = cached["old_log_probs"]
             loss_masks = cached["loss_masks"]
@@ -9124,7 +9128,11 @@ def install_inactive_continuous_action_masking(
         )
 
         started = time.perf_counter()
-        ModelUtils.update_learning_rate(self.optimizer, decay_lr)
+        if native_buffer:
+            for parameter_group in self.optimizer.param_groups:
+                parameter_group["lr"] = decay_lr
+        else:
+            ModelUtils.update_learning_rate(self.optimizer, decay_lr)
         _poca_record_timing(
             "learning_rate",
             time.perf_counter() - started,

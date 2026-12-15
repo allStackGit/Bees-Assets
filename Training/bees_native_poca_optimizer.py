@@ -136,6 +136,20 @@ def native_poca_log_probs_from_buffer(buffer):
     return NativePocaActionLogProbs(continuous, discrete)
 
 
+def native_poca_tensor(values, *, device, dtype=None):
+    """Materialize a native numeric field without the trainer tensor adapter."""
+    import numpy as np
+    import torch
+
+    numeric_view = getattr(values, "_numeric_array_view", None)
+    array = numeric_view() if callable(numeric_view) else None
+    if array is None:
+        array = np.asarray(values)
+    if dtype is None:
+        dtype = torch.float32
+    return torch.as_tensor(array, dtype=dtype, device=device)
+
+
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 
