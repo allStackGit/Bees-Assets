@@ -183,6 +183,13 @@ def _select_poca_update_tensor_cache(
     )
     if (cache.get("native_buffer", False) and
             device.type == "cuda" and index_tensor.device.type == "cpu"):
+        if pinned_staging is None and not non_blocking:
+            # Synchronous selections can reuse pinned allocations across all
+            # minibatches in this update. Each copy has completed on return.
+            pinned_staging = cache.get("_small_pinned_staging")
+            if pinned_staging is None:
+                pinned_staging = cache["_small_pinned_staging"] = _PocaPinnedStaging()
+            pinned_staging.begin()
         group_count = min(
             max_groupmates,
             max(len(cache["group_continuous"]), len(cache["group_discrete"])),
