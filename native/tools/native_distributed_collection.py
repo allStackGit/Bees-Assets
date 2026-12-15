@@ -829,62 +829,103 @@ def verify_bundle(path, job, orders):
 
 def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
                          archive_inbox=None, check_unfinished=None):
+    """Verify delivered bundles concurrently and return them in issued order."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from transfer_policy_bundle import verify_bundle_files, import_bundle_archive
+
     if not inbox.is_dir():
         raise ValueError(f"collector inbox must be an existing directory: {inbox}")
-    from transfer_policy_bundle import verify_bundle_files
-    if archive_inbox is not None:
-        if not archive_inbox.is_dir():
-            raise ValueError(f"collector archive inbox must already exist: {archive_inbox}")
-        # Import uses this module's existing receipt validation and publishes
-        # into the ordinary inbox only after all capture bytes are verified.
-        from transfer_policy_bundle import import_bundle_archive
+    if archive_inbox is not None and not archive_inbox.is_dir():
+        raise ValueError(f"collector archive inbox must already exist: {archive_inbox}")
+
+    jobs = orders["jobs"]
+    ids = set()
+    directories = set()
+    for job in jobs:
+        job_id, name = job["id"], job["bundle_directory"]
+        if (not isinstance(job_id, str) or not COLLECTOR_ID.fullmatch(job_id) or
+                not isinstance(name, str) or
+                re.fullmatch(r"[A-Za-z0-9_-]{1,96}", name) is None):
+            raise ValueError("invalid collector identity in issued order")
+        if job_id in ids or name in directories:
+            raise ValueError("duplicate collector identity in issued orders")
+        ids.add(job_id)
+        directories.add(name)
+    if not jobs:
+        return []
+
+    def verify_delivery(job):
+        name = job["bundle_directory"]
+        receipt = inbox / name / "rollout-bundle.json"
+        imported = None
+        if not receipt.is_file():
+            archive = archive_inbox / (name + ".tar")
+            imported = import_bundle_archive(archive, job, orders, inbox)
+        verified = verify_bundle(receipt, job, orders)
+        verify_bundle_files(receipt, expected_receipt_sha256=verified["sha256"])
+        return verified, imported, receipt
+
     started = time.monotonic()
     results = {}
-    while len(results) < len(orders["jobs"]):
-        for job in orders["jobs"]:
-            if job["id"] in results:
-                continue
-            receipt = inbox / job["bundle_directory"] / "rollout-bundle.json"
-            if not receipt.is_file() and archive_inbox is not None:
+    pending = {}
+    submitted = set()
+    next_hub_check = 0.0
+    workers = min(4, len(jobs))
+    # Keep both active verification and queued work bounded. Large captures
+    # are hashed as streams by verify_bundle_files; no bundle is loaded here.
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bees-bundle-verify") as pool:
+        while len(results) < len(jobs):
+            for job in jobs:
+                job_id = job["id"]
+                if job_id in submitted or len(pending) >= workers:
+                    continue
                 name = job["bundle_directory"]
-                if not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,96}", name) is None:
-                    raise ValueError("invalid collector bundle directory in issued order")
-                # Upload as *.tar.pending and rename to *.tar after transfer.
-                # An interrupted upload is never mistaken for a completed
-                # collector bundle and never becomes an optimizer input.
-                archive = archive_inbox / (name + ".tar")
-                if archive.is_file():
-                    imported = import_bundle_archive(archive, job, orders, inbox)
-                    if progress is not None:
-                        progress("native_distributed_collector_archive_imported", {
-                            "collector_id": job["id"], **imported,
-                        })
-            if receipt.is_file():
-                verified = verify_bundle(receipt, job, orders)
-                verify_bundle_files(
-                    receipt, expected_receipt_sha256=verified["sha256"],
+                receipt_exists = (inbox / name / "rollout-bundle.json").is_file()
+                archive_exists = (
+                    archive_inbox is not None and (archive_inbox / (name + ".tar")).is_file()
                 )
-                results[job["id"]] = verified
+                if not receipt_exists and not archive_exists:
+                    continue
+                submitted.add(job_id)
+                pending[pool.submit(verify_delivery, job)] = job_id
+
+            # Only missing deliveries belong to the Hub barrier. Verification
+            # can continue after the delivery deadline without reclassifying
+            # a received collector as unfinished.
+            missing = []
+            for job in jobs:
+                if job["id"] in submitted:
+                    continue
+                name = job["bundle_directory"]
+                if ((inbox / name / "rollout-bundle.json").is_file() or
+                        archive_inbox is not None and (archive_inbox / (name + ".tar")).is_file()):
+                    continue
+                missing.append(job["id"])
+            if missing and check_unfinished is not None and time.monotonic() >= next_hub_check:
+                check_unfinished(tuple(missing))
+                next_hub_check = time.monotonic() + 1.0
+            if missing and timeout_seconds > 0 and time.monotonic() - started >= timeout_seconds:
+                raise TimeoutError(f"distributed native collectors have not delivered: {missing}")
+
+            if not pending:
+                time.sleep(1.0)
+                continue
+            done, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+            for future in done:
+                job_id = pending.pop(future)
+                verified, imported, receipt = future.result()
+                results[job_id] = verified
                 if progress is not None:
+                    if imported is not None:
+                        progress("native_distributed_collector_archive_imported", {
+                            "collector_id": job_id, **imported,
+                        })
                     progress("native_distributed_collector_received", {
-                        "collector_id": job["id"], "receipt": str(receipt),
-                        "world_steps": results[job["id"]]["metrics"]["successful_world_steps"],
+                        "collector_id": job_id, "receipt": str(receipt),
+                        "world_steps": verified["metrics"]["successful_world_steps"],
                     })
-        if len(results) == len(orders["jobs"]):
-            break
-        # The Hub-aware learner can inspect already-recorded native job
-        # outcomes here. This is the existing collector barrier, not a
-        # separate polling owner or source of simulation truth. It runs only
-        # for collector IDs whose verified rollout is still missing.
-        if check_unfinished is not None:
-            check_unfinished(tuple(
-                job["id"] for job in orders["jobs"] if job["id"] not in results
-            ))
-        if timeout_seconds > 0 and time.monotonic() - started >= timeout_seconds:
-            missing = [job["id"] for job in orders["jobs"] if job["id"] not in results]
-            raise TimeoutError(f"distributed native collectors have not delivered: {missing}")
-        time.sleep(1.0)
-    return [results[job["id"]] for job in orders["jobs"]]
+
+    return [results[job["id"]] for job in jobs]
 
 
 def aggregate_collection_metrics(bundles):
