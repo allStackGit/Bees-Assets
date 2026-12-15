@@ -1747,7 +1747,7 @@ def main() -> None:
     parser.add_argument("--resume-rollout", action="store_true",
                         help="continue the exact previously allocated distributed collector shard")
     parser.add_argument("--resume-optimizer", action="store_true",
-                        help="finalize an already committed distributed optimizer rank without rerunning gradients")
+                        help="finalize committed optimizer outputs without rerunning gradients")
     parser.add_argument("--bundle-inbox", type=Path,
                         help="also deliver the collected bundle to an existing shared inbox")
     parser.add_argument("--collection-id",
@@ -1775,10 +1775,8 @@ def main() -> None:
         parser.error("pinned optimizer finalizer requires a valid recovery identity")
     if args.resume_rollout and (not args.collect_only or args.collection_id is None):
         parser.error("--resume-rollout requires one pinned distributed collection")
-    if args.resume_optimizer and (
-            args.collect_only or args.resume_rollout or
-            args.learner_nodes * args.learner_gpus < 2):
-        parser.error("--resume-optimizer requires a distributed optimizer with completed rank outputs")
+    if args.resume_optimizer and (args.collect_only or args.resume_rollout):
+        parser.error("--resume-optimizer requires completed optimizer outputs")
     if args.collection_id is not None and (
         len(args.collection_id) != 64 or any(
             char not in "0123456789abcdef" for char in args.collection_id

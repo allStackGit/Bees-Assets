@@ -2834,9 +2834,10 @@ def main():
                 raise ValueError(f"round {index} exhausted its attempt numbers")
             directory = root / f"round-{index:05d}-attempt-{attempt:03d}"
             finish_optimizer = bool(
-                args.resume and args.learner_gpus > 1 and
+                args.resume and
                 (directory / "optimizer-attempt.json").is_file() and
-                (directory / "learner" / "metrics.json").is_file()
+                all((directory / "learner" / name).is_file() for name in
+                    ("metrics.json", "checkpoint.pt", "manifest.json"))
             )
             log = root / (directory.name + ".log")
             seed_offset = args.seed_offset_start + (index - 1) * args.seed_offset_stride
