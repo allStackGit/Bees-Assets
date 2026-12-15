@@ -528,7 +528,9 @@ def validate_native_poca_trajectory_estimates(
     reward_signals, trajectory_length,
     value_estimates, baseline_estimates, value_next,
 ):
-    """Reject incomplete critic output before trajectory fields are mutated."""
+    """Reject incomplete or non-finite critic output before mutating a trajectory."""
+    import numpy as np
+
     expected = set(reward_signals)
     for label, estimates in (
         ("values", value_estimates),
@@ -544,6 +546,30 @@ def validate_native_poca_trajectory_estimates(
                 len(baseline_estimates[name]) != trajectory_length):
             raise ValueError(
                 f"native POCA critic rows do not match trajectory length for {name!r}"
+            )
+        for label, estimates in (
+            ("values", value_estimates[name]),
+            ("baselines", baseline_estimates[name]),
+        ):
+            try:
+                rows = np.asarray(estimates, dtype=np.float32)
+            except (TypeError, ValueError, OverflowError) as error:
+                raise ValueError(
+                    f"native POCA {label} are not numeric for {name!r}"
+                ) from error
+            if not np.isfinite(rows).all():
+                raise ValueError(
+                    f"native POCA {label} contain non-finite values for {name!r}"
+                )
+        try:
+            bootstrap = np.asarray(value_next[name], dtype=np.float32)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                f"native POCA bootstrap value is not numeric for {name!r}"
+            ) from error
+        if bootstrap.size != 1 or not np.isfinite(bootstrap).all():
+            raise ValueError(
+                f"native POCA bootstrap value must be one finite scalar for {name!r}"
             )
 
 
