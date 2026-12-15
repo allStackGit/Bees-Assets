@@ -378,7 +378,7 @@ def _is_bees_action_spec(action_spec) -> bool:
     return tuple(int(size) for size in action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES
 
 
-def _build_bees_continuous_activity_mask(action_spec, masks, reference):
+def _build_bees_continuous_activity_mask(action_spec, masks, reference, *, out=None):
     """Return 1 for continuous actions that physically exist for each agent sample.
 
     The first two continuous actions are movement. Each weapon slot reserves
@@ -394,7 +394,7 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
     if masks.shape[1] < sum(BEES_DISCRETE_BRANCHES):
         return None
 
-    activity = reference.new_ones(reference.shape)
+    activity = reference.new_ones(reference.shape) if out is None else out.fill_(1)
     fire_mask_end = BEES_WEAPON_SLOTS * 2
     weapon_activity = (
         masks[:, fire_mask_end + 1:2 * fire_mask_end:2] > 0.5
@@ -983,22 +983,24 @@ def _build_bees_policy_dimension_mask(
     movement_activity=None,
     discrete_actions=None,
     communication_activity=None,
+    *,
+    out=None,
 ):
-    """Build PPO loss weights that omit action dimensions with no physical effect."""
+    """Build PPO loss weights directly in their final numerical storage."""
 
     from mlagents.torch_utils import torch
 
-    if action_masks is None or not _is_bees_action_spec(action_spec):
+    if (action_masks is None or not _is_bees_action_spec(action_spec)
+            or action_masks.ndim!=2 or action_masks.shape[1]<sum(BEES_DISCRETE_BRANCHES)):
         return None
-    continuous_reference = torch.ones(
-        (action_masks.shape[0], action_spec.continuous_size),
-        dtype=action_masks.dtype,
-        device=action_masks.device,
-    )
+    shape = (action_masks.shape[0], action_spec.continuous_size+action_spec.discrete_size)
+    result = action_masks.new_empty(shape) if out is None else out
+    if (result.shape!=shape or result.dtype!=action_masks.dtype
+            or result.device!=action_masks.device):
+        raise ValueError("Policy dimension mask destination does not match its source.")
+    continuous = result[:,:action_spec.continuous_size]
     continuous_activity = _build_bees_continuous_activity_mask(
-        action_spec,
-        action_masks,
-        continuous_reference,
+        action_spec, action_masks, continuous, out=continuous,
     )
     if continuous_activity is None:
         return None
@@ -1032,11 +1034,7 @@ def _build_bees_policy_dimension_mask(
     # A masked fire branch has only "cease" available, so its selected log-probability
     # is effectively constant and has zero gradient. Exclude it from the loss denominator
     # as well; otherwise ships with fewer turrets receive systematically smaller updates.
-    discrete_activity = torch.ones(
-        (action_masks.shape[0], action_spec.discrete_size),
-        dtype=continuous_activity.dtype,
-        device=continuous_activity.device,
-    )
+    discrete_activity = result[:,action_spec.continuous_size:].fill_(1)
     fire_effective = None
     if (
         discrete_actions is not None
@@ -1074,7 +1072,7 @@ def _build_bees_policy_dimension_mask(
             dim=1,
         ) > 0.5
     ).to(discrete_activity.dtype)
-    return torch.cat((continuous_activity, discrete_activity), dim=1)
+    return result
 
 
 def _trust_region_policy_loss_with_dimension_mask(
@@ -2703,10 +2701,17 @@ def _poca_select_compact_group_actions(compact, ids, maximum, device, *, non_blo
     return gather("continuous"),gather("discrete")
 
 
+def _poca_group_action_views(packed):
+    """Vendor action objects are views of the same position-major matrices."""
+    from mlagents.trainers.torch_entities.agent_action import AgentAction
+    continuous,discrete = packed
+    return [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
+            for c,d in zip(continuous,discrete)]
+
+
 def _poca_shared_group_actions(fixed, indices, maximum, device):
     """Read the prepared PPO group-action table for a critic cohort."""
     from mlagents.torch_utils import torch
-    from mlagents.trainers.torch_entities.agent_action import AgentAction
 
     if not maximum:
         return [], []
@@ -2739,9 +2744,8 @@ def _poca_shared_group_actions(fixed, indices, maximum, device):
             return transfer_tensor(selected,device)
         continuous = gather(fixed["group_continuous"])
         discrete = gather(fixed["group_discrete"])
-    actions = [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
-               for c,d in zip(continuous,discrete)]
-    return actions,[continuous,discrete]
+    packed = (continuous,discrete)
+    return _poca_group_action_views(packed),packed
 
 
 def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=None,packed=None):
@@ -6128,14 +6132,16 @@ class _PocaStagedActionStorage:
                 BufferKey.DISCRETE_LOG_PROBS:log_probs[:,continuous:],
             }
             self.log_tensor = log_probs
+            self.dimension_tensor = empty((capacity,continuous+discrete),torch.float32)
             self.weight_tensor = weights
             self.tensors = tensors
             self.counts = np.empty(capacity,dtype=np.int32)
             self.weights = weights.numpy()
             self.columns = {key:tensor.numpy() for key,tensor in tensors.items()}
 
-    def write(self, records):
+    def write(self, records, action_spec):
         import numpy as np
+        from mlagents.torch_utils import torch
         from mlagents.trainers.buffer import BufferKey
         from bees_poca_compact_observations import complete_native_observation_cohorts
 
@@ -6156,6 +6162,7 @@ class _PocaStagedActionStorage:
                     arrays.append(column)
             np.concatenate(arrays,axis=0,out=destination[first:end],casting="no")
         cursor = first
+        movements = []
         for part in complete_native_observation_cohorts([part for _,_,part in records]):
             stop = cursor+part["rows"]
             count = part.get("_bees_group_counts")
@@ -6165,9 +6172,24 @@ class _PocaStagedActionStorage:
                 self.counts[cursor:stop] = np.count_nonzero(part["groups"]>=0,axis=1)
             else:
                 self.counts[cursor:stop] = 0
+            movement = part["movement"]
+            if movement.shape!=(stop-cursor,):
+                raise ValueError("Staged movement activity row count changed.")
+            movements.append(movement)
             cursor = stop
         if cursor!=end:
             raise RuntimeError("Staged numerical cohort row count changed.")
+        # The only temporary is the narrow movement vector for this closed
+        # cohort; avoid running the full mask calculation per trajectory.
+        movement = movements[0] if len(movements)==1 else np.concatenate(movements)
+        mask = _build_bees_policy_dimension_mask(
+            action_spec,self.tensors[BufferKey.ACTION_MASK][first:end],
+            movement_activity=torch.from_numpy(movement),
+            discrete_actions=self.tensors[BufferKey.DISCRETE_ACTION][first:end],
+            communication_activity=torch.from_numpy(self.counts[first:end]>0),
+            out=self.dimension_tensor[first:end])
+        if mask is None:
+            raise ValueError("Unsupported staged action dimension mask.")
         weights = self.weights[first:end]
         np.add(self.counts[first:end],1.0,out=weights,dtype=np.float32)
         np.reciprocal(weights,out=weights)
@@ -6183,7 +6205,7 @@ class _PocaStagedActionStorage:
             part["_bees_staged_actions"] = (self,offset)
 
 
-def _poca_write_staged_actions(records, reservations):
+def _poca_write_staged_actions(records, reservations, action_spec):
     if reservations is None:
         return
     storage = None
@@ -6192,7 +6214,7 @@ def _poca_write_staged_actions(records, reservations):
     def flush():
         if spans:
             try:
-                storage.write(spans)
+                storage.write(spans,action_spec)
             except (KeyError,TypeError,ValueError,MemoryError):
                 # Unsupported layouts retain the original numerical path.
                 pass
@@ -6528,11 +6550,12 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
     # These weights depend only on immutable experience, not the current
     # policy. Compute them once rather than launching the same mask
     # arithmetic in every shuffled minibatch and every PPO epoch.
-    dimension_mask = _build_bees_policy_dimension_mask(
-        policy.behavior_spec.action_spec, action_masks,
-        movement_activity=movement_tensor, discrete_actions=discrete_actions,
-        communication_activity=torch.from_numpy((groupmate_counts>0).astype(np.float32)),
-    )
+    dimension_mask = (action_span[0].dimension_tensor[action_span[1]]
+                      if action_span is not None and prepared is not None else
+                      _build_bees_policy_dimension_mask(
+                          policy.behavior_spec.action_spec, action_masks,
+                          movement_activity=movement_tensor, discrete_actions=discrete_actions,
+                          communication_activity=torch.from_numpy((groupmate_counts>0).astype(np.float32))))
     sample_weights = (action_span[0].weight_tensor[action_span[1]]
                       if action_span is not None else torch.from_numpy(
                           1.0/np.maximum(np.asarray(groupmate_counts,dtype=np.float32)+1.0,1.0)
@@ -8947,6 +8970,7 @@ def _select_poca_update_tensor_cache(
     )
 
     group_actions = []
+    packed_group_actions = None
     compact_actions = cache.get("compact_group_actions")
     if compact_actions is not None and max_groupmates:
         lookup = compact_actions["lookup"]
@@ -8954,13 +8978,11 @@ def _select_poca_update_tensor_cache(
         continuous,discrete = _poca_select_compact_group_actions(
             compact_actions,index_on(lookup.device),group_count,device,
             non_blocking=non_blocking)
-        group_actions = [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
-                         for c,d in zip(continuous,discrete)]
-        if dedup_plan is not None and not (cache["group_continuous"] or cache["group_discrete"]):
-            # The baseline consumes these exact immutable action targets.
-            # Preserve the original matrices instead of rebuilding them from
-            # their AgentAction branch views during every PPO minibatch.
-            dedup_plan["trajectory_action_tensors"] = (continuous, discrete)
+        group_actions = _poca_group_action_views((continuous,discrete))
+        if not (cache["group_continuous"] or cache["group_discrete"]):
+            packed_group_actions = (continuous,discrete)
+            if dedup_plan is not None:
+                dedup_plan["trajectory_action_tensors"] = packed_group_actions
     group_count = min(
         max_groupmates,
         max(
@@ -8999,6 +9021,8 @@ def _select_poca_update_tensor_cache(
         "observation_dedup": dedup_plan,
         "actions": actions,
         "groupmate_actions": group_actions,
+        # Deferred dual shards have not built their dedup plan yet.
+        "packed_group_actions": packed_group_actions if defer_observations else None,
         "action_masks": take(cache["action_masks"]),
         "loss_masks": take(cache["loss_masks"]),
         "advantages": take(cache["advantages"]),
@@ -10492,7 +10516,7 @@ def _poca_dual_device_forward(
             _POCA_GROUP_BATCH_STATE.dedup_plan = None
             _POCA_GROUP_BATCH_STATE.graph_plan = None
             try:
-                actor_plan = None
+                actor_plan = dedup = None
                 if forward_source is None:
                     focal = [move(t) for t in current_obs]
                     groups = [[move(t) for t in member] for member in groupmate_obs]
@@ -10509,8 +10533,20 @@ def _poca_dual_device_forward(
                         fixed,forward_source[1][start:end],len(groups),device)
                     if dedup is not None:
                         dedup["trajectory_action_tensors"] = packed_actions
+                elif (local_fixed is not None and local_fixed.get("packed_group_actions") is not None):
+                    packed_actions = tuple(t[:len(groups)] for t in local_fixed["packed_group_actions"])
+                    selected_actions = local_fixed["groupmate_actions"][:len(groups)]
+                    if dedup is not None:
+                        dedup["trajectory_action_tensors"] = packed_actions
                 elif local_fixed is not None:
                     selected_actions = local_fixed["groupmate_actions"][:len(groups)]
+                elif (actions is not None and cached is not None
+                      and cached.get("packed_group_actions") is not None):
+                    packed_actions = tuple(transfer_immutable_tensors(
+                        (t[:len(groups),start:end],device) for t in cached["packed_group_actions"]))
+                    selected_actions = _poca_group_action_views(packed_actions)
+                    if dedup is not None:
+                        dedup["trajectory_action_tensors"] = packed_actions
                 else:
                     selected_actions = (_poca_group_actions_from_arrays(
                         group_action_arrays,device=device,start=start,stop=end,maximum=len(groups))
@@ -10554,7 +10590,11 @@ def _poca_dual_device_forward(
                         if focal[0].shape[0]>=2048:
                             quantum *= 2
                         graph_dedup = _poca_graph_bucket_dedup(dedup, quantum,defer_device=device)
-                        graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum,defer_device=device))
+                        graph_actions = (None if graph_dedup is not None
+                                         and graph_dedup.get("trajectory_action_tensors") is not None
+                                         else args[4])
+                        graph_args = (*args[:4],graph_actions,
+                                      _poca_graph_bucket_packed_plan(args[5], quantum,defer_device=device))
                         live = _poca_place_graph_inputs({
                             "args": graph_args, "targets": targets,
                             "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
@@ -10572,7 +10612,13 @@ def _poca_dual_device_forward(
                             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
                             _POLICY_DIMENSION_MASK_STATE.mask = inputs["dimension_mask"]
                             try:
-                                return shard_loss(forward(inputs["args"]), inputs["targets"],
+                                graph_args = inputs["args"]
+                                graph_dedup = inputs["dedup_plan"]
+                                if graph_dedup is not None and graph_dedup.get("trajectory_action_tensors") is not None:
+                                    graph_args = (*graph_args[:4],
+                                                  _poca_group_action_views(graph_dedup["trajectory_action_tensors"]),
+                                                  graph_args[5])
+                                return shard_loss(forward(graph_args), inputs["targets"],
                                                   backward=backward)
                             finally:
                                 _POCA_GROUP_BATCH_STATE.graph_plan = None
@@ -11917,13 +11963,16 @@ def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None):
         unique = (_PocaGraphPaddedInput(unique,size)
                   if not unique.requires_grad and unique.device == defer_device else
                   torch.cat((unique,unique.new_zeros((size-count,*unique.shape[1:]))),dim=0))
-    return {
+    result = {
         "unique_obs": [unique],
         "current_inverse": dedup["current_inverse"],
         "packed_entity_plan": _poca_graph_bucket_packed_plan(
             dedup.get("packed_entity_plan"), quantum, batch_size=size, defer_device=defer_device
         ),
     }
+    if dedup.get("trajectory_action_tensors"):
+        result["trajectory_action_tensors"] = dedup["trajectory_action_tensors"]
+    return result
 
 
 def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, dedup=None,
@@ -12377,7 +12426,9 @@ def _poca_full_cuda_graph_update(
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
         "actions": actions,
-        "groupmate_actions": groupmate_actions,
+        "groupmate_actions": (None if dedup is not None
+                              and dedup.get("trajectory_action_tensors")
+                              else groupmate_actions),
         "act_masks": act_masks,
         "returns": returns,
         "old_values": old_values,
@@ -12545,14 +12596,17 @@ def _poca_full_cuda_graph_update(
             memories=[],
             sequence_length=poca_optimizer.policy.sequence_length,
         )
-        if _poca_shared_duel_value(poca_optimizer.critic, static["groupmate_obs"], static["groupmate_actions"]):
+        group_actions = static["groupmate_actions"]
+        if static["dedup_plan"] is not None and static["dedup_plan"].get("trajectory_action_tensors") is not None:
+            group_actions = _poca_group_action_views(static["dedup_plan"]["trajectory_action_tensors"])
+        if _poca_shared_duel_value(poca_optimizer.critic, static["groupmate_obs"], group_actions):
             baselines = values
         else:
             baselines, _ = poca_optimizer.critic.baseline(
                 static["current_obs"],
                 (
                     static["groupmate_obs"],
-                    static["groupmate_actions"],
+                    group_actions,
                 ),
                 memories=[],
                 sequence_length=poca_optimizer.policy.sequence_length,
@@ -13495,10 +13549,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # baseline projection; never restack their branch views.
             original = (dedup_plan.get("trajectory_action_tensors")
                         if dedup_plan is not None else None)
-            if (graph_plan is None
-                    and tuple(self.action_spec.discrete_branches)==BEES_DISCRETE_BRANCHES
+            if (tuple(self.action_spec.discrete_branches)==BEES_DISCRETE_BRANCHES
                     and original and len(original)==2
-                    and all(t is not None and t.ndim==3 and t.is_contiguous()
+                    and all(t is not None and t.ndim==3
                             and not t.requires_grad
                             and t.device==reference_members[0][0].device
                             and t.shape[:2]==(len(obs),batch_size) for t in original)
@@ -14769,7 +14822,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     buffer._bees_prepared_mc = ({"extrinsic":rewards},
                                                 {"extrinsic":reverse[::-1]},totals)
             records.append((trajectory, buffer))
-        _poca_write_staged_actions(records,action_reservations)
+        _poca_write_staged_actions(records,action_reservations,policy.behavior_spec.action_spec)
         return records
 
     def _reserve_poca_staged_actions(trainer, trajectories, available):
@@ -14779,7 +14832,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         horizon = max(1,int(getattr(trainer.trainer_settings,"time_horizon",1)))
         capacity = target+horizon
         row_bytes = (BEES_CONTINUOUS_ACTIONS*8 + len(BEES_DISCRETE_BRANCHES)*12
-                     + sum(BEES_DISCRETE_BRANCHES)*4 + 9)
+                     + sum(BEES_DISCRETE_BRANCHES)*4 + 9
+                     + (BEES_CONTINUOUS_ACTIONS+len(BEES_DISCRETE_BRANCHES))*4)
         if (available is None or capacity*row_bytes>256*1024**2
                 or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+1024**3):
             trainer._bees_staged_action_storage = None
