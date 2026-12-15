@@ -830,8 +830,14 @@ def native_poca_batched_lambda_returns(rewards, values, lengths, bootstrap, gamm
             last = value_rows[:, step + 1].astype(prediction_dtype, copy=False) * prediction
             output_rows[:, step] = first + reward_rows[:, step] + last
         return returns
-    for step in range(int(lengths.max()) - 2, -1, -1):
-        rows = starts[lengths > step + 1] + step
+    # As the recurrence moves backwards, only trajectories longer than
+    # step + 1 participate. Sort once instead of scanning the complete
+    # length vector at every step, especially for mixed short and long runs.
+    length_order = np.argsort(lengths, kind="stable")
+    sorted_lengths = lengths[length_order]
+    for step in range(int(sorted_lengths[-1]) - 2, -1, -1):
+        first_active = np.searchsorted(sorted_lengths, step + 2)
+        rows = starts[length_order[first_active:]] + step
         following = rows + 1
         first = returns[following].astype(carry_dtype, copy=False) * carry
         last = values[following].astype(prediction_dtype, copy=False) * prediction
