@@ -1129,12 +1129,17 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         return int(self.offsets[-1])*(BLOCK*4+2)+BLOCK*4+self.offsets.nbytes
 
     def subset(self, ids, device=None, *, pin=False, keep_metadata=False):
-        ids = np.asarray(ids,dtype=np.int64)
+        whole_pool = ids is None
         target = torch.device("cpu") if device is None else torch.device(device)
-        counts = self.offsets[ids+1]-self.offsets[ids]
-        offsets = np.empty(len(ids)+1,dtype=np.int64)
-        offsets[0] = 0
-        np.cumsum(counts,out=offsets[1:])
+        if whole_pool:
+            ids = np.arange(len(self),dtype=np.int64)
+            offsets = self.offsets
+        else:
+            ids = np.asarray(ids,dtype=np.int64)
+            counts = self.offsets[ids+1]-self.offsets[ids]
+            offsets = np.empty(len(ids)+1,dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(counts,out=offsets[1:])
         positions = np.empty(int(offsets[-1]),dtype=np.uint16)
         values = torch.empty((len(positions)+1,BLOCK),dtype=torch.float32,
                              device=target,pin_memory=pin and target.type=="cpu")
@@ -1228,9 +1233,9 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         result = CompactObservationPool(self.width,offsets,positions,values)
         if keep_metadata:
             if self.weapon_index is not None:
-                result.weapon_index = self.weapon_index.subset(ids)
+                result.weapon_index = self.weapon_index if whole_pool else self.weapon_index.subset(ids)
             if self.feature_counts is not None:
-                result.feature_counts = self.feature_counts[ids]
+                result.feature_counts = self.feature_counts if whole_pool else self.feature_counts[ids]
             result._prepare_resident_index()
         return result
 
@@ -1295,8 +1300,7 @@ class SegmentedCompactObservationPool(CompactObservationPool):
     def to(self, device):
         if torch.device(device)==self.device:
             return self
-        return self.subset(np.arange(len(self),dtype=np.int64),device,
-                           keep_metadata=True)
+        return self.subset(None,device,keep_metadata=True)
 
     def encoder_features(self, plan, device, ids=None):
         if ids is None:
