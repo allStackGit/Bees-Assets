@@ -4595,14 +4595,19 @@ fn fish_tank_environment_setup(seed: u64) -> FreeplaySetup {
     }
 }
 
+// Native defaults captured from the Hivemind Training scene. Keep the
+// compiled workspace independent of Unity scene files in release packages.
+const FISH_TANK_RANDOM_SQUADS: bool = true;
+const FISH_TANK_MIN_SQUADS: usize = 4;
+const FISH_TANK_MAX_SQUADS: usize = 16;
+const FISH_TANK_INITIAL_DELAY_SECONDS: i32 = 1;
+
 fn fish_tank_squad_count_range() -> io::Result<(usize, usize)> {
-    if fish_tank_scene_integer_property("UseFullyRandomSquads")? != 1 {
+    if !FISH_TANK_RANDOM_SQUADS {
         return Err(invalid("Fish Tank source scene does not enable random squads"));
     }
-    let minimum = usize::try_from(fish_tank_scene_integer_property("GeneratedSquadCountMinimum")?)
-        .map_err(|_| invalid("invalid Hivemind Training squad minimum"))?;
-    let maximum = usize::try_from(fish_tank_scene_integer_property("GeneratedSquadCountOverride")?)
-        .map_err(|_| invalid("invalid Hivemind Training squad maximum"))?;
+    let minimum = FISH_TANK_MIN_SQUADS;
+    let maximum = FISH_TANK_MAX_SQUADS;
     if minimum == 0 || maximum < minimum || maximum > 16 {
         return Err(invalid("invalid Fish Tank squad count range"));
     }
@@ -4610,17 +4615,9 @@ fn fish_tank_squad_count_range() -> io::Result<(usize, usize)> {
 }
 
 fn fish_tank_initial_command_delay() -> io::Result<i32> {
-    let delay = fish_tank_scene_integer_property("InitialCommandDelay")?;
+    let delay = FISH_TANK_INITIAL_DELAY_SECONDS;
     if delay < 0 { return Err(invalid("invalid Fish Tank HiveMind delay")); }
     Ok(delay)
-}
-
-fn fish_tank_scene_integer_property(property: &str) -> io::Result<i32> {
-    let scene = include_str!("../../../../Scenes/Hivemind Training.unity");
-    let marker = format!("propertyPath: {property}\n      value: ");
-    scene.split_once(&marker).and_then(|(_, tail)| tail.lines().next())
-        .ok_or_else(|| invalid("Hivemind Training scene is missing a required setting"))?
-        .parse().map_err(|_| invalid("invalid Hivemind Training setting"))
 }
 
 fn prepare_generated_freeplay_run(
