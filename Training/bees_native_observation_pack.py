@@ -781,6 +781,39 @@ int retain_packed_action_cohort(const uintptr_t *jobs,int64_t job_count,
 
 /* Build a focal-first group lookup directly, preserving the last focal
  * identity and first occurrence of each extra. No repeated owner/slot arrays. */
+/* Intern dense wire identities in FIFO order. Every focal sample remains
+ * distinct; group references resolve to the first focal or first extra. */
+int64_t dense_wire_union(const int64_t *ids, int64_t total,
+                         const int64_t *ends, const int64_t *focal_counts,
+                         const int64_t *focal_starts, int64_t parts,
+                         int64_t base, int64_t span, int64_t size,
+                         int64_t *map, int64_t *resolved, int64_t *extras) {
+    if (span<=0 || parts<=0 || total<=0 || size<0 || ends[0]!=0 ||
+        ends[parts]!=total) return -1;
+    for (int64_t i=0;i<span;++i) map[i]=-1;
+    for (int64_t i=0;i<total;++i)
+        if (ids[i]<base || ids[i]-base>=span) return -1;
+    for (int64_t p=0;p<parts;++p) {
+        int64_t lo=ends[p], hi=ends[p+1], n=focal_counts[p], start=focal_starts[p];
+        if (lo<0 || hi<lo || hi>total || n<0 || n>hi-lo ||
+            start<0 || start>size || n>size-start) return -1;
+        for (int64_t j=0;j<n;++j) {
+            int64_t k=ids[lo+j]-base, row=start+j;
+            if (map[k]<0 || row<map[k]) map[k]=row;
+        }
+    }
+    int64_t count=0;
+    for (int64_t i=0;i<total;++i) {
+        int64_t k=ids[i]-base;
+        if (map[k]<0) {
+            map[k]=size+count;
+            extras[count++]=i;
+        }
+        resolved[i]=map[k];
+    }
+    return count;
+}
+
 int64_t group_observation_plan(const int32_t *focal,int64_t count,
         const int32_t *groups,int64_t total,const int32_t *lengths,
         int64_t maximum,int32_t *mapping,int64_t domain,
@@ -967,6 +1000,10 @@ def _library():
         native.group_observation_plan.argtypes=[_PTR,_I64,_PTR,_I64,_PTR,
                                                 _I64,_PTR,_I64,_PTR,_PTR]
         native.group_observation_plan.restype=_I64
+        if hasattr(native,"dense_wire_union"):
+            native.dense_wire_union.argtypes=[_PTR,_I64,_PTR,_PTR,_PTR,_I64,
+                                              _I64,_I64,_I64,_PTR,_PTR,_PTR]
+            native.dense_wire_union.restype=_I64
         native.compact_focal_moments.argtypes=[_PTR,_PTR,_PTR,_PTR,_I64,
                                              _PTR,_PTR,_I64,_I64,_PTR,_PTR]
         native.compact_focal_moments.restype=_INT
@@ -1374,6 +1411,29 @@ def retain_packed_action_cohort(jobs,addresses,rows,capacity):
     return bool(native is not None and hasattr(native,"retain_packed_action_cohort")
                 and native.retain_packed_action_cohort(jobs.ctypes.data,len(jobs),
                     addresses.ctypes.data,rows.ctypes.data,count,capacity))
+
+
+def dense_wire_union(identities, ends, focal_counts, focal_starts, base, span, size):
+    """Resolve the bounded direct-domain union in one GIL-free call."""
+    native = _library()
+    if native is None or not hasattr(native,"dense_wire_union"):
+        return None
+    arrays = (identities, ends, focal_counts, focal_starts)
+    if (not all(isinstance(a,np.ndarray) and a.dtype==np.int64 and a.ndim==1
+                and a.flags.c_contiguous and a.flags.aligned for a in arrays)
+            or len(ends)!=len(focal_counts)+1 or len(focal_counts)!=len(focal_starts)
+            or not 0<span<=2*1024**2 or base<0 or size<0):
+        return None
+    mapping = np.empty(span,dtype=np.int64)
+    resolved = np.empty(len(identities),dtype=np.int64)
+    extras = np.empty(len(identities),dtype=np.int64)
+    count = native.dense_wire_union(identities.ctypes.data,len(identities),
+                ends.ctypes.data,focal_counts.ctypes.data,focal_starts.ctypes.data,
+                len(focal_counts),base,span,size,mapping.ctypes.data,
+                resolved.ctypes.data,extras.ctypes.data)
+    if count<0:
+        return None
+    return resolved,extras[:count]
 
 
 def group_observation_plan(focal_ids,group_ids,lengths,domain,maximum,empty):
