@@ -19086,21 +19086,17 @@ fn run_battle(
         // A bounded wait ending is not an acknowledgement. All remaining
         // original hashes stay in the checkpoint for a later connection.
         if failed_window.is_none() && cleanup_errors.is_empty() && !socket_flush_timed_out {
-            match network.worker.request_close() {
-                Ok(()) => {
-                    while !network.worker.closed() && std::time::Instant::now() < deadline {
-                        if let Err(error) = network.poll(&mut host, None) {
-                            cleanup_errors.push(format!("HiveMind socket close: {error}"));
-                            break;
-                        }
-                        if !network.worker.closed() {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                    }
-                    socket_close_confirmed = network.worker.closed();
+            network.worker.request_close();
+            while !network.worker.closed() && std::time::Instant::now() < deadline {
+                if let Err(error) = network.poll(&mut host, None) {
+                    cleanup_errors.push(format!("HiveMind socket close: {error}"));
+                    break;
                 }
-                Err(error) => cleanup_errors.push(format!("HiveMind socket close request: {error:?}")),
+                if !network.worker.closed() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
+            socket_close_confirmed = network.worker.closed();
         }
     }
     let status = host.runtime_status()

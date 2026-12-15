@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::{Arc, atomic::{AtomicUsize, Ordering},
+    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
     thread,
     time::Duration,
@@ -40,11 +40,10 @@ struct WorkerEvent {
     result: Result<Option<HiveMindSocketEvent>, HiveMindSocketError>,
     measurements: NativeSocketMeasurements,
 }
-enum WorkerCommand { Send(PreparedSocketRequest), Close }
-
 pub struct NativeSocketWorker {
-    outgoing: SyncSender<WorkerCommand>,
+    outgoing: SyncSender<PreparedSocketRequest>,
     queued_commands: Arc<AtomicUsize>,
+    closing: Arc<AtomicBool>,
     incoming: Receiver<WorkerEvent>,
     ready: bool,
     closed: bool,
@@ -78,6 +77,8 @@ impl NativeSocketWorker {
         let (events, incoming) = mpsc::sync_channel(QUEUE_CAPACITY);
         let queued_commands = Arc::new(AtomicUsize::new(0));
         let worker_queue = Arc::clone(&queued_commands);
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = Arc::clone(&closing);
         thread::Builder::new().name("bees-hivemind-io".into()).spawn(move || {
             let mut socket = match NativeHiveMindSocket::connect(&url, allow_insecure_loopback) {
                 Ok(socket) => socket,
@@ -91,25 +92,33 @@ impl NativeSocketWorker {
                     // under sustained strategy traffic or full output queues.
                     for _ in 0..QUEUE_CAPACITY {
                         match commands.try_recv() {
-                            Ok(command) => {
+                            Ok(request) => {
                                 worker_queue.fetch_sub(1, Ordering::AcqRel);
-                                match command {
-                                    WorkerCommand::Send(request) => socket.send_prepared(request)?,
-                                    WorkerCommand::Close => {
-                                        socket.close_and_wait(Duration::from_secs(1))?;
-                                        let _ = events.send(WorkerEvent {
-                                            result: Ok(None),
-                                            measurements: socket.measurements(),
-                                        });
-                                        return Ok(());
-                                    }
-                                }
+                                socket.send_prepared(request)?;
                             }
                             Err(TryRecvError::Disconnected) => {
                                 let _ = socket.close();
                                 return Ok(());
                             }
-                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Empty) => {
+                                // Close after all previously queued messages,
+                                // even when the channel was full at request time.
+                                if worker_closing.load(Ordering::Acquire) {
+                                    // The first empty check may precede the
+                                    // producer's final send and close store.
+                                    if let Ok(request) = commands.try_recv() {
+                                        worker_queue.fetch_sub(1, Ordering::AcqRel);
+                                        socket.send_prepared(request)?;
+                                        continue;
+                                    }
+                                    socket.close_and_wait(Duration::from_secs(1))?;
+                                    let _ = events.send(WorkerEvent {
+                                        result: Ok(None), measurements: socket.measurements(),
+                                    });
+                                    return Ok(());
+                                }
+                                break;
+                            }
                         }
                     }
                     if let Some(event) = socket.poll_event()? {
@@ -124,7 +133,7 @@ impl NativeSocketWorker {
                 let _ = events.send(WorkerEvent { result: Err(error), measurements: socket.measurements() });
             }
         }).map_err(NativeSocketWorkerError::Spawn)?;
-        Ok(Self { outgoing, queued_commands, incoming, ready: false, closed: false, queued_stores: HashSet::new(),
+        Ok(Self { outgoing, queued_commands, closing, incoming, ready: false, closed: false, queued_stores: HashSet::new(),
             retried_stores: HashSet::new(), transient_store_retries: 0,
             queued_requests: HashSet::new(), pending_user_data: HashMap::new(),
             user_data_responses: 0, user_data_correlation_rejections: 0,
@@ -145,13 +154,10 @@ impl NativeSocketWorker {
     pub fn transient_store_retries(&self) -> u64 { self.transient_store_retries }
 
     fn enqueue(&mut self, request: PreparedSocketRequest) -> Result<(), NativeSocketWorkerError> {
-        self.enqueue_command(WorkerCommand::Send(request))
-    }
-
-    fn enqueue_command(&mut self, command: WorkerCommand) -> Result<(), NativeSocketWorkerError> {
+        if self.closing.load(Ordering::Acquire) { return Err(NativeSocketWorkerError::Closed); }
         // Increment before sending so the receiver can never decrement first.
         self.queued_commands.fetch_add(1, Ordering::AcqRel);
-        match self.outgoing.try_send(command) {
+        match self.outgoing.try_send(request) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.queued_commands.fetch_sub(1, Ordering::AcqRel);
@@ -167,7 +173,7 @@ impl NativeSocketWorker {
     }
 
     fn ensure_user_data_capacity(&mut self) -> Result<(), NativeSocketWorkerError> {
-        if self.closed { return Err(NativeSocketWorkerError::Closed); }
+        if self.closed || self.closing.load(Ordering::Acquire) { return Err(NativeSocketWorkerError::Closed); }
         // This worker has one producer. Between this check and enqueue only
         // the receiver can change the count, and it can only decrease it.
         if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS ||
@@ -183,6 +189,7 @@ impl NativeSocketWorker {
         &mut self, connection: &mut DurableHiveMindConnection,
         identity: SetupLevelIdentity<'_>, run_identity: &str,
     ) -> Result<(), NativeSocketWorkerError> {
+        if self.closing.load(Ordering::Acquire) { return Err(NativeSocketWorkerError::Closed); }
         let request = PreparedSocketRequest::setup(connection, identity, run_identity)?;
         self.enqueue(request)?;
         self.ready = false;
@@ -397,11 +404,10 @@ impl NativeSocketWorker {
 
     /// A fresh worker replays pending stores after authenticated setup.
     /// Closing/dropping a worker never alters the connection's durable queue.
-    pub fn request_close(&mut self) -> Result<(), NativeSocketWorkerError> {
-        if self.closed { return Ok(()); }
-        self.enqueue_command(WorkerCommand::Close)?;
+    pub fn request_close(&mut self) {
+        if self.closed { return; }
+        self.closing.store(true, Ordering::Release);
         self.ready = false;
-        Ok(())
     }
 
     pub fn poll_event(&mut self) -> Result<Option<HiveMindSocketEvent>, NativeSocketWorkerError> {
