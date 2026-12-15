@@ -647,17 +647,17 @@ impl NativeSceneAssets {
         let mut simulation = Simulation::new(
             self.level_rules(), default_fixed_step,
         ).map_err(NativeRuntimeBuildError::Simulation)?;
-        let mut count = 0usize;
+        let mut worlds = Vec::new();
         for (fixed_step, authored) in levels {
             let world = self.build_level(authored)
                 .map_err(NativeRuntimeBuildError::Scene)?;
-            simulation.add_world_with_fixed_step(world, fixed_step)
-                .map_err(NativeRuntimeBuildError::Simulation)?;
-            count += 1;
+            worlds.push((world, fixed_step));
         }
-        if count == 0 {
+        if worlds.is_empty() {
             return Err(NativeRuntimeBuildError::EmptyLevels);
         }
+        simulation.add_worlds_with_fixed_steps(worlds)
+            .map_err(NativeRuntimeBuildError::Simulation)?;
         NativeHostRuntime::new(simulation, model, connection, sink)
             .map_err(NativeRuntimeBuildError::Host)
     }

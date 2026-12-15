@@ -719,6 +719,33 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         self.add_world(world)
     }
 
+    /// Register an authored cohort with one identity check per World.
+    /// Validate the entire cohort before changing the Simulation so a bad
+    /// timestep or duplicate ID cannot leave a partially registered batch.
+    pub fn add_worlds_with_fixed_steps(
+        &mut self,
+        worlds: impl IntoIterator<Item = (World<S>, f32)>,
+    ) -> Result<std::ops::Range<usize>, &'static str> {
+        let mut ids: HashSet<WorldId> = self.worlds.iter().map(|world| world.id).collect();
+        if ids.len() != self.worlds.len() {
+            return Err("world IDs must be unique within a simulation");
+        }
+        let mut prepared = Vec::new();
+        for (mut world, seconds) in worlds {
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err("fixed-step seconds must be finite and positive");
+            }
+            if !ids.insert(world.id) {
+                return Err("world IDs must be unique within a simulation");
+            }
+            world.fixed_step_seconds = Some(seconds);
+            prepared.push(world);
+        }
+        let start = self.worlds.len();
+        self.worlds.extend(prepared);
+        Ok(start..self.worlds.len())
+    }
+
     pub fn add_world(&mut self, world: World<S>) -> Result<usize, &'static str> {
         if self.worlds.iter().any(|existing| existing.id == world.id) {
             return Err("world IDs must be unique within a simulation");
