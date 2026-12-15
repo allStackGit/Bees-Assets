@@ -469,14 +469,15 @@ class MlagentsPolicy:
         with torch.inference_mode():
             if not capture_behavior:
                 applied = self.actor.get_applied_action([observations], masks=allowed)
-                return applied, None, None, host_inputs
+                return applied, None, None, host_inputs, observations.shape[0]
             action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
-            return stats["env_action"], action.continuous_tensor, stats["log_probs"].flatten(), host_inputs
+            return (stats["env_action"], action.continuous_tensor,
+                    stats["log_probs"].flatten(), host_inputs, observations.shape[0])
 
     def finish(self, pending, capture_behavior, behavior_output=None,
                behavior_indices=slice(None)):
         torch = self.torch
-        applied, sampled, probabilities, host_inputs = pending
+        applied, sampled, probabilities, host_inputs, rows = pending
         with torch.inference_mode():
             continuous, discrete, sampled_continuous, log_probs = native_action_outputs_to_numpy(
                 torch, applied, sampled, probabilities,
@@ -486,8 +487,8 @@ class MlagentsPolicy:
             return continuous, discrete
         if behavior_output is not None:
             sampled_continuous = np.asarray(sampled_continuous, dtype="<f4")
-            if (sampled_continuous.shape != (len(observations), CONTINUOUS) or
-                    log_probs.shape != (len(observations), CONTINUOUS + DISCRETE) or
+            if (sampled_continuous.shape != (rows, CONTINUOUS) or
+                    log_probs.shape != (rows, CONTINUOUS + DISCRETE) or
                     not np.isfinite(sampled_continuous).all() or
                     not np.isfinite(log_probs).all()):
                 raise ValueError("invalid sampled action or behavior log probabilities")
