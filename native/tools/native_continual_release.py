@@ -17,7 +17,9 @@ import sys
 
 from native_device_config import TORCH_DEVICE_CHOICES
 from evaluate_native_champion import document, gate, pinned_model
-from native_training_artifacts import atomic_json, file_sha256, native_input_dependencies, sync_directory
+from native_training_artifacts import (
+    atomic_json, file_sha256, native_input_dependencies, publish_new_directory, sync_directory,
+)
 from package_policy_manifest import export_model
 from native_deployed_game import verify_deployment, verified_deployment_policy
 from train_policy_session import session_lock
@@ -370,8 +372,12 @@ def publish_champion(store):
                 "policy_manifest_sha256": verified["manifest_sha256"],
             })
             sync_directory(staging)
-            os.replace(staging, package)
-            sync_directory(packages)
+            try:
+                publish_new_directory(staging, package)
+            except FileExistsError:
+                # Another publisher completed this immutable deployment.
+                # The shared verification below checks the winning package.
+                pass
         finally:
             if staging.exists():
                 shutil.rmtree(staging)
