@@ -816,9 +816,13 @@ class NativePocaSegmentedField:
         row_shape = destination.shape[1:]
         for field in self._fields:
             end = row_index + len(field)
-            if isinstance(field, np.ndarray) and field.shape == (
-                    len(field), *row_shape):
-                destination[row_index:end] = field
+            numeric_view = getattr(field, "_numeric_array_view", None)
+            rows = (
+                field if isinstance(field, np.ndarray) else
+                numeric_view() if callable(numeric_view) else None
+            )
+            if rows is not None and rows.shape == (len(field), *row_shape):
+                destination[row_index:end] = rows
                 row_index = end
                 continue
             if (isinstance(field, NativePocaPreallocatedField) and
@@ -941,12 +945,10 @@ class NativePocaSegmentedField:
         )
         order = np.argsort(segment_indices, kind="stable")
         ordered_segments = segment_indices[order]
+        boundaries = np.flatnonzero(np.diff(ordered_segments)) + 1
         start = 0
-        while start < len(order):
+        for stop in (*boundaries, len(order)):
             segment = int(ordered_segments[start])
-            stop = start + 1
-            while stop < len(order) and ordered_segments[stop] == segment:
-                stop += 1
             positions = order[start:stop]
             segment_start = int(segment_ends[segment - 1]) if segment else 0
             local_indices = source_indices[positions] - segment_start
