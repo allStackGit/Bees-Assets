@@ -255,7 +255,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                             mapping = (frame if scatter_request else frame.borrow()
                                        if slab_request else frame.map(private=direct))
                             payload=decode_trajectory_frame(
-                                mapping,preserve_compact=True,admission_only=not direct,
+                                mapping,preserve_compact=True,
+                                admission_only=not getattr(self,"retain_decoded_trajectories",False),
                                 borrow_local=direct)
                             if direct:
                                 self.observe_direct_ingress(time.perf_counter()-decode_started,
@@ -935,6 +936,7 @@ class IsolatedElasticWanBroker:
                 if scatter:
                     from bees_wan_transport import LocalScatterFrame
                     fragment = LocalScatterFrame.from_descriptor(offset,length)
+                    verified_local = True
                 elif kind=="extent":
                     from bees_wan_transport import ReceivedExperienceExtent
                     fragment = ReceivedExperienceExtent.map_descriptor(offset,length)
