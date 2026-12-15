@@ -2496,7 +2496,7 @@ def _poca_merge_group_action_chunks(chunks, key, size, dtype):
     return packed
 
 
-def _poca_compact_group_action_cache(chunks,size,counts):
+def _poca_compact_group_action_cache(chunks,size,counts,*,staged=None,first=0):
     """Retain one numerical action table and one joint membership lookup.
 
     The local collector already published indexed team actions. Do not
@@ -2513,12 +2513,13 @@ def _poca_compact_group_action_cache(chunks,size,counts):
     if not chunks or sum(part[0] for part in chunks)!=size:
         return None
     maximum = int(counts.max(initial=0))
-    if maximum<2:
+    if maximum<2 and staged is None:
         return None
     keys = (BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION)
     dtypes = (np.dtype(np.float32),np.dtype(np.int64))
     parts,part_bases,tables,plans = [],{}, {},[]
-    total,start = 1,0  # row zero is the exact stock missing-member padding
+    total,start = (staged.group_rows if staged is not None else 1),0
+    original_total = total  # row zero is stock missing-member padding
 
     def register(left,right):
         nonlocal total
@@ -2530,6 +2531,12 @@ def _poca_compact_group_action_cache(chunks,size,counts):
         # under distinct views of the same upload; never hash values.
         identity = (left.ctypes.data,right.ctypes.data,len(left))
         base = part_bases.get(identity)
+        if base is None and staged is not None:
+            prior = staged.group_bases.get(identity)
+            # The weak references guard pointer reuse without retaining
+            # consumed wire upload allocations for the life of the update.
+            if prior is not None and prior[1]() is not None and prior[2]() is not None:
+                base = prior[0]
         if base is None:
             base = total
             total += len(left)
@@ -2584,10 +2591,26 @@ def _poca_compact_group_action_cache(chunks,size,counts):
 
     # Include the one shared lookup and both numerical action types.
     row_bytes = 11*(4+8)
-    if total*row_bytes+size*maximum*4>=size*maximum*row_bytes:
-        return None
-    lookup = np.empty((maximum,size),dtype=np.int32)
-    lookup_rows = lookup.reshape(maximum,size,1)
+    if staged is None:
+        if total*row_bytes+size*maximum*4>=size*maximum*row_bytes:
+            return None
+        lookup_rows = np.empty((maximum,size,1),dtype=np.int32)
+        lookup = lookup_rows[:,:,0]
+        continuous = np.empty((total,11),dtype=dtypes[0])
+        discrete = np.empty((total,11),dtype=dtypes[1])
+        continuous[0].fill(0)
+        discrete[0].fill(0)
+    else:
+        # All writes are to reserved focal rows and newly assigned action
+        # IDs. Existing views remain immutable if the backing grows.
+        if not staged.reserve_group(total,maximum):
+            return None
+        if maximum==0:
+            staged.group_valid[first:first+size] = True
+            return True
+        lookup_rows = staged.group_lookup[:,first:first+size]
+        lookup = lookup_rows[:,:,0]
+        continuous,discrete = staged.group_tables
     jobs = []
     for start,end,mapping,indices,lengths in plans:
         if mapping is None:
@@ -2598,12 +2621,8 @@ def _poca_compact_group_action_cache(chunks,size,counts):
     if jobs and not pad_action_jobs(jobs):
         for source,lengths,destination in jobs:
             pad_indexed_action_rows(source.table,source.indices,lengths,destination)
-    continuous = np.empty((total,11),dtype=dtypes[0])
-    discrete = np.empty((total,11),dtype=dtypes[1])
-    continuous[0].fill(0)
-    discrete[0].fill(0)
     def table_spans():
-        cursor = 1
+        cursor = original_total
         for left,right in parts:
             end = cursor+len(left)
             yield left,continuous[cursor:end]
@@ -2613,6 +2632,16 @@ def _poca_compact_group_action_cache(chunks,size,counts):
     if not copy_column_spans(table_spans()):
         for array,destination in table_spans():
             destination[:] = array
+    if staged is not None:
+        import weakref
+        cursor = original_total
+        for left,right in parts:
+            identity = (left.ctypes.data,right.ctypes.data,len(left))
+            staged.group_bases[identity] = (cursor,weakref.ref(left),weakref.ref(right))
+            cursor += len(left)
+        staged.group_rows = total
+        staged.group_valid[first:first+size] = True
+        return True
     return {"lookup":torch.from_numpy(lookup),
             # The existing host lookup is also the exact action identity
             # metadata for CPU minibatch planning. No action payload copy.
@@ -3276,7 +3305,8 @@ def _evaluate_poca_trajectory_batch(
                         and compact_source is not None
                         and compact_source is prepared_value_input["source"]
                         else None)
-    if compact_source is None and merged is None:
+    if merged is None and (compact_source is None or
+            (current_counts.any() and shared_indices is None and prepared_group_actions is None)):
         merged = require_merged()
     if compact_source is None and current_observations_cpu is None:
         with learner_stage("trajectory.observations.copy"):
@@ -4603,9 +4633,24 @@ def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only,
     import numpy as np
     # No live model or device state is read on this worker.
     counts = _poca_prepared_group_counts(parts, sum(part["rows"] for part in parts))
+    source = _poca_staged_value_source(parts,counts,limits)
+    span = _poca_staged_action_span(parts,len(counts)) if critic_only and source is not None else None
+    compact = (span[0].group_view(span[1]) if span is not None and counts.any()
+               and all(getattr(buffer,"_bees_prepared_mc",None) is not None for buffer in buffers)
+               else None)
+    if compact is not None:
+        indices = np.arange(len(counts),dtype=np.int64)
+        source["compact_group_actions"] = compact
+        plans = _poca_value_forward_plans(source,indices,counts,share,
+                                          staging_budget=staging_budget)
+        return {"merged":None,"counts":counts,"limits":limits,"source":source,
+                "forward_plans":plans,"moments":_poca_merge_focal_moments(parts,source=source),
+                "valid_rows":_poca_groupmate_valid_row_indices(counts),
+                "bootstrap_members":_poca_observed_bootstrap_members(trajectories),
+                "group_actions":None,"shared_indices":indices,
+                "shared_fixed":{"compact_group_actions":compact}}
     group_actions = (((),()) if not counts.any() else
                      _poca_prepare_group_action_batch(buffers)) if critic_only else None
-    source = _poca_staged_value_source(parts,counts,limits)
     # The prepared compact critic reads the same numerical source
     # directly. No merged AgentBuffer is necessary when rewards and
     # group actions have already been finalized by preparation.
@@ -6094,6 +6139,63 @@ class _PocaStagedActionStorage:
         self.cursor = 0
         self._allocation_lock = threading.Lock()
         self.columns = None
+        self.group_rows = 1
+        self.group_lookup = None
+        self.group_tables = None
+        self.group_bases = {}
+        self.group_valid = None
+
+    def reserve_group(self, rows, width):
+        """Bound group storage independently; retain already published rows."""
+        import numpy as np
+        if width==0 and self.group_lookup is None:
+            return True
+        old_width = 0 if self.group_lookup is None else self.group_lookup.shape[0]
+        width = max(width,old_width)
+        old_rows = 0 if self.group_tables is None else len(self.group_tables[0])
+        # Allocate at most 128 MiB beyond the fixed focal columns. Grow
+        # geometrically only when the observed action layout requires it.
+        budget = 128*1024**2
+        limit = (budget-width*self.capacity*4)//(11*(4+8))
+        if rows>limit:
+            return False
+        # Never shrink the action backing under a live view.
+        capacity = old_rows if rows<=old_rows else min(limit,max(rows,self.capacity+1,2*old_rows))
+        if capacity>limit:
+            return False
+        lookup,tables = self.group_lookup,self.group_tables
+        if width>old_width:
+            # Keep the native gather's trailing element axis from allocation.
+            # Reshaping a one-row strided span can invent incompatible strides.
+            lookup = np.zeros((width,self.capacity,1),dtype=np.int32)
+            if old_width:
+                lookup[:old_width] = self.group_lookup
+        if capacity>old_rows:
+            tables = (np.empty((capacity,11),dtype=np.float32),
+                      np.empty((capacity,11),dtype=np.int64))
+            if self.group_tables is None:
+                for table in tables:
+                    table[0].fill(0)
+            else:
+                for table,old in zip(tables,self.group_tables):
+                    table[:self.group_rows] = old[:self.group_rows]
+        self.group_lookup,self.group_tables = lookup,tables
+        return True
+
+    def group_view(self, rows):
+        """Return only a certified immutable FIFO span, without copying."""
+        from mlagents.torch_utils import torch
+        with self._allocation_lock:
+            if self.group_valid is None or not self.group_valid[rows].all():
+                return None
+            maximum = int(self.counts[rows].max(initial=0))
+            if not maximum or self.group_tables is None:
+                return None
+            lookup = self.group_lookup[:maximum,rows,0]
+            continuous,discrete = (table[:self.group_rows] for table in self.group_tables)
+            return {"lookup":torch.from_numpy(lookup),"lookup_cpu":lookup,
+                    "continuous":torch.from_numpy(continuous),
+                    "discrete":torch.from_numpy(discrete)}
 
     def _allocate(self):
         if self.columns is not None:
@@ -6136,6 +6238,7 @@ class _PocaStagedActionStorage:
             self.weight_tensor = weights
             self.tensors = tensors
             self.counts = np.empty(capacity,dtype=np.int32)
+            self.group_valid = np.zeros(capacity,dtype=np.bool_)
             self.policy_mass = np.empty(capacity,dtype=np.float32)
             self.weights = weights.numpy()
             self.columns = {key:tensor.numpy() for key,tensor in tensors.items()}
@@ -6200,6 +6303,19 @@ class _PocaStagedActionStorage:
         row_mass = self.policy_mass[first:end]
         np.sum(mask.numpy(),axis=1,dtype=np.float32,out=row_mass)
         row_mass *= weights
+        # Intern each closed cohort's existing indexed team-action tables
+        # directly into the same bounded final storage, not at PPO freeze.
+        # The lock covers shared ID allocation; focal writes stay disjoint.
+        with self._allocation_lock:
+            try:
+                _poca_compact_group_action_cache(
+                    [action for _,action,_ in records],end-first,self.counts[first:end],
+                    staged=self,first=first)
+            except (MemoryError,ValueError,RuntimeError):
+                # No valid marker was published. Discard the ID registry
+                # in case allocation failed partway through its update.
+                # Already published lookups and table rows remain valid.
+                self.group_bases.clear()
         # Publish only after every column is complete. The original
         # action chunk now owns views of these same final columns, including
         # for a partial admission or stock fallback. No duplicate focal
@@ -6499,11 +6615,16 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
                 return [_poca_cpu_tensor(arr, torch_dtype)
                         for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
 
-            try:
-                compact_actions = _poca_compact_group_action_cache(chunks,size,groupmate_counts)
-            except MemoryError:
-                compact_actions = None
-            if compact_actions is None:
+            compact_actions = (action_span[0].group_view(action_span[1])
+                               if action_span is not None else None)
+            empty_staged = (action_span is not None and not groupmate_counts.any()
+                            and action_span[0].group_valid[action_span[1]].all())
+            if compact_actions is None and not empty_staged:
+                try:
+                    compact_actions = _poca_compact_group_action_cache(chunks,size,groupmate_counts)
+                except MemoryError:
+                    compact_actions = None
+            if compact_actions is None and not empty_staged:
                 group_continuous = group_tensors(BufferKey.GROUP_CONTINUOUS_ACTION, np.float32, torch.float32)
                 group_discrete = group_tensors(BufferKey.GROUP_DISCRETE_ACTION, np.int64, torch.long)
             else:
@@ -6697,9 +6818,17 @@ def _poca_fixed_columns(cache, *, static=False):
 
 
 def _poca_fixed_source(cache):
-    return {**_poca_fixed_columns(cache), **{
+    fixed = {**_poca_fixed_columns(cache), **{
         key:cache[key] for key in ("groupmate_counts","faction_values","slot_limits","row_work")
         if key in cache}}
+    admitted = cache.get("_admitted_scalar_pack")
+    if admitted is not None:
+        host,names = admitted
+        fixed["_admitted_scalar_pack"] = admitted
+        fixed["_resident_scalar_pack"] = (host,{
+            id((fixed if parent is None else fixed[parent])[key]):index
+            for index,(parent,key) in enumerate(names)})
+    return fixed
 
 
 def _poca_fixed_tensor_leaves(value, path=()):
@@ -7683,17 +7812,31 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
         fixed_source = _poca_fixed_source(cache)
     fixed = _poca_fixed_columns(fixed_source)
     if fixed and all(t.device.type=="cpu" for _,t in _poca_fixed_tensor_leaves(fixed)):
-        fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,fixed,secondary)
+        admitted = fixed_source.get("_admitted_scalar_pack")
+        candidates = fixed
+        if admitted is not None:
+            # Claim the same backing keys the ordinary primary promotion
+            # uses. Do not retain individual scalar buffers alongside a
+            # new scalar pack or credit allocations that will not be used.
+            candidates = _poca_fixed_columns(fixed,static=True)
+            candidates["_scalar_pack"] = admitted[0]
+        fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,candidates,secondary)
         room = available_room()
         fixed_bytes = _poca_fixed_transfer_bytes(fixed)
         if fixed_bytes-fixed_credit<=room:
             try:
-                resident_fixed = _poca_move_cache_tensors(fixed,secondary,storage=fixed_storage)
+                if admitted is not None:
+                    resident_fixed = _poca_promote_cache(
+                        {**fixed,"_admitted_scalar_pack":admitted},secondary,
+                        fixed_storage=fixed_storage)
+                else:
+                    resident_fixed = _poca_move_cache_tensors(fixed,secondary,storage=fixed_storage)
             except torch.cuda.OutOfMemoryError:
                 pass
             else:
                 cache["_dual_fixed_cache"] = {
-                    **{key:value for key,value in fixed_source.items() if key not in fixed},
+                    **{key:value for key,value in fixed_source.items()
+                       if key not in fixed and key not in ("_resident_scalar_pack","_admitted_scalar_pack")},
                     **resident_fixed,"_bees_fixed_storage":fixed_storage}
         fixed_storage = None
     room = available_room()
@@ -8890,8 +9033,9 @@ def _select_poca_update_tensor_cache(
     defer_observations=False,
     defer_group_actions=False,
     forward_plan=None,
+    fixed_rows=None,
 ):
-    """Gather one shuffled PPO minibatch from the materialized cache."""
+    """Gather numerical rows once, with full logical metadata for dual shards."""
 
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -8904,8 +9048,13 @@ def _select_poca_update_tensor_cache(
     # Keep one immutable CPU index and stage its GPU copies asynchronously.
     # torch.as_tensor(numpy, device="cuda") uses a blocking H2D copy,
     # fencing outstanding kernels even for the 64 KiB shuffled index.
-    index_on = _poca_index_transfers(indices)
+    fixed_indices = indices if fixed_rows is None else indices[:fixed_rows]
+    index_on = _poca_index_transfers(fixed_indices)
     scalar_pack = cache.get("_resident_scalar_pack")
+    if scalar_pack is None and cache.get("_admitted_scalar_pack") is not None:
+        host,names = cache["_admitted_scalar_pack"]
+        scalar_pack = (host,{id((cache if parent is None else cache[parent])[key]):i
+                             for i,(parent,key) in enumerate(names)})
     selected_scalars = None
 
     def take(tensor):
@@ -9046,6 +9195,7 @@ def _select_poca_update_tensor_cache(
         # Deferred dual shards have not built their dedup plan yet.
         "packed_group_actions": packed_group_actions if defer_observations else None,
         "group_actions_deferred":group_actions_deferred,
+        "fixed_rows":fixed_rows,
         "dual_loss_mass":loss_mass,
         "action_masks": take(cache["action_masks"]),
         "loss_masks": take(cache["loss_masks"]),
@@ -10516,6 +10666,8 @@ def _poca_dual_device_forward(
                 fixed_source = forward_source[0].get("_dual_fixed_cache")
                 if fixed_source is None:
                     fixed_source = forward_source[0].get("_cpu_fixed_source")
+                if fixed_source is None and cached.get("fixed_rows") is not None:
+                    fixed_source = _poca_fixed_source(forward_source[0])
                 if fixed_source is not None:
                     local_fixed = _select_poca_update_tensor_cache(
                         fixed_source,forward_source[1][start:end],device_override=device,
@@ -17780,6 +17932,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         _POLICY_DIMENSION_MASK_STATE.global_mean_mass = previous_mean
                         _POLICY_DIMENSION_MASK_STATE.global_policy_mass = previous_policy
 
+            if cached.get("fixed_rows") is not None and shard_loss is None:
+                _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+                lease = getattr(_POCA_UPDATE_CACHE_STATE,"dual_lease",None)
+                if lease is not None:
+                    lease.close()
+                _POCA_UPDATE_CACHE_STATE.minibatch = None
+                return _masked_poca_update_impl(self,batch,num_sequences)
             try:
                 parallel_forward = _poca_dual_device_forward(
                     self, current_obs, actions, act_masks, groupmate_obs,
@@ -17824,6 +17983,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
                 if lease is not None:
                     lease.close()
+                if cached.get("fixed_rows") is not None:
+                    _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+                    _POCA_UPDATE_CACHE_STATE.minibatch = None
+                    return _masked_poca_update_impl(self,batch,num_sequences)
                 if cached.get("observations_deferred"):
                     current_obs, groupmate_obs = _poca_select_forward_observations(
                         _POCA_UPDATE_CACHE_STATE.cache, _POCA_UPDATE_CACHE_STATE.indices,
@@ -18190,12 +18353,24 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if cached is None and tensor_cache is not None and indices is not None:
             transfer_started = time.perf_counter()
+            dual = bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0))
+            fixed_rows = None
+            if (dual and tensor_cache.get("_bees_loss_mass_cpu") is not None
+                    and getattr(_POCA_UPDATE_CACHE_STATE,"gradient_noise_probe",None) is None
+                    and getattr(_POCA_UPDATE_CACHE_STATE,"actor_update",True)
+                    and tensor_cache.get("dimension_mask") is not None
+                    and tensor_cache.get("sample_weights") is not None
+                    and tensor_cache["dimension_mask"].shape==tensor_cache["old_log_probs"].shape
+                    and tensor_cache["loss_masks"].ndim==tensor_cache["sample_weights"].ndim==1
+                    and not tensor_cache["group_continuous"] and not tensor_cache["group_discrete"]):
+                fixed_rows = len(indices)-_POCA_UPDATE_CACHE_STATE.admitted_dual_rows
             cached = _select_poca_update_tensor_cache(
                 tensor_cache, indices,
                 device_override=next(self.policy.actor.parameters()).device,
-                defer_observations=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
-                defer_group_actions=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
+                non_blocking=fixed_rows is not None,
+                defer_observations=dual,defer_group_actions=dual,
                 forward_plan=getattr(_POCA_UPDATE_CACHE_STATE, "primary_prefetched_plan", None),
+                fixed_rows=fixed_rows,
             )
             _POCA_UPDATE_CACHE_STATE.minibatch = cached
             _poca_record_timing(
