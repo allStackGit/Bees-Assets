@@ -332,16 +332,11 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
         self.reward_signals = {}
         for signal, signal_settings in settings.reward_signals.items():
             signal_name = getattr(signal, "value", signal)
-            if signal_name == "extrinsic":
-                provider = NativePocaExtrinsicRewardProvider(signal_settings)
-            else:
-                from mlagents.trainers.torch_entities.components.reward_providers import (
-                    create_reward_provider,
+            if signal_name != "extrinsic":
+                raise ValueError(
+                    f"native Bees POCA does not support reward signal {signal_name!r}"
                 )
-
-                provider = create_reward_provider(
-                    signal, policy.behavior_spec, signal_settings,
-                )
+            provider = NativePocaExtrinsicRewardProvider(signal_settings)
             self.reward_signals[signal_name] = provider
         self.stream_names = list(self.reward_signals)
         self._critic = critic_type(

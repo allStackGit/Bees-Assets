@@ -168,38 +168,25 @@ class NativePocaSettings:
         signals = behavior.get("reward_signals", {
             "extrinsic": {"gamma": 0.99, "strength": 1.0},
         })
-        if not isinstance(signals, dict) or not signals:
-            raise ValueError("native POCA requires at least one reward signal")
-        if set(signals) == {"extrinsic"} and isinstance(signals["extrinsic"], dict):
-            extrinsic = signals["extrinsic"]
-            if set(extrinsic).difference({"gamma", "strength"}):
-                from mlagents.trainers.settings import RewardSignalSettings
-
-                try:
-                    reward_signals = RewardSignalSettings.structure(signals, dict)
-                except Exception as error:
-                    raise ValueError(
-                        "native POCA reward signal settings are invalid"
-                    ) from error
-            else:
-                gamma = extrinsic.get("gamma", 0.99)
-                strength = extrinsic.get("strength", 1.0)
-                if (type(gamma) not in (int, float) or
-                    type(strength) not in (int, float) or
-                    not isfinite(gamma) or not isfinite(strength)):
-                    raise ValueError("native POCA extrinsic settings must be finite numbers")
-                reward_signals = {
-                    "extrinsic": NativePocaRewardSignalSettings(
-                        gamma=float(gamma), strength=float(strength),
-                    ),
-                }
-        else:
-            from mlagents.trainers.settings import RewardSignalSettings
-
-            try:
-                reward_signals = RewardSignalSettings.structure(signals, dict)
-            except Exception as error:
-                raise ValueError("native POCA reward signal settings are invalid") from error
+        if (not isinstance(signals, dict) or set(signals) != {"extrinsic"} or
+                not isinstance(signals["extrinsic"], dict)):
+            raise ValueError(
+                "native Bees POCA currently requires its extrinsic reward signal"
+            )
+        extrinsic = signals["extrinsic"]
+        if set(extrinsic).difference({"gamma", "strength"}):
+            raise ValueError("native POCA extrinsic settings contain unsupported fields")
+        gamma = extrinsic.get("gamma", 0.99)
+        strength = extrinsic.get("strength", 1.0)
+        if (type(gamma) not in (int, float) or
+            type(strength) not in (int, float) or
+            not isfinite(gamma) or not isfinite(strength)):
+            raise ValueError("native POCA extrinsic settings must be finite numbers")
+        reward_signals = {
+            "extrinsic": NativePocaRewardSignalSettings(
+                gamma=float(gamma), strength=float(strength),
+            ),
+        }
 
         max_steps = behavior.get("max_steps", 500000)
         time_horizon = behavior.get("time_horizon", 64)
