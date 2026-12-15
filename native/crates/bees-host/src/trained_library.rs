@@ -236,7 +236,13 @@ impl TrainedGame {
             text_field(record, "checkpoint")?,
             text_field(record, "checkpoint_sha256")?,
         )?;
-        let recorded_model: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let manifest_bytes = read_gallery_document(&manifest, MAX_GALLERY_RECEIPT_BYTES)?;
+        if !format!("{:x}", Sha256::digest(&manifest_bytes)).eq_ignore_ascii_case(
+            text_field(record, "manifest_sha256")?,
+        ) {
+            return Err(invalid("trained manifest changed while opening its publication").into());
+        }
+        let recorded_model: Value = serde_json::from_slice(&manifest_bytes)?;
         if recorded_model["format"] != "bees-native-model-v1" {
             return Err(invalid("trained game requires an authenticated native model manifest").into());
         }
@@ -253,7 +259,7 @@ impl TrainedGame {
         if !selected {
             return Err(invalid("trained checkpoint does not match its model manifest").into());
         }
-        let bytes = fs::read(&run)?;
+        let bytes = read_gallery_document(&run, MAX_GALLERY_RUN_BYTES)?;
         if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(text_field(receipt, "playable_run_sha256")?) {
             return Err(invalid("trained run changed while opening its publication").into());
         }
@@ -410,7 +416,7 @@ impl PinnedTrainedGame {
 
     fn archive_policy(&self, run: &mut Value, parent: &Path) -> Result<(), Box<dyn Error>> {
         let started = std::time::Instant::now();
-        let bytes = fs::read(&self.manifest)?;
+        let bytes = read_gallery_document(&self.manifest, MAX_GALLERY_RECEIPT_BYTES)?;
         if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&self.manifest_sha256) {
             return Err(invalid("trained model manifest changed during arena selection").into());
         }
@@ -644,6 +650,14 @@ impl PinnedTrainedGame {
 // but do not cap ordinary experiment history at just 32 latest/best jobs.
 // The existing native library menu already pages its selectable rows.
 const MAX_TRAINED_GALLERY_ENTRIES: usize = 4096;
+const MAX_GALLERY_REGISTRATION_BYTES: u64 = 64 * 1024;
+const MAX_GALLERY_RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GALLERY_RUN_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_gallery_document(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    crate::private_file::read_bounded_regular_file(path, limit, "native game gallery document")
+        .map(|(_, bytes)| bytes)
+}
 
 /// Explicit manual registrations and independently published job receipts.
 /// Each training job owns one atomic JSON registration under trained-models.d;
@@ -653,7 +667,7 @@ const MAX_TRAINED_GALLERY_ENTRIES: usize = 4096;
 pub(super) fn load(save_root: &Path) -> Result<Vec<TrainedGame>, Box<dyn Error>> {
     let manifest = save_root.join("trained-models.json");
     let mut registrations = if manifest.is_file() {
-        match fs::read(&manifest).ok()
+        match read_gallery_document(&manifest, MAX_GALLERY_RECEIPT_BYTES).ok()
             .and_then(|bytes| serde_json::from_slice::<Registration>(&bytes).ok()) {
             Some(registry) if registry.schema_version == 1 => registry.models,
             _ => {
@@ -705,7 +719,9 @@ pub(super) fn load(save_root: &Path) -> Result<Vec<TrainedGame>, Box<dyn Error>>
             // inaccessible, including other valid playable checkpoints.
             let registered = (|| -> Result<RegisteredModel, Box<dyn Error>> {
                 let registration: PublishedModelRegistration =
-                    serde_json::from_slice(&fs::read(&path)?)?;
+                    serde_json::from_slice(&read_gallery_document(
+                        &path, MAX_GALLERY_REGISTRATION_BYTES,
+                    )?)?;
                 if registration.schema_version != 1 ||
                     path.file_stem().and_then(|part| part.to_str()) != Some(registration.id.as_str()) {
                     return Err(invalid("published model ID differs from its registration filename").into());
@@ -747,7 +763,9 @@ pub(super) fn load(save_root: &Path) -> Result<Vec<TrainedGame>, Box<dyn Error>>
             if !receipt.is_file() {
                 return Err(invalid("native trained-model receipt is not a file").into());
             }
-            let kind: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+            let kind: Value = serde_json::from_slice(&read_gallery_document(
+                &receipt, MAX_GALLERY_RECEIPT_BYTES,
+            )?)?;
             let (label, counter, unit) = match (kind["schema_version"].as_u64(), kind["kind"].as_str()) {
                 (Some(1), Some("native_training_latest_playable")) => ("[Latest checkpoint]", "completed_rounds", "rounds"),
                 (Some(1), Some("native_training_best_evaluated")) => ("[Best holdout]", "completed_rounds", "rounds"),

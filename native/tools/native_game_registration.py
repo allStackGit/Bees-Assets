@@ -5,23 +5,22 @@ shared JSON catalog this has no read/modify/write race across independent
 Hub and local learning jobs. Games are still played by the real native Level.
 """
 
-import json
 from pathlib import Path
 
-from native_training_artifacts import atomic_json
+from native_training_artifacts import atomic_json, read_json_snapshot
 
 
 def register_playable(save_root: Path, game_id: str, title: str, receipt: Path):
     if (not isinstance(game_id, str) or not 1 <= len(game_id) <= 40 or
             any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in game_id)):
         raise ValueError("native game ID requires 1..40 ASCII letters, numbers, hyphen or underscore")
-    if (not isinstance(title, str) or not title.strip() or len(title) > 120 or
+    if (not isinstance(title, str) or not title.strip() or len(title.encode("utf-8")) > 120 or
             any(ord(c) < 32 for c in title)):
         raise ValueError("native game title requires 1..120 printable characters")
     if not Path(save_root).is_dir():
         raise ValueError("native player save root must already exist")
     receipt = Path(receipt).resolve(strict=True)
-    data = json.loads(receipt.read_text(encoding="utf-8"))
+    _, data = read_json_snapshot(receipt, 16 * 1024 * 1024)
     kind = data.get("kind")
     counter = ("training_step" if kind == "native_continual_champion_playable"
                else "completed_rounds")
@@ -46,7 +45,7 @@ def register_playable(save_root: Path, game_id: str, title: str, receipt: Path):
     except FileExistsError:
         if path.is_symlink():
             raise ValueError("native game registration cannot be a symbolic link")
-        previous = json.loads(path.read_text(encoding="utf-8"))
+        _, previous = read_json_snapshot(path, 64 * 1024)
         if previous != value:
             raise FileExistsError(f"native game ID already registered with different content: {game_id}")
     return path
