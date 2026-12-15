@@ -19,6 +19,7 @@ from native_device_config import TORCH_DEVICE_CHOICES
 from evaluate_native_champion import document, gate, pinned_model
 from native_training_artifacts import (
     atomic_json, file_sha256, native_input_dependencies, publish_new_directory, sync_directory,
+    native_file_digests,
 )
 from package_policy_manifest import export_model
 from native_deployed_game import verify_deployment, verified_deployment_policy
@@ -173,6 +174,23 @@ def match_summary(receipt):
     return result
 
 
+def release_implementation_sha256():
+    """Bind reusable evaluation decisions to the code that produced them."""
+    tools = Path(__file__).resolve().parent
+    training = tools.parents[1] / "Training"
+    paths = [tools / name for name in (
+        "native_continual_release.py", "evaluate_native_champion.py", "evaluate_policy.py",
+        "native_mission_contract.py", "native_training_artifacts.py",
+        "native_windows_rollout_job.py", "train_policy_session.py",
+    )] + [training / name for name in (
+        "bees_continual_learning.py", "bees_continual_behavior_sanity.py",
+    )]
+    digests = native_file_digests(paths, normalize_python=True)
+    return hashlib.sha256(canonical_json(
+        [(path.name, digests[path]) for path in paths]
+    ).encode("utf-8")).hexdigest()
+
+
 def recover_release_report(store, candidate_id, champion_id, plan_sha):
     """Find a committed evaluation if the controller stopped before deciding."""
     with store._connect() as db:
@@ -254,6 +272,7 @@ def release(store, candidate_id, champion_source, historical_source, competency_
         "champion_suite": physical_suite(source)[2],
         "historical_suite": physical_suite(historical_source)[2],
         "promotion_config_sha256": file_sha256(promotion_config),
+        "evaluation_implementation_sha256": release_implementation_sha256(),
         "binary_sha256": file_sha256(binary), "seed": seed,
         "workers": workers, "device": device,
     }
