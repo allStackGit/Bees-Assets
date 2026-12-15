@@ -7061,10 +7061,33 @@ def _poca_register_observation_prefix(registered, parts, focal_capacity=0):
         return None
 
 
+def _poca_preview_cpu_future(worker):
+    return getattr(worker, "_bees_cpu_ready", worker)
+
+
+def _poca_finish_preview_cpu(worker, ready):
+    if ready.done():
+        return
+    if worker.cancelled():
+        ready.cancel()
+    else:
+        error = worker.exception()
+        if error is None:
+            ready.set_result(worker.result())
+        else:
+            ready.set_exception(error)
+
+
+def _poca_pending_preview_work(worker):
+    ready = _poca_preview_cpu_future(worker)
+    return ready if not ready.done() else worker if not worker.done() else None
+
+
 def _prepare_poca_static_lookahead(optimizer, source,
                                    preload_device=None, workspace=None, batch_size=0,
                                    active_update=None, build_lookup=False,
-                                   prepare_dual=False, registered_prefix=None):
+                                   prepare_dual=False, registered_prefix=None,
+                                   cpu_ready=None):
     """Assemble immutable numerical fields and overlap observation residency."""
     import numpy as np
     started = time.perf_counter()
@@ -7095,6 +7118,10 @@ def _prepare_poca_static_lookahead(optimizer, source,
                 # Exact team identities do not depend on the model or
                 # GPU placement. Prepare them before the GPU lease.
                 cache["_bees_team_groups"] = _poca_minibatch_team_groups(cache)
+        # The critic can consume the exact immutable CPU union immediately.
+        # The optimizer still joins the worker before taking GPU ownership.
+        if cpu_ready is not None:
+            cpu_ready.set_result(cache)
         if active_update is not None and not active_update.done():
             _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
                                            build_lookup=build_lookup,active_update=active_update)
@@ -14586,7 +14613,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return 0
         # The one worker may use the bounded observation CPU lane.
         lanes = (0 if plan[2].done() else
-                 1 if getattr(plan[2],"_bees_observation_prefix",0) else 2)
+                 1 if (getattr(plan[2],"_bees_observation_prefix",0)
+                       or _poca_preview_cpu_future(plan[2]).done()) else 2)
         if not lanes and plan[0] is None:
             # Release the retired numerical batch once its worker finishes.
             trainer._bees_poca_next_cache = None
@@ -14771,10 +14799,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         preload_device = (next(trainer.policy.actor.parameters()).device
                           if active is not None and not active.done() else None)
         workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
+        from concurrent.futures import Future
+        cpu_ready = Future()
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,
                                  preload_device,workspace,int(trainer.hyperparameters.batch_size),active,
                                  trainer.hyperparameters.num_epoch>1 and not share,bool(share),
-                                 (registered,prefix_parts) if registered is not None else None)
+                                 (registered,prefix_parts) if registered is not None else None,
+                                 cpu_ready=cpu_ready)
+        future._bees_cpu_ready = cpu_ready
+        future.add_done_callback(lambda completed: _poca_finish_preview_cpu(completed, cpu_ready))
         # Retain the transfer ownership on the existing future. A stale
         # preview can be retired on the CPU, but its GPU allocation must
         # finish before a different optimizer starts measuring/capturing.
@@ -14795,11 +14828,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
     def _ready_poca_shared_cache(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
-        if (not plan or plan[0] is None or not plan[2].done()
-                or getattr(plan[2],"_bees_observation_prefix",0)
-                or plan[2].cancelled() or not _poca_shared_critic_eligible(trainer)):
+        if not plan or plan[0] is None or getattr(plan[2],"_bees_observation_prefix",0):
             return None
-        cache = plan[2].result()
+        ready = _poca_preview_cpu_future(plan[2])
+        if not ready.done() or ready.cancelled() or not _poca_shared_critic_eligible(trainer):
+            return None
+        cache = ready.result()
         if cache is None or not cache.get("compact_observations_staged"):
             return None
         return plan,cache
@@ -15006,7 +15040,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from bees_hub_live_metrics import secondary_learner_share
         preview = getattr(trainer,"_bees_poca_next_cache",None)
         active = getattr(trainer,"_bees_poca_update_future",None)
-        if (preview and preview[0] is not None and not preview[2].done()
+        if (preview and preview[0] is not None
+                and not _poca_preview_cpu_future(preview[2]).done()
                 and not getattr(preview[2],"_bees_observation_prefix",0)
                 and active is not None and not active.done()
                 and not trainer.update_buffer.num_experiences
@@ -15755,8 +15790,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         update = getattr(trainer, "_bees_poca_update_future", None)
         preparing = getattr(trainer, "_bees_poca_preparation", None)
         preview = getattr(trainer,"_bees_poca_next_cache",None)
-        preview_work = (preview[2] if preview and preview[0] is not None
-                        and not preview[2].done() else None)
+        preview_work = (_poca_pending_preview_work(preview[2])
+                        if preview and preview[0] is not None else None)
         critic_work = [future for _,future in
                        (getattr(trainer,"_bees_poca_value_input",None) or ())
                        if not future.done()]
