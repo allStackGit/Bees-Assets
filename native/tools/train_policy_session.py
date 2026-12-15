@@ -51,7 +51,7 @@ from native_session_selection import (
 )
 from native_game_registration import register_playable
 from native_curriculum import (load_curriculum, selected_curriculum_run,
-                               curriculum_stage_metrics)
+                               curriculum_stage_metrics, _monitor_environment)
 
 
 ATTEMPT = re.compile(r"round-(\d{5})-attempt-(\d{3})\Z")
@@ -2486,11 +2486,7 @@ def main():
                 "rotated native holdout monitoring needs a fixed primary "
                 "--evaluation-run-config for the base physical Stage"
             )
-        reference = read_json(Path(run["path"]))
-        primary = read_json(args.evaluation_run_config.resolve(strict=True))
-        if (reference.get("stage_name") != primary.get("stage_name") or
-                reference.get("native_stage") != primary.get("native_stage") or
-                reference.get("fragment_spawn") != primary.get("fragment_spawn")):
+        if _monitor_environment(run["path"]) != _monitor_environment(args.evaluation_run_config):
             parser.error(
                 "native primary holdout must match the original base Stage "
                 "physics/palette/fragment configuration"

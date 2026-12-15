@@ -5,10 +5,11 @@ optimizer rounds. Model lineage, worker executable and fixed holdout evaluation
 remain session-owned; no second simulation or environment mutation path exists.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
-from native_training_artifacts import file_sha256
+from native_training_artifacts import file_sha256, load_unique_json, read_bounded_snapshot
 
 
 def _pin(path):
@@ -41,6 +42,51 @@ def _python_command(run, value, session_python):
     if python.is_absolute() or len(python.parts) > 1:
         return str((Path(run["path"]).parent / python).resolve())
     return value
+
+
+def _monitor_environment(path):
+    """Identify the authored environment independently of its episode seed plan."""
+    path = Path(path).resolve(strict=True)
+    run = _source(path)
+    cache = {}
+
+    def document_identity(value):
+        if not isinstance(value, str) or not value:
+            raise ValueError("native monitoring requires real environment files")
+        source = (path.parent / value).resolve(strict=True)
+        if source not in cache:
+            document = load_unique_json(read_bounded_snapshot(source, 256 << 20))
+            canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            cache[source] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return cache[source]
+
+    # These fields control execution, outputs or the number of repetitions.
+    # Preserve all other fields, including future physical configuration keys.
+    execution = {
+        "run_id", "python", "policy_worker", "model_manifest", "model_updates",
+        "connection_checkpoint", "notifications", "rollout_summary", "policy_capture",
+        "rollout_worlds", "rollout_world_start", "rollout_workers", "physics_workers",
+        "rounds_per_window", "delivery_every", "status_every_rounds", "timing_sample_period",
+        "episodes_per_world", "max_rounds", "levels",
+    }
+    environment = {key: value for key, value in run.items() if key not in execution}
+    episodes, ticks = run.get("episodes_per_world"), run.get("max_rounds")
+    if type(episodes) is not int or type(ticks) is not int or episodes < 1 or ticks < 1:
+        raise ValueError("native monitoring requires a valid episode budget")
+    environment["episode_tick_budget"] = (ticks + episodes - 1) // episodes
+    for key in ("collision_matrix", "stage_palette"):
+        if environment.get(key) is not None:
+            environment[key] = document_identity(environment[key])
+    levels = set()
+    for level in run["levels"]:
+        if not isinstance(level, dict):
+            raise ValueError("native monitoring requires valid source Levels")
+        physical = {key: value for key, value in level.items()
+                    if key not in ("world_id", "level_id", "seed", "episode_seeds")}
+        physical["scene"] = document_identity(physical.get("scene"))
+        levels.add(json.dumps(physical, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    environment["levels"] = sorted(levels)
+    return environment
 
 
 def load_curriculum(path, base_run, total_rounds, round_python, learner_slot, self_play):
@@ -128,12 +174,7 @@ def load_curriculum(path, base_run, total_rounds, round_python, learner_slot, se
                 )
             for source, value in zip(alternatives, paths):
                 holdout = validated_stage_run(value)
-                training_stage = _source(source["path"])
-                measured_stage = _source(holdout["path"])
-                if (training_stage.get("stage_name") != measured_stage.get("stage_name") or
-                        training_stage.get("native_stage") != measured_stage.get("native_stage") or
-                        training_stage.get("fragment_spawn") !=
-                            measured_stage.get("fragment_spawn")):
+                if _monitor_environment(source["path"]) != _monitor_environment(holdout["path"]):
                     raise ValueError(
                         "rotated monitoring must use the SAME source Stage "
                         "physics/palette/fragment configuration as the trained map"
