@@ -2183,7 +2183,6 @@ def _evaluate_poca_trajectory_batch(
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
     from mlagents.torch_utils import torch
-    from mlagents.trainers.torch_entities.utils import ModelUtils
     from bees_mlagents_structured_policy import (
         reset_training_slot_limits,
         set_training_slot_limits,
@@ -2301,15 +2300,15 @@ def _evaluate_poca_trajectory_batch(
 
     return (
         {
-            name: ModelUtils.to_numpy(value)
+            name: value.detach().cpu().numpy()
             for name, value in value_estimates.items()
         },
         {
-            name: ModelUtils.to_numpy(value)
+            name: value.detach().cpu().numpy()
             for name, value in baseline_estimates.items()
         },
         {
-            name: ModelUtils.to_numpy(value)
+            name: value.detach().cpu().numpy()
             for name, value in next_value_estimates.items()
         },
     )
