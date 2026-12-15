@@ -9,7 +9,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from native_training_artifacts import file_sha256, load_unique_json, read_bounded_snapshot
+from native_training_artifacts import (
+    file_sha256, load_unique_json, read_bounded_snapshot, read_pinned_json_snapshot,
+)
 
 
 def _pin(path):
@@ -19,18 +21,9 @@ def _pin(path):
     return {"path": str(path), "sha256": file_sha256(path)}
 
 
-def _pinned_document(pin):
-    """Parse the same bounded bytes whose identity the session approved."""
-    path = Path(pin["path"])
-    raw = read_bounded_snapshot(path, 256 << 20)
-    if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
-        raise ValueError(f"native curriculum document changed after pinning: {path}")
-    return load_unique_json(raw.decode("utf-8"))
-
-
 def _source(pin):
     path = pin["path"]
-    document = _pinned_document(pin)
+    document = read_pinned_json_snapshot(pin)
     if (not isinstance(document, dict) or
             not isinstance(document.get("levels"), list) or not document["levels"] or
             "rollout_bundles" in document or document.get("hivemind") or
@@ -106,7 +99,7 @@ def load_curriculum(path, base_run, total_rounds, round_python, learner_slot, se
       {"schema_version":1,"stages":[{"start_round":5,"run_config":"hard.run.json"}]}
     """
     plan = _pin(path)
-    document = _pinned_document(plan)
+    document = read_pinned_json_snapshot(plan)
     if (not isinstance(document, dict) or document.get("schema_version") != 1 or
             set(document) not in (
                 {"schema_version", "stages"}, {"schema_version", "rotation"}

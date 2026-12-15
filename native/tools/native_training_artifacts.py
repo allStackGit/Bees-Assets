@@ -97,6 +97,18 @@ def read_json_snapshot(path: Path, max_bytes: int):
     return raw, value
 
 
+def read_pinned_json_snapshot(pin, max_bytes=256 << 20):
+    """Read and parse the exact document approved by a source pin."""
+    path = Path(pin["path"])
+    raw = read_bounded_snapshot(path, max_bytes)
+    if hashlib.sha256(raw).hexdigest() != pin["sha256"]:
+        raise ValueError(f"native document changed after pinning: {path}")
+    value = load_unique_json(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"expected JSON object: {path}")
+    return value
+
+
 class DigestWriter:
     """Hash the exact bytes written to a sequential artifact stream."""
 

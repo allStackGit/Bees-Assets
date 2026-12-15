@@ -19,6 +19,7 @@ from native_training_artifacts import (
     combined_rollout_lifecycle_metrics,
     combined_physics_collision_work,
     policy_runtime_sha256, native_source_runtime_sha256,
+    read_pinned_json_snapshot,
 )
 from native_gpu_allocation import GPU_MASK_ENVIRONMENTS
 from native_mission_contract import (
@@ -50,10 +51,12 @@ def read_unique_json(path):
     return read_unique_json_document(path)[1]
 
 
-def read_plan(path):
-    return _validate_collector_plan(
-        read_unique_json(path)
-    )
+def read_plan(path, *, sha256=None):
+    document = (read_unique_json(path) if sha256 is None else
+                read_pinned_json_snapshot(
+                    {"path": str(path), "sha256": sha256}, MAX_DISTRIBUTED_JSON_BYTES,
+                ))
+    return _validate_collector_plan(document)
 
 
 def derive_hub_resource_plan(hub_plan, total_worlds):

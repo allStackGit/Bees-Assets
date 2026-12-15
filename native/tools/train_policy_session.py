@@ -39,6 +39,7 @@ from native_training_artifacts import (atomic_json, check_learner, file_sha256,
                                        native_input_dependencies,
                                        learner_runtime_sha256,
                                        check_native_input_dependencies,
+                                       read_pinned_json_snapshot,
                                        native_manifest_model_dependencies)
 from native_bundle_receiver import BundleReceiver
 from transfer_policy_inputs import export_inputs
@@ -2432,7 +2433,7 @@ def main():
     run = pinned(args.run_config)
     trainer = pinned(args.trainer_config)
     checkpoint = pinned(args.checkpoint)
-    config = read_json(Path(run["path"]))
+    config = read_pinned_json_snapshot(run)
     if not isinstance(config, dict) or "rollout_bundles" in config or config.get("hivemind"):
         parser.error("session requires a model-only native Level configuration")
     python_value = config.get("python")
@@ -2459,7 +2460,7 @@ def main():
     check_learner(Path(manifest["path"]), Path(checkpoint["path"]), args.learner_slot)
     self_play = None
     if args.self_play_opponent_slot is not None:
-        models = read_json(Path(manifest["path"]))["models"]
+        models = read_pinned_json_snapshot(manifest)["models"]
         opponent = [
             model for model in models if model.get("slot") == args.self_play_opponent_slot
         ]
@@ -2563,7 +2564,8 @@ def main():
             recipe["bundle_archive_inbox"] = str(archive_inbox)
         recipe["collector_timeout_seconds"] = args.collector_timeout_seconds
         if args.distributed_plan is not None:
-            read_plan(Path(recipe["distributed_plan"]["path"]))
+            plan = recipe["distributed_plan"]
+            read_plan(Path(plan["path"]), sha256=plan["sha256"])
         if args.auto_balance_collectors or args.hub_auto_worlds is not None:
             recipe["auto_balance_collectors"] = True
         if args.hub_dispatch_plan is not None:
@@ -2650,7 +2652,7 @@ def main():
             if file_sha256(Path(hub_plan["path"])) != hub_plan["sha256"]:
                 raise ValueError("Hub resource allocation changed before native session setup")
             derived = derive_hub_resource_plan(
-                read_json(Path(hub_plan["path"])), args.hub_auto_worlds,
+                read_pinned_json_snapshot(hub_plan), args.hub_auto_worlds,
             )
             allocation_path = root / "hub-derived-collectors.json"
             if args.resume:
@@ -2944,7 +2946,9 @@ def main():
                     root / f"collection-round-{index:05d}.json"
                 ).exists()
                 collection_start = time.monotonic()
-                allocation_plan = read_plan(plan_path)
+                allocation_plan = read_plan(
+                    plan_path, sha256=recipe["distributed_plan"]["sha256"],
+                )
                 if recipe.get("auto_balance_collectors"):
                     allocation_plan, balancing = balanced_round_plan(
                         root, allocation_plan, completed, index,
@@ -2956,7 +2960,7 @@ def main():
                     }), flush=True)
                 if holdout_intervals and not finish_optimizer:
                     verify_round_holdout_seeds(
-                        read_json(Path(stage_run["path"])), seed_offset,
+                        read_pinned_json_snapshot(stage_run), seed_offset,
                         [(row["world_start"], row["world_count"])
                          for row in allocation_plan["collectors"]], holdout_intervals,
                     )
@@ -3056,7 +3060,7 @@ def main():
                     pinned_plan = recipe["hub_dispatch_plan"]
                     if file_sha256(Path(pinned_plan["path"])) != pinned_plan["sha256"]:
                         raise ValueError("approved native Hub machine/resource dispatch plan changed")
-                    approved_hub_plan = read_json(Path(pinned_plan["path"]))
+                    approved_hub_plan = read_pinned_json_snapshot(pinned_plan)
                     node = shutil.which("node")
                     if node is None:
                         raise ValueError("Node.js is required for native Experiment Hub round dispatch")
@@ -3169,7 +3173,7 @@ def main():
                     ])
             else:
                 if holdout_intervals and not finish_optimizer:
-                    source = read_json(Path(stage_run["path"]))
+                    source = read_pinned_json_snapshot(stage_run)
                     worlds = (args.rollout_worlds if args.rollout_worlds is not None
                               else source.get("rollout_worlds"))
                     start = (args.rollout_world_start if args.rollout_world_start is not None
