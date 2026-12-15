@@ -12,7 +12,6 @@ from bees_mlagents_ppo_compat import (
     BEES_OBSERVATION_SIZE,
     _POCA_GROUP_BATCH_STATE,
     _POCA_NSIGHT_STATE,
-    _POCA_OPTIMIZATIONS,
     _POCA_TIMING_STATE,
     _POCA_UPDATE_CACHE_STATE,
     _POLICY_DIMENSION_MASK_STATE,
@@ -168,7 +167,7 @@ def native_poca_update_policy(self):
         )
     shard_batch_size = batch_size // native_workers
     update_started = time.perf_counter()
-    diagnostics_enabled = _POCA_OPTIMIZATIONS.diagnostics_enabled
+    diagnostics_enabled = compat._POCA_OPTIMIZATIONS.diagnostics_enabled
     _POCA_TIMING_STATE.timing_totals = {} if diagnostics_enabled else None
     _POCA_TIMING_STATE.timing_counts = {} if diagnostics_enabled else None
     _POCA_TIMING_STATE.timing_samples = {} if diagnostics_enabled else None
@@ -312,17 +311,17 @@ def native_poca_update_policy(self):
             f"minibatches={total_minibatches} "
             f"factorized={'on' if factorized_poca else 'off'} "
             f"group_width={group_observation_width} "
-            f"sync_cleanup={'on' if _POCA_OPTIMIZATIONS.effective_sync_cleanup else 'off'} "
-            f"stream_shards={_POCA_OPTIMIZATIONS.stream_shards} "
-            f"prefetch={'on' if _POCA_OPTIMIZATIONS.minibatch_prefetch else 'off'} "
+            f"sync_cleanup={'on' if compat._POCA_OPTIMIZATIONS.effective_sync_cleanup else 'off'} "
+            f"stream_shards={compat._POCA_OPTIMIZATIONS.stream_shards} "
+            f"prefetch={'on' if compat._POCA_OPTIMIZATIONS.minibatch_prefetch else 'off'} "
             f"cpu_prepare={'on' if cpu_preparer is not None and cpu_preparer.enabled else 'off'} "
             f"cpu_prepare_workers={cpu_preparer.workers if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_affinity_cpus={cpu_preparer.effective_cpus if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_torch_threads={cpu_preparer.torch_threads if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_budget={cpu_preparer.cpu_budget if cpu_preparer is not None and cpu_preparer.enabled else 0} "
             f"cpu_prepare_mode={('full' if cpu_preparer.full_minibatch else 'group-only') if cpu_preparer is not None and cpu_preparer.enabled else 'off'} "
-            f"critic_baseline_overlap={'on' if _POCA_OPTIMIZATIONS.critic_baseline_overlap else 'off'} "
-            f"cuda_graphs={'on' if _POCA_OPTIMIZATIONS.cuda_graphs else 'off'} "
+            f"critic_baseline_overlap={'on' if compat._POCA_OPTIMIZATIONS.critic_baseline_overlap else 'off'} "
+            f"cuda_graphs={'on' if compat._POCA_OPTIMIZATIONS.cuda_graphs else 'off'} "
             f"tensor_cache={'on' if tensor_cache is not None else 'off'} "
             f"cache_storage={device_cache['storage']} "
             f"source_buffer_fields_released={device_cache.get('source_fields_released', 0)} "
@@ -1604,13 +1603,13 @@ def masked_poca_update(self, batch, num_sequences):
         cached.get("observation_dedup")
         if (
             cached is not None
-            and _POCA_OPTIMIZATIONS.stream_shards == 1
-            and not _POCA_OPTIMIZATIONS.critic_baseline_overlap
+            and compat._POCA_OPTIMIZATIONS.stream_shards == 1
+            and not compat._POCA_OPTIMIZATIONS.critic_baseline_overlap
         )
         else None
     )
 
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         reset_training_faction_rows,
         reset_training_packed_entity_plan,
         reset_training_slot_limits,

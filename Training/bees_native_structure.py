@@ -18,13 +18,23 @@ from bees_native_policy_contract import (
 class Initialization(Enum):
     Zero = 0
     KaimingHeNormal = 1
+    Normal = 2
+    XavierGlorotUniform = 3
 
 
-def linear_layer(input_size, output_size, *, kernel_init, kernel_gain, bias_init=Initialization.Zero):
-    if kernel_init != Initialization.KaimingHeNormal or bias_init != Initialization.Zero:
-        raise ValueError("unsupported Bees layer initialization")
+def linear_layer(input_size, output_size, *, kernel_init=Initialization.XavierGlorotUniform,
+                 kernel_gain=1.0, bias_init=Initialization.Zero):
+    if bias_init != Initialization.Zero:
+        raise ValueError("unsupported Bees bias initialization")
     layer = nn.Linear(input_size, output_size)
-    nn.init.kaiming_normal_(layer.weight, nonlinearity="linear")
+    if kernel_init == Initialization.KaimingHeNormal:
+        nn.init.kaiming_normal_(layer.weight, nonlinearity="linear")
+    elif kernel_init == Initialization.Normal:
+        nn.init.normal_(layer.weight)
+    elif kernel_init == Initialization.XavierGlorotUniform:
+        nn.init.xavier_uniform_(layer.weight)
+    else:
+        raise ValueError("unsupported Bees kernel initialization")
     with torch.no_grad():
         layer.weight.mul_(kernel_gain)
     nn.init.zeros_(layer.bias)
@@ -37,14 +47,15 @@ class Swish(nn.Module):
 
 
 class LinearEncoder(nn.Module):
-    def __init__(self, input_size, num_layers, hidden_size):
+    def __init__(self, input_size, num_layers, hidden_size,
+                 kernel_init=Initialization.KaimingHeNormal, kernel_gain=1.0):
         super().__init__()
         layers = []
         for index in range(max(1, num_layers)):
             layers.extend((
                 linear_layer(
                     input_size if index == 0 else hidden_size, hidden_size,
-                    kernel_init=Initialization.KaimingHeNormal, kernel_gain=1.0,
+                    kernel_init=kernel_init, kernel_gain=kernel_gain,
                 ),
                 Swish(),
             ))

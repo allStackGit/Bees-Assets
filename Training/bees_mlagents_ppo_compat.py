@@ -517,7 +517,7 @@ def _bees_bc_weapon_activity(policy, mini_batch):
 
     import numpy as np
     from mlagents.trainers.trajectory import ObsUtil
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         BEES_OBSERVATION_SIZE,
         SELF_WEAPON_SIZE,
         SELF_WEAPON_START,
@@ -917,7 +917,7 @@ def _structured_training_slot_limits(
         from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
         observation_fields = lambda count: ObsUtil.from_buffer(batch, count)
         group_observation_key = GroupObsUtil.get_name_at
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         ALLY_COUNT,
         ALLY_SIZE,
         ALLY_START,
@@ -1679,7 +1679,7 @@ def _poca_structured_slot_profile(cache):
     """Describe actual occupied structured prefixes without changing training tensors."""
 
     import numpy as np
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         ALLY_COUNT,
         ALLY_SIZE,
         ALLY_START,
@@ -2161,7 +2161,7 @@ def _evaluate_poca_trajectory_batch(
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
     from mlagents.torch_utils import torch
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         reset_training_slot_limits,
         set_training_slot_limits,
     )
@@ -2797,7 +2797,7 @@ def _build_poca_group_obs_cache(
     else:
         from mlagents.trainers.trajectory import GroupObsUtil
         group_observation_key = GroupObsUtil.get_name_at
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         EPISODE_PROGRESS_INDEX,
         FACTION_INDEX,
     )
@@ -3619,7 +3619,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                 torch.float32,
             )
 
-    from bees_mlagents_structured_policy import FACTION_INDEX
+    from bees_native_structure import FACTION_INDEX
     faction_values = (
         current_obs[0][:, FACTION_INDEX]
         .detach()
@@ -4366,7 +4366,7 @@ def _poca_current_obs_slot_limits(current_obs):
     """Find exact occupied structured prefixes in selected focal observations."""
 
     import numpy as np
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         ALLY_COUNT,
         ALLY_SIZE,
         ALLY_START,
@@ -4488,7 +4488,7 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
 
     import numpy as np
     from mlagents.torch_utils import torch
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         ALLY_COUNT,
         ALLY_SIZE,
         ALLY_START,
@@ -4650,7 +4650,7 @@ def _poca_build_observation_dedup_plan(cached):
 
     import numpy as np
     from mlagents.torch_utils import torch
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         EPISODE_PROGRESS_INDEX,
         FACTION_INDEX,
     )
@@ -4991,7 +4991,7 @@ def _poca_parallel_forward(
 
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         reset_training_faction_rows,
         set_training_faction_rows,
     )
@@ -5906,7 +5906,7 @@ def _poca_full_cuda_graph_update(
 
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.utils import ModelUtils
-    from bees_mlagents_structured_policy import (
+    from bees_native_structure import (
         reset_training_faction_graph_plan,
         set_training_faction_graph_plan,
     )
@@ -6501,8 +6501,6 @@ def install_inactive_continuous_action_masking(
 
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
-    from mlagents.trainers.torch_entities.networks import Critic
-    from mlagents.trainers.torch_entities.decoders import ValueHeads
     if trainer_hooks:
         from mlagents.trainers.torch_entities.utils import ModelUtils
         from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
@@ -6575,533 +6573,14 @@ def install_inactive_continuous_action_masking(
         original_bc_loss = None
 
     def optimized_multi_agent_forward(
-        self,
-        obs_only,
-        obs,
-        actions,
-        memories=None,
-        sequence_length=1,
+        self, obs_only, obs, actions, memories=None, sequence_length=1,
     ):
-        """Batch Bees group-member encoding and reuse it across POCA value/baseline."""
+        from bees_native_critic import native_multi_agent_forward
 
-        valid_rows = getattr(_POCA_GROUP_BATCH_STATE, "valid_rows", None)
-        cache = getattr(_POCA_GROUP_BATCH_STATE, "encoded_cache", None)
-        dedup_plan = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
-        graph_plan = getattr(_POCA_GROUP_BATCH_STATE, "graph_plan", None)
-        if (
-            (valid_rows is None and graph_plan is None)
-            or cache is None
-            or not getattr(self.observation_encoder, "_bees", False)
-            or len(getattr(self.observation_encoder, "processors", ())) != 1
-        ):
-            return original_multi_agent_forward(
-                self,
-                obs_only,
-                obs,
-                actions,
-                memories=memories,
-                sequence_length=sequence_length,
-            )
-
-        from mlagents.torch_utils import torch
-
-        groupmate_count = (
-            int(graph_plan["group_count"])
-            if graph_plan is not None
-            else len(valid_rows)
+        return native_multi_agent_forward(
+            self, obs_only, obs, actions, memories, sequence_length,
+            fallback=original_multi_agent_forward,
         )
-        if len(obs) > groupmate_count or max(0, len(obs_only) - 1) > groupmate_count:
-            return original_multi_agent_forward(
-                self,
-                obs_only,
-                obs,
-                actions,
-                memories=memories,
-                sequence_length=sequence_length,
-            )
-        if obs and len(actions) != len(obs):
-            return original_multi_agent_forward(
-                self,
-                obs_only,
-                obs,
-                actions,
-                memories=memories,
-                sequence_length=sequence_length,
-            )
-
-        reference_members = obs_only if obs_only else obs
-        if not reference_members or len(reference_members[0]) != 1:
-            return original_multi_agent_forward(
-                self,
-                obs_only,
-                obs,
-                actions,
-                memories=memories,
-                sequence_length=sequence_length,
-            )
-        batch_size = int(reference_members[0][0].shape[0])
-        encoded_size = int(self.observation_encoder.total_enc_size)
-
-        def dedup_unique_encoding():
-            if dedup_plan is None:
-                return None
-            unique_obs = dedup_plan.get("unique_obs")
-            if (
-                not isinstance(unique_obs, list)
-                or len(unique_obs) != 1
-                or unique_obs[0].device != reference_members[0][0].device
-            ):
-                return None
-            cache_key = ("dedup-unique", id(self))
-            encoded = cache.get(cache_key)
-            if encoded is None:
-                packed_plan = dedup_plan.get("packed_entity_plan")
-                if packed_plan is None:
-                    encoded = self.observation_encoder(unique_obs)
-                else:
-                    from bees_mlagents_structured_policy import (
-                        reset_training_packed_entity_plan,
-                        reset_training_packed_entity_scope,
-                        set_training_packed_entity_plan,
-                        set_training_packed_entity_scope,
-                    )
-
-                    plan_token = set_training_packed_entity_plan(
-                        packed_plan
-                    )
-                    scope_token = set_training_packed_entity_scope(
-                        "full"
-                    )
-                    try:
-                        encoded = self.observation_encoder(unique_obs)
-                    finally:
-                        reset_training_packed_entity_scope(
-                            scope_token
-                        )
-                        reset_training_packed_entity_plan(
-                            plan_token
-                        )
-                cache[cache_key] = encoded
-            return encoded
-
-        def encode_members(
-            members,
-            member_valid_rows,
-            dedup_mappings=None,
-        ):
-            if graph_plan is not None:
-                has_current = bool(
-                    member_valid_rows
-                    and member_valid_rows[0] is None
-                )
-                current_members = members[:1] if has_current else []
-                group_members = members[1:] if has_current else members
-                outputs = []
-
-                if current_members:
-                    source = current_members[0][0]
-                    cache_key = id(source)
-                    encoded = cache.get(cache_key)
-                    if encoded is None:
-                        encoded = self.observation_encoder([source])
-                        cache[cache_key] = encoded
-                    outputs.append(encoded)
-
-                if group_members:
-                    entries = graph_plan["positions"][: len(group_members)]
-                    cached_group = [
-                        cache.get(id(member[0]))
-                        for member in group_members
-                    ]
-                    if all(value is not None for value in cached_group):
-                        outputs.extend(cached_group)
-                        return outputs
-
-                    selected = []
-                    for member, entry in zip(group_members, entries):
-                        source = member[0]
-                        selected.append(
-                            source.index_select(0, entry["indices"])
-                        )
-                    merged = (
-                        selected[0]
-                        if len(selected) == 1
-                        else torch.cat(selected, dim=0)
-                    )
-                    merged_encoded = self.observation_encoder([merged])
-
-                    offset = 0
-                    encoded_group = []
-                    for member, entry in zip(group_members, entries):
-                        bucket = int(entry["bucket"])
-                        part = merged_encoded[offset : offset + bucket]
-                        offset += bucket
-                        part = part * entry["mask"]
-                        encoded = part.new_zeros(
-                            (batch_size, encoded_size)
-                        ).index_add(
-                            0,
-                            entry["indices"],
-                            part,
-                        )
-                        cache[id(member[0])] = encoded
-                        encoded_group.append(encoded)
-                    outputs.extend(encoded_group)
-                return outputs
-
-            outputs = [None] * len(members)
-            pending = []
-            unique_encoded = (
-                dedup_unique_encoding()
-                if dedup_mappings is not None
-                else None
-            )
-
-            for position, (member, valid) in enumerate(zip(members, member_valid_rows)):
-                if len(member) != 1 or int(member[0].shape[0]) != batch_size:
-                    raise RuntimeError(
-                        "Bees POCA optimized group encoder received an unexpected observation shape."
-                    )
-                source = member[0]
-                cache_key = id(source)
-                cached = cache.get(cache_key)
-                if cached is not None:
-                    outputs[position] = cached
-                    continue
-
-                mapping = (
-                    dedup_mappings[position]
-                    if (
-                        unique_encoded is not None
-                        and position < len(dedup_mappings)
-                    )
-                    else None
-                )
-                if mapping is not None:
-                    count = batch_size if valid is None else int(len(valid))
-                    expected = count
-                    if (
-                        mapping.device == source.device
-                        and int(mapping.numel()) == expected
-                    ):
-                        encoded = _poca_expand_dedup_encoding(
-                            unique_encoded,
-                            mapping,
-                            valid,
-                            batch_size,
-                        )
-                        if int(encoded.shape[1]) != encoded_size:
-                            raise RuntimeError(
-                                "POCA dedup encoded width changed unexpectedly."
-                            )
-                        cache[cache_key] = encoded
-                        outputs[position] = encoded
-                        continue
-
-                count = batch_size if valid is None else int(len(valid))
-                if count == 0:
-                    encoded = source.new_zeros((batch_size, encoded_size))
-                    cache[cache_key] = encoded
-                    outputs[position] = encoded
-                    continue
-                pending.append((position, member, valid, count, cache_key))
-
-            offset = 0
-            while offset < len(pending):
-                chunk = []
-                chunk_rows = 0
-                while offset < len(pending):
-                    record = pending[offset]
-                    if chunk and chunk_rows + record[3] > POCA_ENCODER_CHUNK_ROWS:
-                        break
-                    chunk.append(record)
-                    chunk_rows += record[3]
-                    offset += 1
-
-                selected = []
-                prepared = []
-                for position, member, valid, count, cache_key in chunk:
-                    source = member[0]
-                    if valid is None:
-                        selected_source = source
-                        index = None
-                    else:
-                        index = torch.as_tensor(
-                            valid,
-                            dtype=torch.long,
-                            device=source.device,
-                        )
-                        selected_source = source.index_select(0, index)
-                    selected.append(selected_source)
-                    prepared.append(
-                        (position, valid, count, cache_key, index, source)
-                    )
-
-                merged = selected[0] if len(selected) == 1 else torch.cat(selected, dim=0)
-                merged_encoded = self.observation_encoder([merged])
-
-                encoded_offset = 0
-                for position, valid, count, cache_key, index, source in prepared:
-                    part = merged_encoded[encoded_offset : encoded_offset + count]
-                    encoded_offset += count
-                    if valid is None:
-                        encoded = part
-                    else:
-                        encoded = part.new_zeros((batch_size, encoded_size)).index_copy(
-                            0,
-                            index,
-                            part,
-                        )
-                    cache[cache_key] = encoded
-                    outputs[position] = encoded
-
-            return outputs
-
-        self_attn_masks = []
-        self_attn_inputs = []
-
-        if graph_plan is not None:
-            dedup_plan = None
-        group_dedup_mappings = (
-            dedup_plan.get("group_inverse", ())
-            if dedup_plan is not None
-            else None
-        )
-        current_dedup_mapping = (
-            dedup_plan.get("current_inverse")
-            if dedup_plan is not None
-            else None
-        )
-
-        if obs:
-            obs_attn_mask = self._get_masks_from_nans(obs)
-            encoded_obs = encode_members(
-                obs,
-                valid_rows[: len(obs)],
-                (
-                    group_dedup_mappings[: len(obs)]
-                    if group_dedup_mappings is not None
-                    else None
-                ),
-            )
-            # Groupmate action flattening is a major small-kernel hotspot in
-            # ML-Agents 1.1.0: AgentAction.to_flat() one-hots every branch for
-            # every group position independently. Stack the group dimension first
-            # so each discrete branch needs one one-hot kernel, not one per agent.
-            encoded_tensor = torch.stack(encoded_obs, dim=1)
-            continuous_actions = torch.stack(
-                [action.continuous_tensor for action in actions],
-                dim=1,
-            )
-            discrete_one_hot = []
-            for branch_index, branch_size in enumerate(
-                self.action_spec.discrete_branches
-            ):
-                branch_actions = torch.stack(
-                    [
-                        action.discrete_list[branch_index]
-                        for action in actions
-                    ],
-                    dim=1,
-                ).reshape(batch_size, len(actions))
-                discrete_one_hot.append(
-                    torch.nn.functional.one_hot(
-                        branch_actions.long(),
-                        int(branch_size),
-                    ).to(dtype=continuous_actions.dtype)
-                )
-            flat_actions = torch.cat(
-                [
-                    continuous_actions,
-                    torch.cat(discrete_one_hot, dim=2),
-                ],
-                dim=2,
-            )
-            f_inp = torch.cat(
-                [encoded_tensor, flat_actions],
-                dim=2,
-            )
-            self_attn_masks.append(obs_attn_mask)
-            self_attn_inputs.append(self.obs_action_encoder(None, f_inp))
-
-        if obs_only:
-            obs_only_attn_mask = self._get_masks_from_nans(obs_only)
-            obs_only_valid_rows = [None]
-            if len(obs_only) > 1:
-                obs_only_valid_rows.extend(valid_rows[: len(obs_only) - 1])
-            obs_only_dedup_mappings = None
-            if (
-                current_dedup_mapping is not None
-                and group_dedup_mappings is not None
-            ):
-                obs_only_dedup_mappings = [
-                    current_dedup_mapping,
-                    *group_dedup_mappings[: max(0, len(obs_only) - 1)],
-                ]
-            encoded_obs_only = encode_members(
-                obs_only,
-                obs_only_valid_rows,
-                obs_only_dedup_mappings,
-            )
-            g_inp = torch.stack(encoded_obs_only, dim=1)
-            self_attn_masks.append(obs_only_attn_mask)
-            self_attn_inputs.append(self.obs_encoder(None, g_inp))
-
-        if not self_attn_inputs:
-            return original_multi_agent_forward(
-                self,
-                obs_only,
-                obs,
-                actions,
-                memories=memories,
-                sequence_length=sequence_length,
-            )
-
-        encoded_entity = torch.cat(self_attn_inputs, dim=1)
-        combined_mask = torch.cat(self_attn_masks, dim=1)
-
-        # The vendor ResidualSelfAttention computes Q/K/V for every padded group slot,
-        # even though padded keys are forced to -1e6 and padded queries are discarded
-        # by the final masked average.  Pack real agents to the front and run the same
-        # attention module in small width buckets.  The same learned layers, masks and
-        # averaging are used; only zero-gradient padded work is skipped.
-        encoded_state = None
-        sparse_poca_shape = bool(
-            valid_rows is not None
-            and (
-                (
-                    not obs
-                    and len(obs_only) == len(valid_rows) + 1
-                )
-                or (
-                    len(obs) == len(valid_rows)
-                    and len(obs_only) == 1
-                )
-            )
-        )
-        if (
-            graph_plan is None
-            and sparse_poca_shape
-            and batch_size >= 64
-        ):
-            import numpy as np
-
-            row_counts = np.ones((batch_size,), dtype=np.int32)
-            for rows in valid_rows:
-                row_counts[np.asarray(rows, dtype=np.int64)] += 1
-
-            dense_width = int(encoded_entity.shape[1])
-            bucket_rows = {}
-            packed_slots = 0
-            for row_index, count in enumerate(row_counts):
-                count = max(1, min(int(count), dense_width))
-                width = min(
-                    dense_width,
-                    max(4, ((count + 3) // 4) * 4),
-                )
-                bucket_rows.setdefault(width, []).append(row_index)
-                packed_slots += width
-
-            dense_slots = batch_size * dense_width
-            if packed_slots * 4 <= dense_slots * 3:
-                sparse_started = time.perf_counter()
-                sparse_output = encoded_entity.new_zeros(
-                    (batch_size, int(encoded_entity.shape[2]))
-                )
-                valid_mask = combined_mask < 0.5
-                for width, cpu_rows in sorted(bucket_rows.items()):
-                    rows = torch.as_tensor(
-                        cpu_rows,
-                        dtype=torch.long,
-                        device=encoded_entity.device,
-                    )
-                    bucket_entities = encoded_entity.index_select(0, rows)
-                    bucket_valid = valid_mask.index_select(0, rows)
-                    bucket_counts = torch.as_tensor(
-                        row_counts[np.asarray(cpu_rows, dtype=np.int64)],
-                        dtype=torch.long,
-                        device=encoded_entity.device,
-                    )
-                    ranks = torch.cumsum(
-                        bucket_valid.to(dtype=torch.long),
-                        dim=1,
-                    ) - 1
-                    active = torch.nonzero(
-                        bucket_valid,
-                        as_tuple=False,
-                    )
-                    active_ranks = ranks[
-                        active[:, 0],
-                        active[:, 1],
-                    ]
-                    selected = bucket_entities[
-                        active[:, 0],
-                        active[:, 1],
-                    ]
-                    packed = bucket_entities.new_zeros(
-                        (
-                            len(cpu_rows),
-                            int(width),
-                            int(bucket_entities.shape[2]),
-                        )
-                    ).index_put(
-                        (active[:, 0], active_ranks),
-                        selected,
-                    )
-                    packed_mask = (
-                        torch.arange(
-                            int(width),
-                            device=encoded_entity.device,
-                        ).unsqueeze(0)
-                        >= bucket_counts.unsqueeze(1)
-                    ).to(dtype=combined_mask.dtype)
-                    bucket_output = self.self_attn(
-                        packed,
-                        [packed_mask],
-                    )
-                    sparse_output = sparse_output.index_copy(
-                        0,
-                        rows,
-                        bucket_output,
-                    )
-                encoded_state = sparse_output
-                _poca_record_timing(
-                    "critic_sparse_attention",
-                    time.perf_counter() - sparse_started,
-                )
-
-        if encoded_state is None:
-            encoded_state = self.self_attn(
-                encoded_entity,
-                self_attn_masks,
-            )
-
-        flipped_masks = 1 - combined_mask
-        num_agents = torch.sum(flipped_masks, dim=1, keepdim=True)
-        freeze_max_agents = bool(
-            getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
-        )
-        if not freeze_max_agents:
-            # Keep POCA's running maximum on-device in every mode. Tensor.item()
-            # forces a host/device rendezvous for both the value and baseline
-            # forwards on each PPO minibatch.
-            with torch.no_grad():
-                candidate = torch.max(num_agents).to(
-                    dtype=self._current_max_agents.dtype,
-                    device=self._current_max_agents.device,
-                )
-                self._current_max_agents.copy_(
-                    torch.maximum(self._current_max_agents, candidate)
-                )
-
-        num_agents = num_agents * 2.0 / self._current_max_agents - 1
-        encoding = self.linear_encoder(encoded_state)
-        if self.use_lstm:
-            encoding = encoding.reshape([-1, sequence_length, self.h_size])
-            encoding, memories = self.lstm(encoding, memories)
-            encoding = encoding.reshape([-1, self.m_size // 2])
-        encoding = torch.cat([encoding, num_agents], dim=1)
-        return encoding, memories
 
     def masked_bc_update_batch(self, mini_batch_demo, n_sequences):
         _BC_MASK_STATE.weapon_activity = _bees_bc_weapon_activity(
@@ -7697,7 +7176,7 @@ def install_inactive_continuous_action_masking(
         agent_id="",
     ):
         from mlagents.torch_utils import torch
-        from bees_mlagents_structured_policy import (
+        from bees_native_structure import (
             reset_training_slot_limits,
             set_training_slot_limits,
         )
@@ -7891,16 +7370,11 @@ def install_inactive_continuous_action_masking(
         )
         POCATrainer._update_policy = weighted_poca_update_policy
 
-    from bees_native_poca_optimizer import (
-        create_native_poca_critic_type,
-        create_native_poca_optimizer_type,
-    )
+    from bees_native_critic import NativePocaValueNetwork
+    from bees_native_poca_optimizer import create_native_poca_optimizer_type
 
-    native_critic_type = create_native_poca_critic_type(
-        Critic, MultiAgentNetworkBody, ValueHeads,
-    )
     _NATIVE_POCA_OPTIMIZER_TYPE = create_native_poca_optimizer_type(
-        native_critic_type,
+        NativePocaValueNetwork,
         masked_poca_update,
     )
     if trainer_hooks:

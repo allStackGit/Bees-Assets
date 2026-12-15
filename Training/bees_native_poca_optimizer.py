@@ -886,67 +886,6 @@ class NativePocaDecayedValue:
         raise ValueError(f"unsupported native POCA schedule: {self.schedule}")
 
 
-def create_native_poca_critic_type(critic_base, network_body_type, value_heads_type):
-    """Build the checkpoint-compatible POCA critic under native ownership."""
-    import torch
-
-    def initialize(
-        self, stream_names, observation_specs, network_settings, action_spec,
-    ):
-        import torch
-
-        torch.nn.Module.__init__(self)
-        self.network_body = network_body_type(
-            observation_specs, network_settings, action_spec,
-        )
-        if network_settings.memory is not None:
-            encoding_size = network_settings.memory.memory_size // 2
-        else:
-            encoding_size = network_settings.hidden_units
-        self.value_heads = value_heads_type(stream_names, encoding_size + 1, 1)
-
-    def memory_size(self):
-        return self.network_body.memory_size
-
-    def update_normalization(self, buffer):
-        self.network_body.update_normalization(buffer)
-
-    def baseline(
-        self, obs_without_actions, obs_with_actions, memories=None,
-        sequence_length=1,
-    ):
-        obs, actions = obs_with_actions
-        encoding, memories = self.network_body(
-            obs_only=[obs_without_actions], obs=obs, actions=actions,
-            memories=memories, sequence_length=sequence_length,
-        )
-        return self.forward(encoding, memories, sequence_length)
-
-    def critic_pass(self, obs, memories=None, sequence_length=1):
-        encoding, memories = self.network_body(
-            obs_only=obs, obs=[], actions=[], memories=memories,
-            sequence_length=sequence_length,
-        )
-        return self.forward(encoding, memories, sequence_length)
-
-    def forward(self, encoding, memories=None, sequence_length=1):
-        return self.value_heads(encoding), memories
-
-    return type(
-        "NativePocaValueNetwork",
-        (torch.nn.Module, critic_base),
-        {
-            "__module__": __name__,
-            "__init__": initialize,
-            "memory_size": property(memory_size),
-            "update_normalization": update_normalization,
-            "baseline": baseline,
-            "critic_pass": critic_pass,
-            "forward": forward,
-        },
-    )
-
-
 def create_native_poca_optimizer_type(critic_type, update_impl):
     """Bind the preserved POCA math to the native learner-owned optimizer."""
 
