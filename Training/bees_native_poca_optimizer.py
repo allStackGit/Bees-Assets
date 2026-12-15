@@ -583,6 +583,8 @@ def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
         (FieldKey.ENVIRONMENT_REWARDS, "individual rewards"),
         (FieldKey.GROUP_REWARD, "group rewards"),
     ):
+        if field_key not in buffer:
+            raise ValueError(f"native POCA {label} are missing")
         try:
             field = buffer[field_key]
             rows = np.asarray(field, dtype=np.float32)
@@ -597,10 +599,9 @@ def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
         if not np.isfinite(rows).all():
             raise ValueError(f"native POCA {label} contain non-finite values")
 
-    try:
-        groupmate_rewards = buffer[FieldKey.GROUPMATE_REWARDS]
-    except KeyError as error:
-        raise ValueError("native POCA groupmate rewards are missing") from error
+    if FieldKey.GROUPMATE_REWARDS not in buffer:
+        raise ValueError("native POCA groupmate rewards are missing")
+    groupmate_rewards = buffer[FieldKey.GROUPMATE_REWARDS]
     if len(groupmate_rewards) != trajectory_length:
         raise ValueError(
             "native POCA groupmate rewards do not match trajectory length"
