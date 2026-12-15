@@ -14,7 +14,7 @@ import re
 import time
 
 from native_training_artifacts import (
-    atomic_json, file_sha256, load_unique_json, native_source_contract_sha256,
+    atomic_json, file_sha256, load_unique_json, read_bounded_snapshot, native_source_contract_sha256,
     verified_source_scene_cache, combined_source_scene_cache,
     combined_rollout_lifecycle_metrics,
     combined_physics_collision_work,
@@ -40,11 +40,8 @@ MAX_BUNDLE_RECEIPT_BYTES = 2 * 1024 * 1024
 
 def read_unique_json_document(path):
     """Return the exact bounded bytes and parsed value of a JSON document."""
-    path = Path(path)
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_DISTRIBUTED_JSON_BYTES + 1)
-    if not raw or len(raw) > MAX_DISTRIBUTED_JSON_BYTES:
-        raise ValueError(f"distributed JSON document is empty or oversized: {path}")
+    path = Path(path).resolve(strict=True)
+    raw = read_bounded_snapshot(path, MAX_DISTRIBUTED_JSON_BYTES)
     return raw, load_unique_json(raw.decode("utf-8"))
 
 

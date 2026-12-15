@@ -40,16 +40,16 @@ def load_unique_json(data):
     )
 
 
-def read_json_snapshot(path: Path, max_bytes: int):
-    """Read and parse the same bounded regular-file bytes used for identity."""
+def read_bounded_snapshot(path: Path, max_bytes: int):
+    """Read stable bytes from a bounded, regular file without following links."""
     import stat
 
     if type(max_bytes) is not int or max_bytes < 1:
-        raise ValueError("JSON size limit must be positive")
+        raise ValueError("file size limit must be positive")
     path = Path(path)
     original = path.lstat()
     if not stat.S_ISREG(original.st_mode):
-        raise ValueError(f"JSON document must be a regular file: {path}")
+        raise ValueError(f"document must be a regular file: {path}")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     # Avoid blocking on a named pipe if the path changes before open.
     flags |= getattr(os, "O_NONBLOCK", 0)
@@ -57,13 +57,19 @@ def read_json_snapshot(path: Path, max_bytes: int):
         metadata = os.fstat(stream.fileno())
         if (not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(original, metadata) or
                 not 0 < metadata.st_size <= max_bytes):
-            raise ValueError(f"JSON document is not a bounded regular file: {path}")
+            raise ValueError(f"document is not a bounded regular file: {path}")
         raw = stream.read(max_bytes + 1)
         final = os.fstat(stream.fileno())
         if (len(raw) != metadata.st_size or final.st_size != metadata.st_size or
                 final.st_mtime_ns != metadata.st_mtime_ns or
                 final.st_ctime_ns != metadata.st_ctime_ns):
-            raise ValueError(f"JSON document changed while reading: {path}")
+            raise ValueError(f"document changed while reading: {path}")
+    return raw
+
+
+def read_json_snapshot(path: Path, max_bytes: int):
+    """Read and parse the same bounded regular-file bytes used for identity."""
+    raw = read_bounded_snapshot(path, max_bytes)
     value = load_unique_json(raw.decode("utf-8"))
     if not isinstance(value, dict):
         raise ValueError(f"expected JSON object: {path}")
@@ -210,14 +216,13 @@ def read_pinned_rollout_list(filename, digest):
     """
     source = Path(filename)
     if (not source.is_absolute() or source.is_symlink() or
-            source.resolve(strict=True) != source or not source.is_file() or
-            source.stat().st_size > 1024 * 1024 or
+            source.resolve(strict=True) != source or not isinstance(digest, str) or
             re.fullmatch(r"[a-f0-9]{64}", digest) is None):
         raise ValueError("invalid native collector pin list")
-    raw = source.read_bytes()
-    if len(raw) > 1024 * 1024 or hashlib.sha256(raw).hexdigest() != digest:
+    raw = read_bounded_snapshot(source, 1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("native collector pin list differs from its approved digest")
-    entries = json.loads(raw)
+    entries = load_unique_json(raw.decode("utf-8"))
     if not isinstance(entries, list) or not 1 <= len(entries) <= 256:
         raise ValueError("native collector pin list must contain 1–256 receipts")
     seen = set()
