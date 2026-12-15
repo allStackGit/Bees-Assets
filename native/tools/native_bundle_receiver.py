@@ -27,8 +27,10 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from native_training_artifacts import sync_directory, publish_new_file
-from transfer_policy_bundle import import_bundle_archive, completed_uploaded_bundle, BUNDLE_NAME
+from native_training_artifacts import sync_directory, publish_new_file, read_json_snapshot
+from transfer_policy_bundle import (
+    import_bundle_archive, completed_uploaded_bundle, BUNDLE_NAME, UPLOAD_RECEIPT,
+)
 from native_distributed_collection import verify_bundle
 
 CHUNK = 1024 * 1024
@@ -801,7 +803,15 @@ class BundleReceiver:
             # Revalidate the small receipt against the issued order, avoiding
             # another full read of every capture for a lost HTTP response.
             # The learner still verifies the capture bytes at ingestion.
-            verified = verify_bundle(Path(delivery["receipt"]), job, orders)
+            receipt_path = Path(delivery["receipt"])
+            _, acknowledgement = read_json_snapshot(receipt_path.parent / UPLOAD_RECEIPT, 4096)
+            if acknowledgement != {
+                "kind": "native_bundle_upload_acknowledgement", "collector_id": collector_id,
+                "archive_sha256": delivery["archive_sha256"],
+                "archive_bytes": delivery["archive_bytes"],
+            }:
+                raise ValueError("collector upload acknowledgement changed after publication")
+            verified = verify_bundle(receipt_path, job, orders)
             if verified["sha256"] != delivery["bundle_sha256"]:
                 raise ValueError("collector receipt changed after verified upload")
             receipt = dict(delivery)

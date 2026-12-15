@@ -26,6 +26,7 @@ from native_distributed_collection import (
 )
 from native_training_artifacts import (
     DigestWriter, file_sha256, sync_directory, publish_new_file, publish_new_directory,
+    read_json_snapshot,
 )
 
 
@@ -406,11 +407,7 @@ def completed_uploaded_bundle(inbox, job, orders):
             receipt.is_symlink() or not receipt.is_file() or
             acknowledgement.is_symlink() or not acknowledgement.is_file()):
         raise LookupError("collector upload has no durable acknowledgement")
-    if acknowledgement.stat().st_size > 4096:
-        raise ValueError("collector upload acknowledgement is oversized")
-    identity = load_unique_json(
-        acknowledgement.read_text(encoding="utf-8")
-    )
+    _, identity = read_json_snapshot(acknowledgement, 4096)
     if (not isinstance(identity, dict) or
             set(identity) != {"kind", "collector_id", "archive_sha256", "archive_bytes"} or
             identity["kind"] != "native_bundle_upload_acknowledgement" or

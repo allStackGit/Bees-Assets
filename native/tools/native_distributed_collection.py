@@ -525,13 +525,9 @@ def expected_gpu_allocation(job):
 def read_bundle_receipt(path):
     """Read the same bounded receipt bytes for local, archive and Hub consumers."""
     path = Path(path)
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+    if path.parent.is_symlink() or path.is_symlink():
         raise ValueError(f"distributed collector receipt is not an owned file: {path}")
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_BUNDLE_RECEIPT_BYTES + 1)
-    if not raw or len(raw) > MAX_BUNDLE_RECEIPT_BYTES:
-        raise ValueError(f"distributed collector receipt is empty or oversized: {path}")
-    return raw
+    return read_bounded_snapshot(path, MAX_BUNDLE_RECEIPT_BYTES)
 
 
 def same_json_value(actual, expected):
