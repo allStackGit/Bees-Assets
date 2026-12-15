@@ -1362,9 +1362,38 @@ def _structured_training_slot_limits(
     }
 
 
+def _poca_staged_action_span(parts, size):
+    """Return the single immutable numerical span of an exact admitted prefix."""
+    if not parts:
+        return None
+    marker = parts[0].get("_bees_staged_actions")
+    if marker is None:
+        return None
+    storage,first = marker
+    end = first
+    for part in parts:
+        marker = part.get("_bees_staged_actions")
+        if marker is None or marker[0] is not storage or marker[1]!=end:
+            return None
+        end += part["rows"]
+    return (storage,slice(first,end)) if end-first==size else None
+
+
+def _poca_buffer_action_span(buffer, size):
+    staged = getattr(buffer,"_bees_observation_chunks",None)
+    if (isinstance(buffer,_PocaPreparedUpdateBuffer) and buffer._stock is None
+            and staged is not None and staged.rows==size):
+        return _poca_staged_action_span(staged.chunks,size)
+    return None
+
+
 def _poca_prepared_group_counts(parts, size):
     """One authoritative membership column, including empty duel groups."""
     import numpy as np
+    span = _poca_staged_action_span(parts,size)
+    if span is not None:
+        storage,rows = span
+        return storage.counts[rows]
     counts = np.zeros(size, dtype=np.int32)
     start = 0
     for part in parts:
@@ -5512,6 +5541,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             return
         size = int(focal_ends[-1])
         maximum = max(part["groups"].shape[1] for part in parts)
+        focal_map = None
         if not maximum and size==len(selected):
             merged_pool,merged_masks,merged_ids = cohort,masks,wire_ids
             merged_weapons = cohort_weapons
@@ -5539,10 +5569,12 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             if cursor!=total:
                 raise RuntimeError("Incomplete native observation cohort union.")
             groups = np.full((size,maximum),-1,dtype=np.int32)
+            focal_map = np.empty(size,dtype=np.int64)
             for j,part in enumerate(parts):
+                first,last = int(focal_ends[j]),int(focal_ends[j+1])
+                focal_map[first:last] = maps[j][:part["rows"]]
                 local = part["groups"]
                 if local.shape[1]:
-                    first,last = int(focal_ends[j]),int(focal_ends[j+1])
                     dest = groups[first:last,:local.shape[1]]
                     valid = local>=0
                     dest[valid] = maps[j][local[valid]]
@@ -5563,6 +5595,12 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                   "movement":cohort_movement,"faction":cohort_faction,
                   "normalize_focal":normalize,"wire_identities":merged_ids,
                   "fingerprints":None,"_bees_group_counts":counts}
+        if focal_map is not None:
+            # The cohort already resolved every duplicate focal identity
+            # and group-only row. Reuse that exact map when other uploads
+            # cannot reference any of its identities.
+            merged["_bees_wire_focal_map"] = focal_map
+            merged["_bees_wire_range"] = (int(merged_ids.min()),int(merged_ids.max()))
         for j,part in enumerate(parts):
             first,last = int(focal_ends[j]),int(focal_ends[j+1])
             part["_bees_group_counts"] = counts[first:last]
@@ -5812,6 +5850,102 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, 
     return result
 
 
+class _PocaStagedActionStorage:
+    """Bounded final numerical columns, filled by existing FIFO staging workers."""
+    def __init__(self, capacity):
+        import numpy as np
+        from mlagents.trainers.buffer import BufferKey
+
+        self.capacity = capacity
+        self.cursor = 0
+        continuous = BEES_CONTINUOUS_ACTIONS
+        discrete = len(BEES_DISCRETE_BRANCHES)
+        self.log_probs = np.empty((capacity,continuous+discrete),dtype=np.float32)
+        self.counts = np.empty(capacity,dtype=np.int32)
+        self.weights = np.empty(capacity,dtype=np.float32)
+        self.columns = {
+            BufferKey.CONTINUOUS_ACTION:np.empty((capacity,continuous),dtype=np.float32),
+            BufferKey.DISCRETE_ACTION:np.empty((capacity,discrete),dtype=np.int64),
+            BufferKey.ACTION_MASK:np.empty((capacity,sum(BEES_DISCRETE_BRANCHES)),dtype=np.float32),
+            BufferKey.MASKS:np.empty(capacity,dtype=np.bool_),
+            BufferKey.CONTINUOUS_LOG_PROBS:self.log_probs[:,:continuous],
+            BufferKey.DISCRETE_LOG_PROBS:self.log_probs[:,continuous:],
+        }
+
+    def write(self, records):
+        import numpy as np
+        from mlagents.trainers.buffer import BufferKey
+        from bees_poca_compact_observations import complete_native_observation_cohorts
+
+        first = records[0][0]
+        end = records[-1][0]+records[-1][1][0]
+        for key,destination in self.columns.items():
+            arrays = []
+            for _,(count,fixed,_),_ in records:
+                column = fixed[key]
+                if isinstance(column,tuple):
+                    if sum(map(len,column))!=count:
+                        raise ValueError("Staged numerical column row count changed.")
+                    arrays.extend(column)
+                else:
+                    if len(column)!=count:
+                        raise ValueError("Staged numerical column row count changed.")
+                    arrays.append(column)
+            np.concatenate(arrays,axis=0,out=destination[first:end],casting="no")
+        cursor = first
+        for part in complete_native_observation_cohorts([part for _,_,part in records]):
+            stop = cursor+part["rows"]
+            count = part.get("_bees_group_counts")
+            if count is not None:
+                self.counts[cursor:stop] = count
+            elif part["groups"].shape[1]:
+                self.counts[cursor:stop] = np.count_nonzero(part["groups"]>=0,axis=1)
+            else:
+                self.counts[cursor:stop] = 0
+            cursor = stop
+        if cursor!=end:
+            raise RuntimeError("Staged numerical cohort row count changed.")
+        weights = self.weights[first:end]
+        np.add(self.counts[first:end],1.0,out=weights,dtype=np.float32)
+        np.reciprocal(weights,out=weights)
+        weights *= self.columns[BufferKey.MASKS][first:end]
+        # Publish only after every column is complete. Keep the exact
+        # original source for freshness holes and vendor fallback.
+        for offset,_,part in records:
+            part["_bees_staged_actions"] = (self,offset)
+
+
+def _poca_write_staged_actions(records, reservations):
+    if reservations is None:
+        return
+    storage = None
+    spans = []
+
+    def flush():
+        if spans:
+            try:
+                storage.write(spans)
+            except (KeyError,TypeError,ValueError,MemoryError):
+                # Unsupported layouts retain the original numerical path.
+                pass
+            spans.clear()
+
+    for (trajectory,buffer),reservation in zip(records,reservations):
+        action = getattr(buffer,"_bees_prepared_actions",None)
+        part = getattr(buffer,"_bees_prepared_observations",None)
+        candidate,offset = reservation if reservation is not None else (None,0)
+        valid = (candidate is not None and action is not None and part is not None
+                 and action[0]==part["rows"]==len(trajectory.steps)>0
+                 and offset+action[0]<=candidate.capacity)
+        if (candidate is not storage or not valid
+                or (spans and offset!=spans[-1][0]+spans[-1][1][0])):
+            flush()
+            storage = candidate
+        if valid:
+            spans.append((offset,action,part))
+    flush()
+
+
 def _prepare_poca_action_chunk(buffer):
     """Tensorize immutable action fields while trajectories are staged."""
     import numpy as np
@@ -5921,8 +6055,10 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
     size = buffer.num_experiences
     if size <= 0:
         return None
+    action_span = _poca_buffer_action_span(buffer,size)
     if groupmate_counts is None:
-        groupmate_counts = _poca_groupmate_counts(policy, buffer, size)
+        groupmate_counts = (action_span[0].counts[action_span[1]] if action_span is not None
+                            else _poca_groupmate_counts(policy,buffer,size))
     if groupmate_counts is None:
         return None
 
@@ -5998,6 +6134,10 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
             chunks = None
 
         def field_tensor(key, dtype):
+            if action_span is not None:
+                storage,rows = action_span
+                if key in storage.columns:
+                    return torch.from_numpy(storage.columns[key][rows])
             return _poca_update_field_tensor(buffer,chunks,size,key,dtype)
 
         with learner_stage("ppo.cache.actions_and_masks"):
@@ -6017,7 +6157,10 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
                                          BufferKey.DISCRETE_LOG_PROBS) if key in buffer]
             if not log_keys:
                 return None
-            if (len(log_keys)==2 and chunks
+            if action_span is not None and len(log_keys)==2:
+                storage,rows = action_span
+                old_log_probs = torch.from_numpy(storage.log_probs[rows])
+            elif (len(log_keys)==2 and chunks
                     and all(all(key in part[1] for key in log_keys) for part in chunks)
                     and all(array.ndim==2 for part in chunks for key in log_keys
                             for array in _poca_column_parts(part[1][key]))):
@@ -6117,9 +6260,10 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
         movement_activity=movement_tensor, discrete_actions=discrete_actions,
         communication_activity=torch.from_numpy((groupmate_counts>0).astype(np.float32)),
     )
-    sample_weights = torch.from_numpy(
-        1.0/np.maximum(np.asarray(groupmate_counts,dtype=np.float32)+1.0,1.0)
-    ) * loss_masks.to(action_masks.dtype)
+    sample_weights = (torch.from_numpy(action_span[0].weights[action_span[1]])
+                      if action_span is not None else torch.from_numpy(
+                          1.0/np.maximum(np.asarray(groupmate_counts,dtype=np.float32)+1.0,1.0)
+                      ) * loss_masks.to(action_masks.dtype))
     return {
         **prepared_metadata,
         "dimension_mask": dimension_mask,
@@ -13703,7 +13847,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         return fields
 
     def _prepare_poca_records(trajectories, policy, factorized, compact, mc_provider=None,
-                              release_wire=False):
+                              release_wire=False, action_reservations=None):
         # Read only the immutable observation/action ABI and the exclusively
         # owned trajectories. No model, stats, broker or trainer mutation.
         import numpy as np
@@ -13766,7 +13910,44 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     buffer._bees_prepared_mc = ({"extrinsic":rewards},
                                                 {"extrinsic":reverse[::-1]},totals)
             records.append((trajectory, buffer))
+        _poca_write_staged_actions(records,action_reservations)
         return records
+
+    def _reserve_poca_staged_actions(trainer, trajectories, available):
+        # Reserve whole trajectories in collection order. Workers write
+        # disjoint slices, and views keep allocations alive through PPO.
+        target = int(trainer.hyperparameters.buffer_size)+1
+        horizon = max(1,int(getattr(trainer.trainer_settings,"time_horizon",1)))
+        capacity = target+horizon
+        row_bytes = (BEES_CONTINUOUS_ACTIONS*8 + len(BEES_DISCRETE_BRANCHES)*12
+                     + sum(BEES_DISCRETE_BRANCHES)*4 + 9)
+        if (available is None or capacity*row_bytes>256*1024**2
+                or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+1024**3):
+            trainer._bees_staged_action_storage = None
+            return None
+        storage = getattr(trainer,"_bees_staged_action_storage",None)
+        limit = getattr(trainer,"_bees_staged_action_limit",target)
+        reservations = []
+        for trajectory in trajectories:
+            rows = len(trajectory.steps)
+            if not rows or rows>capacity:
+                reservations.append(None)
+                continue
+            if storage is None or storage.cursor+rows>storage.capacity:
+                try:
+                    storage = _PocaStagedActionStorage(capacity)
+                except MemoryError:
+                    storage = None
+                    reservations.append(None)
+                    continue
+            reservations.append((storage,storage.cursor))
+            storage.cursor += rows
+            if storage.cursor>=limit:
+                storage = None
+                limit = target
+        trainer._bees_staged_action_storage = storage
+        trainer._bees_staged_action_limit = limit
+        return reservations
 
     def _stage_poca_trajectories(trainer, *, value_step=None, value_boundary=None):
         from collections import deque
@@ -13894,8 +14075,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 queried = True
                 steps = sum(len(t.steps) for t in trajectories)
                 if async_prepare:
+                    reservations = (_reserve_poca_staged_actions(trainer,trajectories,available)
+                                    if release_wire else None)
                     future = executor.submit(_prepare_poca_records, trajectories,
-                                             policy, factorized, compact, mc_provider,release_wire)
+                                             policy, factorized, compact, mc_provider,release_wire,
+                                             reservations)
                     pending.append((future, steps))
                     active_preparation += 1
                     preparing += steps
@@ -14145,6 +14329,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 if parts is not None:
                     print("[Bees PPO lookahead] accepted prefix changed; using normal preparation",flush=True)
         trainer.update_buffer = AgentBuffer()
+        # Re-anchor at the actual admission boundary after a freshness hole.
+        remaining = (trainer._bees_poca_staged_experiences
+                     + getattr(trainer,"_bees_poca_preparing_experiences",0))
+        target = int(trainer.hyperparameters.buffer_size)+1
+        storage = getattr(trainer,"_bees_staged_action_storage",None)
+        if remaining<target:
+            if storage is not None and storage.cursor==remaining:
+                trainer._bees_staged_action_limit = target
+            else:
+                trainer._bees_staged_action_storage = None
+                trainer._bees_staged_action_limit = target-remaining
         # Stock POCA clears this at update start. No trajectory completion occurs while
         # the async optimizer owns the model, so clearing here preserves that boundary.
         trainer.cumulative_returns_since_policy_update.clear()
@@ -14525,22 +14720,30 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # traverse the same trajectory chunks twice.
             import numpy as np
             from mlagents.trainers.buffer import BufferKey
+            weights = None
             if prepared_static is not None:
                 counts = prepared_static["groupmate_counts"]
                 loss_masks = prepared_static["loss_masks"].numpy()
+                weights = prepared_static["sample_weights"].numpy()
             else:
-                counts = _poca_groupmate_counts(self.policy,update_buffer,buffer_length)
-                chunks = getattr(update_buffer,"_bees_action_chunks",None)
-                loss_masks = None
-                if (chunks and sum(part[0] for part in chunks)==buffer_length
-                        and all(BufferKey.MASKS in part[1] for part in chunks)):
-                    loss_masks = _poca_join_staged_column(chunks,BufferKey.MASKS,dtype=np.bool_)
-                del chunks
+                span = _poca_buffer_action_span(update_buffer,buffer_length)
+                if span is not None:
+                    storage,rows = span
+                    counts = storage.counts[rows]
+                    loss_masks = storage.columns[BufferKey.MASKS][rows]
+                    weights = storage.weights[rows]
+                else:
+                    counts = _poca_groupmate_counts(self.policy,update_buffer,buffer_length)
+                    chunks = getattr(update_buffer,"_bees_action_chunks",None)
+                    loss_masks = None
+                    if (chunks and sum(part[0] for part in chunks)==buffer_length
+                            and all(BufferKey.MASKS in part[1] for part in chunks)):
+                        loss_masks = _poca_join_staged_column(chunks,BufferKey.MASKS,dtype=np.bool_)
+                    del chunks
             normalized_advantages = _normalize_poca_advantages(
                 self.policy, update_buffer, write_back=False,
                 groupmate_counts=counts,loss_masks=loss_masks,
-                prepared_weights=(None if prepared_static is None else
-                                  prepared_static["sample_weights"].numpy()))
+                prepared_weights=weights)
         _poca_record_timing(
             "advantage_normalization",
             time.perf_counter() - normalization_started,

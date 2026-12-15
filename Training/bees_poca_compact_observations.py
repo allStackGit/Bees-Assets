@@ -1666,6 +1666,27 @@ def indexed_wire_observation_union(parts):
         # sorting the complete update's wire identities cannot remove
         # anything, and no group lookup needs a cross-trajectory remap.
         return {},[],size
+    # A complete canonical upload cohort already performed this union.
+    # Independent identity ranges cannot acquire new focal representatives
+    # or share extras. Compose their existing maps in FIFO order instead
+    # of concatenating and re-interning every row a second time.
+    if all(parts[i].get("_bees_wire_focal_map") is not None for i in typed):
+        ranges = sorted(parts[i]["_bees_wire_range"] for i in typed)
+        if all(left[1]<right[0] for left,right in zip(ranges,ranges[1:])):
+            maps,extras = {},[]
+            next_row = size
+            for i in typed:
+                part = parts[i]
+                rows = part["rows"]
+                total = len(part["wire_identities"])
+                mapping = np.empty(total,dtype=np.int64)
+                mapping[:rows] = part["_bees_wire_focal_map"]+focal_ends[i]
+                if total>rows:
+                    mapping[rows:] = np.arange(next_row,next_row+total-rows,dtype=np.int64)
+                    extras.append((i,np.arange(rows,total,dtype=np.int64)))
+                    next_row += total-rows
+                maps[i] = mapping
+            return maps,extras,next_row
     arrays = [parts[i]["wire_identities"] for i in typed]
     ends = np.cumsum([0,*map(len,arrays)],dtype=np.int64)
     identities = np.concatenate(arrays)
