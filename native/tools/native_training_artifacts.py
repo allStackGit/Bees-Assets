@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import uuid
 from pathlib import Path
 
 
@@ -635,14 +636,24 @@ def atomic_json(path: Path, value) -> None:
     The final path appears only after fully writing and syncing its content.
     Interrupted .pending files are never interpreted as accepted work.
     """
-    pending = path.with_name(path.name + ".pending")
-    with pending.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, indent=2)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(pending, path)
-    sync_directory(path.parent)
+    pending = None
+    try:
+        candidate = path.with_name(f".{path.name}-{uuid.uuid4().hex}.pending")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        # Use the normal creation mode so shared receipts retain the
+        # platform's umask-controlled permissions.
+        descriptor = os.open(candidate, flags, 0o666)
+        pending = candidate
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, path)
+        sync_directory(path.parent)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 if __name__ == "__main__":
     # Narrow operator/Hub probe: standard-library-only and no GPU/training
