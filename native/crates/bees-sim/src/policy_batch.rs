@@ -427,15 +427,17 @@ impl PolicyBatch {
         Ok(())
     }
 
-    /// The output vector is unchanged on validation failure. Results stay in
-    /// insertion order, with explicit world+agent identity for dispatch.
+    /// The output vector is unchanged on validation or allocation failure.
+    /// Results stay in insertion order, with explicit world+agent identity
+    /// for dispatch.
     pub fn collect_decisions(
         &self,
         output: &mut Vec<(PolicyAgentKey, Decision)>,
     ) -> Result<(), PolicyBatchError> {
         self.validate_outputs()?;
+        output.try_reserve(self.keys.len().saturating_sub(output.len()))
+            .map_err(|_| PolicyBatchError::AllocationFailed)?;
         output.clear();
-        output.reserve(self.keys.len());
         for (row, &key) in self.keys.iter().enumerate() {
             let mut action = Action::ZERO;
             let first_cont = row * CONTINUOUS_ACTIONS;
