@@ -404,6 +404,28 @@ def native_poca_global_loss_scales(poca_optimizer, denominators):
     return factors.unbind()
 
 
+def _copy_native_poca_reduced_gradients(entries, reduced, active):
+    """Restore packed gradients, batching copies into existing gradient storage."""
+    import torch
+
+    destinations = []
+    sources = []
+    offset = 0
+    for used, parameter in zip(active, entries):
+        count = parameter.numel()
+        if used:
+            value = reduced[offset:offset + count].view_as(parameter)
+            if parameter.grad is None:
+                # A globally used parameter can be locally unused.
+                parameter.grad = value.clone()
+            else:
+                destinations.append(parameter.grad)
+                sources.append(value)
+        offset += count
+    if destinations:
+        torch._foreach_copy_(destinations, sources)
+
+
 def native_poca_average_gradients(poca_optimizer):
     """Average rank-sharded actor/critic gradients with one packed reduction per dtype."""
     import time
@@ -490,16 +512,7 @@ def native_poca_average_gradients(poca_optimizer):
             device_gradients.copy_(reduced)
             reduced = device_gradients
         reduced.mul_(1.0 / world_size)
-        offset = 0
-        for used, parameter in zip(active, entries):
-            count = parameter.numel()
-            value = reduced[offset:offset + count].view_as(parameter)
-            if used:
-                if parameter.grad is None:
-                    parameter.grad = value.clone()
-                else:
-                    parameter.grad.copy_(value)
-            offset += count
+        _copy_native_poca_reduced_gradients(entries, reduced, active)
     poca_optimizer._bees_distributed_grad_syncs = (
         getattr(poca_optimizer, "_bees_distributed_grad_syncs", 0) + 1
     )
