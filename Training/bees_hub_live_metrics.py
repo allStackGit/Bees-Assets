@@ -505,6 +505,29 @@ class SecondaryLearnerLease:
         self.count = 0
         self.started = 0.0
         self.memory_admission = None
+        self._demand = None
+
+    def _request_handoff(self):
+        # Persist the request until the next minibatch's nonblocking borrow.
+        # Inference observes it at its existing wave boundary and yields.
+        if self._demand is None:
+            import fcntl
+            demand = open(self.path + ".learner-demand", "a+b")
+            try:
+                fcntl.flock(demand, fcntl.LOCK_SH)
+            except BaseException:
+                demand.close()
+                raise
+            self._demand = demand
+
+    def _clear_handoff(self):
+        if self._demand is not None:
+            demand, self._demand = self._demand, None
+            demand.close()
+
+    def finish(self):
+        self.close()
+        self._clear_handoff()
 
     def _inference_waiting(self):
         import fcntl
@@ -531,14 +554,17 @@ class SecondaryLearnerLease:
             self.close()
         if self.guard is None:
             if self._inference_waiting():
+                self._clear_handoff()
                 yield False
                 return
             guard = try_gpu_slot(self.path, 1)
             admitted = guard.__enter__()
             if not admitted:
                 guard.__exit__(None, None, None)
+                self._request_handoff()
                 yield False
                 return
+            self._clear_handoff()
             self.guard = guard
             self.started = time.monotonic()
             self.count = 0
@@ -639,6 +665,11 @@ class PrimaryInferenceLease:
         if self.guard is not None and self._learner_waiting():
             self.close()
         if self.guard is None:
+            # A pending learner requests one opportunity to acquire this
+            # device. Do not immediately reacquire it after yielding.
+            if self.path and self._learner_waiting():
+                yield False
+                return
             guard = try_overflow_gpu()
             admitted = guard.__enter__()
             if not admitted:
