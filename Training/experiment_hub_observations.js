@@ -7,6 +7,7 @@ const fs=require('node:fs');
 const crypto=require('node:crypto');
 const {gameplayMetrics,withoutRaw}=require('./experiment_hub_bees_gameplay_metrics');
 const path=require('node:path');
+const {advanceEnergy,validEnergyState,energySummary,energyMetrics}=require('./experiment_hub_energy');
 const UUID=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 // A validated progress payload may itself be 256 KiB, plus resource metadata.
 const MAX_RECORD_BYTES=512*1024;
@@ -16,6 +17,7 @@ class ObservationArchive {
     constructor(root) {
         this.directory=path.join(root,dirName);
         this.lastByJob=new Map();
+        this.energyByJob=new Map();
         // A healthy job must never hide a different job's archive failure.
         // Track trainer and host-only streams independently.
         this.issues=new Map();
@@ -28,20 +30,79 @@ class ObservationArchive {
         // fallback. A host-stream failure must be allowed to retry.
         return this.issues.has(job.id);
     }
-    record(job,progress,resourceMetrics,receivedMs) {
+    // Restore just the latest committed observation from each existing
+    // stream, not the full training history and not a second energy log.
+    energyState(job) {
+        if(this.energyByJob.has(job.id))return this.energyByJob.get(job.id);
+        if(!UUID.test(String(job.id)))return null;
+        try {
+            const candidates=[];
+            for(const suffix of ['', '-resources']) {
+                const file=path.join(this.directory,job.id+suffix+'.jsonl');
+                if(!fs.existsSync(file))continue;
+                const dir=fs.lstatSync(this.directory),stat=fs.lstatSync(file);
+                if(!dir.isDirectory()||dir.isSymbolicLink()||!stat.isFile()||stat.isSymbolicLink()||
+                    stat.nlink!==1||(typeof process.getuid==='function'&&
+                        (dir.uid!==process.getuid()||(dir.mode&0o077)!==0||
+                         stat.uid!==process.getuid()||(stat.mode&0o077)!==0)))
+                    throw Error('Unsafe energy observation archive.');
+                const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));
+                try {
+                    const opened=fs.fstatSync(fd);
+                    if(opened.dev!==stat.dev||opened.ino!==stat.ino||opened.size!==stat.size)
+                        throw Error('Energy observation archive changed during read.');
+                    if(!stat.size)continue;
+                    let row;
+                    for(let limit=8192;;limit*=2) {
+                        const length=Math.min(stat.size,MAX_RECORD_BYTES,limit);
+                        const offset=stat.size-length,buffer=Buffer.alloc(length);
+                        if(fs.readSync(fd,buffer,0,length,offset)!==length||buffer[length-1]!==10)
+                            throw Error('Incomplete energy observation archive.');
+                        const boundary=buffer.lastIndexOf(10,length-2);
+                        if(boundary>=0||offset===0) {
+                            row=JSON.parse(buffer.subarray(boundary+1,length-1).toString('utf8'));
+                            break;
+                        }
+                        if(length===MAX_RECORD_BYTES)throw Error('Oversized energy observation.');
+                    }
+                    if(row.job_id!==job.id||row.project_id!==job.project_id)
+                        throw Error('Invalid energy observation identity.');
+                    if(row.energy_state!=null) {
+                        if(!validEnergyState(row.energy_state,job))
+                            throw Error('Invalid retained energy state.');
+                        candidates.push(row.energy_state);
+                    }
+                }finally{fs.closeSync(fd);}
+            }
+            const state=candidates.sort((a,b)=>b.last.at-a.last.at)[0]||null;
+            this.energyByJob.set(job.id,state);
+            return state;
+        }catch(error) {
+            // Do not reset a damaged ledger or block normal job telemetry.
+            this.issues.set('energy:'+job.id,'Energy accounting unavailable: '+
+                String(error.message||error).slice(0,140));
+            this.energyByJob.set(job.id,undefined);
+            return undefined;
+        }
+    }
+    energySummary(job,jobs,override) {
+        return energySummary(job,jobs,j=>j.id===job.id&&override!==undefined
+            ?override:this.energyState(j));
+    }
+    record(job,progress,resourceMetrics,receivedMs,energySample=null,jobs=[job]) {
         if(!progress)return false;
-        return this.append(job,progress,resourceMetrics,receivedMs,false,null);
+        return this.append(job,progress,resourceMetrics,receivedMs,false,null,energySample,jobs);
     }
     // Host-only samples are distinct from trainer updates. They retain
     // observed CPU/GPU/memory behavior when the trainer's source timestamp
     // stalls (for example, inside a long PPO update).
-    recordResources(job,resourceMetrics,receivedMs,sourceStatus) {
+    recordResources(job,resourceMetrics,receivedMs,sourceStatus,energySample=null,jobs=[job]) {
         if(!resourceMetrics||!Object.keys(resourceMetrics).length)return false;
         if(!['absent','not_advanced','read_error'].includes(sourceStatus))
             throw Error('Host observation needs an explicit trainer source status.');
-        return this.append(job,null,resourceMetrics,receivedMs,true,sourceStatus);
+        return this.append(job,null,resourceMetrics,receivedMs,true,sourceStatus,energySample,jobs);
     }
-    append(job,progress,resourceMetrics,receivedMs,hostOnly,sourceStatus) {
+    append(job,progress,resourceMetrics,receivedMs,hostOnly,sourceStatus,energySample=null,jobs=[job]) {
         const key=hostOnly?String(job?.id)+':host':String(job?.id);
         try {
             if(!UUID.test(String(job?.id))||
@@ -106,6 +167,27 @@ class ObservationArchive {
                 const raw=bees?gameplayMetrics(progress.metrics):{};
                 const fingerprint=raw.bees_raw_epoch?crypto.createHash('sha256').update(
                     JSON.stringify([job.dispatch_id,raw])).digest('hex'):last?.gameplayFingerprint??null;
+                let nextEnergy,energyValues={};
+                try {
+                    const priorEnergy=this.energyState(job);
+                    if(priorEnergy!==undefined) {
+                        nextEnergy=advanceEnergy(priorEnergy,job,energySample);
+                        if(nextEnergy) {
+                            const summary=this.energySummary(job,jobs,nextEnergy);
+                            if(energySample&&summary?.current_measured_power_w!=null) {
+                                nextEnergy.group_peak_w=Math.max(nextEnergy.group_peak_w??0,
+                                    summary.current_measured_power_w);
+                                summary.peak_measured_power_w=nextEnergy.group_peak_w;
+                            }
+                            energyValues=energyMetrics(summary,nextEnergy);
+                            this.issues.delete('energy:'+job.id);
+                        }
+                    }
+                }catch(error) {
+                    nextEnergy=undefined;
+                    this.issues.set('energy:'+job.id,'Energy accounting unavailable: '+
+                        String(error.message||error).slice(0,140));
+                }
                 const observation={
                     schema_version:1,job_id:job.id,project_id:job.project_id,
                     dispatch_id:job.dispatch_id??null,machine_id:job.assigned_machine_id??null,
@@ -118,7 +200,8 @@ class ObservationArchive {
                     ...(bees&&fingerprint?{gameplay_fingerprint:fingerprint}:{}),
                     ...(raw.bees_raw_epoch&&fingerprint!==last?.gameplayFingerprint?
                         {gameplay_totals:raw}:{}),
-                    resource_metrics:resourceMetrics,
+                    resource_metrics:{...resourceMetrics,...energyValues},
+                    ...(nextEnergy?{energy_state:nextEnergy}:{}),
                     ...(hostOnly?{
                         observation_kind:'host_only',
                         trainer_source_status:sourceStatus,
@@ -147,6 +230,10 @@ class ObservationArchive {
                             String(rollbackError.message||rollbackError));
                     }
                     throw writeError;
+                }
+                if(nextEnergy) {
+                    this.energyByJob.set(job.id,nextEnergy);
+                    Object.assign(resourceMetrics,energyValues);
                 }
                 this.lastByJob.set(key,{project_id:job.project_id,at,gameplayFingerprint:fingerprint,
                     size:stat.size+body.length,dev:stat.dev,ino:stat.ino});

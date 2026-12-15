@@ -9,6 +9,7 @@ const {request: resourceRequest,matchingLeaseBudget,remaining: remainingResource
     gpuReservationPreference,approvedEndpointSubset} =
     require('./experiment_hub_resources');
 const {validateProgress,selectChartMetrics,BottleneckEvidence}=require('./experiment_hub_progress');
+const {normalizeCpuPackages}=require('./experiment_hub_energy');
 const {tinyBrainsProfiles,tinyBrainsImports,supportsTinyBrainsProfile,
     tinyBrainsDeviceForLease}=require('./experiment_hub_tinybrains_adapter');
 const {approvedCourierLineages}=require('./experiment_hub_courier_adapter');
@@ -499,6 +500,7 @@ function boundedReport(value) {
     return {cpus:value.cpus,ram_mb:value.ram_mb,
         free_ram_mb:freeRam,available_ram_mb:availableRam,
         host_cpu_busy_pct:cpuBusy,
+        host_cpu_packages:normalizeCpuPackages(value.host_cpu_packages),
         platform:value.platform,execution,
         gpu_inventory_source:gpuSource,gpu_devices:observedGpus,
         local_executor:localExecutor&&['linux','win32'].includes(value.platform),
@@ -3159,8 +3161,10 @@ class ExperimentHub {
             const age=observedAt-Date.parse(observed?.at||'');
             const live=observed&&machine?.status==='connected'&&
                 age>=0&&age<AGENT_HEARTBEAT_TTL_MS?observed:null;
+            const energy=job.dispatch_id?this.observations.energySummary(job,snapshot.jobs):null;
+            const energyFields=energy?{energy_usage:energy}:{};
             if(!['bees_native','bees_rollout'].includes(job.project_id))
-                return {...job,live_execution:live};
+                return {...job,...energyFields,live_execution:live};
             // Raw sufficient statistics are internal to the history and
             // source archives, not user-facing progress or selectable metrics.
             const {bees_gameplay,...displayLive}=live||{};
@@ -3173,7 +3177,7 @@ class ExperimentHub {
                 final={...final,metrics:matched?latest.metrics:withoutGameplay(final.metrics),
                     ...(matched&&latest.metric_weights?{metric_weights:latest.metric_weights}:{})};
             }
-            return {...job,final_progress:final,live_execution:live?displayLive:null};
+            return {...job,...energyFields,final_progress:final,live_execution:live?displayLive:null};
         });
         snapshot.reservations = snapshot.reservations.map(lease => ({
             ...lease,
@@ -7371,6 +7375,26 @@ class ExperimentHub {
                             device.hotspot_temperature_c,'scalar');
                     }
                 }
+                // A CPU package is host-wide; a shared reservation cannot be
+                // attributed to one run. Likewise never count a physical GPU
+                // twice when separate jobs have claims on it.
+                const otherClaims=liveOwner?this.state.reservations.filter(r=>
+                    r.machine_id===machine.id&&r.job_id!==job.id&&
+                    ['active','offered','acknowledged'].includes(r.status)):[];
+                const energyProgress=job.project_id==='bees_rollout'
+                    ?this.executionTelemetry.get(job.frozen_parameters?.learner_job_id)?.progress
+                    :progress||previousProgress;
+                const energySample=liveOwner?{at:received,dispatch:item.dispatch_id,
+                    machine:machine.id,previousAt:continuous?Date.parse(previousTelemetry.at):null,
+                    stage:energyProgress?.metrics?.curriculum_stage?.value,
+                    step:job.project_id==='bees_rollout'?null:energyProgress?.steps_completed,
+                    cpu:lease&&!otherClaims.length?report.host_cpu_packages:[],
+                    gpus:bindings.map(binding=>({pci:binding.pci_address,
+                        watts:otherClaims.some(r=>(r.gpu_bindings||[]).some(g=>
+                            g.pci_address===binding.pci_address))?null:
+                            report.gpu_devices?.find(g=>g.pci_address===binding.pci_address)?.power_w??null,
+                    })),
+                }:null;
                 // Correlate completed training stages with authenticated
                 // per-job lease observations only after the host sample has
                 // been constructed. Missing/host-wide device data never
@@ -7380,7 +7404,7 @@ class ExperimentHub {
                 // bounded chart selector/coalescer discards sampling detail.
                 // This archive is observational and cannot gate training.
                 const archived=chartProgress?
-                    this.observations.record(job,chartProgress,observed,received):false;
+                    this.observations.record(job,chartProgress,observed,received,energySample,this.state.jobs):false;
                 if(archived&&liveOwner) {
                     const lease=this.state.reservations.find(r=>r.id===job.lease_id);
                     if(lease&&lease.machine_id===machine.id)
@@ -7401,7 +7425,7 @@ class ExperimentHub {
                     (!progress||!this.observations.trainerErrorFor(job)))
                     this.observations.recordResources(job,observed,received,
                         progress?'not_advanced':
-                        item.progress_issue?'read_error':'absent');
+                        item.progress_issue?'read_error':'absent',energySample,this.state.jobs);
                 if(chartProgress) {
                     let raw=gameplayMetrics(progress?.metrics);
                     if(job.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0) {

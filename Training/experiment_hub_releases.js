@@ -37,6 +37,7 @@ const COORDINATOR_ONLY=new Set([
     'experiment_hub_curriculum_opponents.js',
     'experiment_hub_history.js','experiment_hub_evaluation_history.js',
     'experiment_hub_observations.js','experiment_hub_throughput.js',
+    'experiment_hub_energy.js',
     'experiment_hub_local_evaluators.js',
     'experiment_hub_tinybrains_eval_library.js',
     'experiment_hub_local_courier_evaluators.js',

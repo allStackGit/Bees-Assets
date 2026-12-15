@@ -7,7 +7,7 @@ const safeInt=n=>Number.isSafeInteger(n)&&n>=0;
 // Values and units are explicit; neither metrics nor steps authorize
 // training, benchmark decisions, lease release, or policy promotion.
 const GENERIC_METRIC=/^[a-z][a-z0-9_]{0,99}$/;
-const GENERIC_UNITS=new Set(['scalar','ratio','count','rate','seconds','mb','bytes','milliseconds','watts']);
+const GENERIC_UNITS=new Set(['scalar','ratio','count','rate','seconds','mb','bytes','milliseconds','watts','wh','kwh','steps_per_wh','kwh_per_billion_steps']);
 // The agent's heartbeat retains its independent serialized payload limit.
 const MAX_TINYBRAINS_COLLECTORS=17;
 // Bound bytes, not metric cardinality; the machine heartbeat has its own envelope.
@@ -46,7 +46,7 @@ function validateGenericProgress(value,projectId) {
             !Number.isFinite(item.value)||Math.abs(item.value)>1e12||
             (item.unit==='ratio'&&(item.value<0||item.value>1))||
             (item.unit==='count'&&!safeInt(item.value))||
-            (['rate','seconds','mb','bytes','milliseconds','watts'].includes(item.unit)&&item.value<0))
+            (['rate','seconds','mb','bytes','milliseconds','watts','wh','kwh','steps_per_wh','kwh_per_billion_steps'].includes(item.unit)&&item.value<0))
             throw Error('Invalid project-neutral progress measurement: '+key);
         normalized[key]={value:item.value,unit:item.unit};
     }
@@ -68,6 +68,7 @@ function selectChartMetrics(reported,observed,preferred,stepsCompleted) {
             count++;
         }
     };
+    retain('curriculum_stage',reported.curriculum_stage);
     if(Array.isArray(preferred)&&preferred.length) {
         // An explicit operator preference always wins. Unavailable requested
         // metrics are not fabricated.

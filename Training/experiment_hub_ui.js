@@ -521,6 +521,23 @@ function hubGenericMetricCatalog(runs) {
 }
 
 const HUB_METRIC_DESCRIPTIONS=Object.freeze({
+    host_cpu_energy_wh: "Cumulative measured CPU-package energy on this job's machine, in Wh. Available only for readable package counters and unshared host claims; not whole-system or process energy.",
+    host_gpu_energy_wh: "Cumulative energy from sampled exclusively bound physical GPU power on this job's machine, in Wh. Includes other activity on those devices; missing samples are not estimated.",
+    host_measured_energy_wh: "Sum of available measured CPU-package and bound discrete GPU energy on this job's machine, in Wh. Excludes unmeasured components and wall-outlet losses.",
+    host_energy_coverage_pct: "Percentage of eligible component-seconds with valid energy measurements on this job's machine. Missing sensors and shared hardware lower coverage; disconnected gaps are reported separately.",
+    run_measured_energy_wh: "Cumulative measured CPU-package and bound GPU energy for this job and its Bees WAN actors, in watt-hours. A partial hardware measurement, not total electricity at the wall.",
+    run_measured_energy_kwh: "Cumulative measured CPU-package and bound GPU energy across the run's machines, in kilowatt-hours (1 kWh = 1,000 Wh). Missing measurements are not estimated.",
+    run_cpu_energy_wh: "Cumulative measured CPU-package energy across the run's machines, in Wh. Unavailable CPU sensors and shared hosts are excluded.",
+    run_gpu_energy_wh: "Cumulative measured energy of exclusively bound physical GPUs across the run's machines, in Wh, estimated by integrating successive board-power samples.",
+    run_average_measured_power_w: "Measured component energy divided by the elapsed wall-clock span of retained run observations, in watts. Includes gaps in that span and excludes unmeasured energy.",
+    run_peak_measured_power_w: "Highest approximate sum of recent measured component power observed at a run heartbeat. Remote samples are asynchronous; this is not an instantaneous electrical peak.",
+    run_steps_per_wh: "Learner environment steps advanced since the first retained step observation divided by measured run Wh. Partial sensor coverage can inflate this ratio; compare matching coverage and scope.",
+    run_kwh_per_billion_steps: "Measured run energy in kWh per billion learner environment steps advanced since the first retained step observation. Compare only matching sensor coverage and workload.",
+    run_energy_coverage_pct: "Percentage of eligible CPU-package and bound-GPU component-seconds with valid energy measurements across the run. Does not cover periods before telemetry began or disconnected gaps.",
+    run_energy_unobserved_machine_seconds: "Sum of elapsed seconds between same-dispatch machine observations that could not be safely integrated. May include downtime; no energy is extrapolated through these gaps.",
+    run_current_stage_energy_wh: "Measured run energy assigned to the currently reported curriculum stage. Intervals with different or unavailable endpoint stage labels remain unassigned; remote stage labels are asynchronous.",
+    run_unassigned_stage_energy_wh: "Measured run energy not assigned to a curriculum stage because the endpoint stage labels differed or were unavailable.",
+    lineage_measured_energy_wh: "Sum of retained measured energy for this run and its explicit continuation ancestors, including their WAN actors. May include work discarded by resuming from an earlier checkpoint; absent history is not estimated.",
     training_steps: "Total ML-Agents training steps, including any steps restored from a checkpoint. Use to locate progress along a continued training run.",
     training_steps_this_job: "Training steps collected since this job started, excluding the starting checkpoint. Use to compare how much new experience jobs collect.",
     learner_progress_age_seconds: "Seconds since the last learner progress sample. A growing age can indicate a stalled learner or a long PPO update.",
@@ -2513,6 +2530,52 @@ document.addEventListener('DOMContentLoaded', () => {
         const description=document.createElement('p');
         description.textContent=message;
         details.append(summary,description);
+        return details;
+    }
+    function energyUsageDetail(job) {
+        const energy=job.energy_usage;
+        if(!energy)return null;
+        const fmt=(v,unit)=>Number.isFinite(v)
+            ?Number(v).toLocaleString(undefined,{maximumFractionDigits:2})+' '+unit:'unavailable';
+        const details=document.createElement('details');
+        persistDetailsOpen(details,'job-energy:'+job.id);
+        const heading=document.createElement('summary');
+        heading.textContent='Measured energy: '+fmt(energy.measured_wh,'Wh')+
+            ' · coverage '+fmt(energy.coverage_pct,'%');
+        details.append(heading);
+        const line=text=>{
+            const p=document.createElement('p');
+            p.textContent=text;
+            details.append(p);
+        };
+        line('CPU packages and bound physical GPUs, not wall electricity or per-process power. '+
+            'Unmeasured sensors and gaps are excluded; no historical power is invented.');
+        line('Measured total '+fmt(energy.measured_wh,'Wh')+' · '+
+            fmt(energy.measured_wh===null?null:energy.measured_wh/1000,'kWh')+
+            ' · average '+fmt(energy.average_measured_power_w,'W')+
+            ' · approximate sampled peak '+fmt(energy.peak_measured_power_w,'W')+
+            ' · measured continuation lineage '+fmt(energy.lineage_measured_wh,'Wh'));
+        line('Retained observations: '+new Date(energy.first_observed_at).toLocaleString()+
+            ' – '+new Date(energy.last_observed_at).toLocaleString()+
+            ' · unobserved machine time '+fmt(energy.unobserved_machine_seconds,'s')+
+            (energy.missing_member_count?' · '+energy.missing_member_count+' assigned member(s) without energy history':''));
+        if(job.project_id==='bees_native')
+            line('Efficiency: '+fmt(energy.steps_per_wh,'steps/Wh')+' · '+
+                fmt(energy.kwh_per_billion_steps,'kWh/billion steps')+
+                ' · compare only matching measurement coverage.');
+        for(const machine of energy.machines||[]) {
+            const name=state.machines.find(m=>m.id===machine.machine_id)?.name||machine.machine_id;
+            line(name+': '+fmt(machine.measured_wh,'Wh')+
+                ' · CPU '+fmt(machine.cpu_wh,'Wh')+' · GPUs '+fmt(machine.gpu_wh,'Wh')+
+                ' · coverage '+fmt(machine.coverage_pct,'%'));
+            for(const gpu of machine.gpu_devices||[])
+                line('GPU '+gpu.pci_address+': '+fmt(gpu.measured_wh,'Wh')+
+                    ' · coverage '+fmt(gpu.coverage_pct,'%'));
+        }
+        for(const stage of energy.stages||[])line('Curriculum stage '+stage.stage+
+            ': '+fmt(stage.measured_wh,'Wh'));
+        if(energy.unassigned_stage_wh>0)
+            line('Energy not assigned to a stage: '+fmt(energy.unassigned_stage_wh,'Wh'));
         return details;
     }
     function recordHeading(text) {
@@ -8310,6 +8373,23 @@ document.addEventListener('DOMContentLoaded', () => {
         'host_cpu_busy_pct','host_gpu_busy_pct','host_gpu_vram_mb',
         'host_gpu_temperature_c','host_gpu_hotspot_temperature_c',
         'host_gpu_power_w',
+        'host_cpu_energy_wh',
+        'host_gpu_energy_wh',
+        'host_measured_energy_wh',
+        'host_energy_coverage_pct',
+        'run_measured_energy_wh',
+        'run_measured_energy_kwh',
+        'run_cpu_energy_wh',
+        'run_gpu_energy_wh',
+        'run_average_measured_power_w',
+        'run_peak_measured_power_w',
+        'run_steps_per_wh',
+        'run_kwh_per_billion_steps',
+        'run_energy_coverage_pct',
+        'run_energy_unobserved_machine_seconds',
+        'run_current_stage_energy_wh',
+        'run_unassigned_stage_energy_wh',
+        'lineage_measured_energy_wh',
         // The wire inventory supports up to 32 physical devices. Operators
         // can prioritize metrics for any pinned GPU before its first run.
         ...Array.from({length:32},(_,i)=>[
@@ -8538,7 +8618,25 @@ document.addEventListener('DOMContentLoaded', () => {
         if(configuration&&machines.length) {
             for(const name of ['job_cpu_cores','job_cpu_lease_utilization_pct',
                 'job_memory_mb','job_peak_memory_mb','job_process_tasks',
-                'job_memory_lease_utilization_pct','host_cpu_busy_pct'])
+                'job_memory_lease_utilization_pct','host_cpu_busy_pct',
+                'host_cpu_energy_wh',
+                'host_gpu_energy_wh',
+                'host_measured_energy_wh',
+                'host_energy_coverage_pct',
+                'run_measured_energy_wh',
+                'run_measured_energy_kwh',
+                'run_cpu_energy_wh',
+                'run_gpu_energy_wh',
+                'run_average_measured_power_w',
+                'run_peak_measured_power_w',
+                'run_steps_per_wh',
+                'run_kwh_per_billion_steps',
+                'run_energy_coverage_pct',
+                'run_energy_unobserved_machine_seconds',
+                'run_current_stage_energy_wh',
+                'run_unassigned_stage_energy_wh',
+                'lineage_measured_energy_wh',
+                ])
                 available.add(name);
             if(machines.some(machine=>machine.agent_platform==='linux'))
                 for(const name of ['job_cpu_throttled_seconds',
@@ -9873,6 +9971,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 'No progress reported'));
             const curriculumSummary=hubBeesCurriculumSummary(j,update);
             if(curriculumSummary)learningCell.append(recordHeading(curriculumSummary));
+            const energyDetail=energyUsageDetail(j);
+            if(energyDetail)learningCell.append(energyDetail);
             if(j.project_id==='bees_native'&&(j.frozen_parameters?.curriculum_training_opponents||j.frozen_parameters?.curriculum_evaluation_opponents))
                 learningCell.append(button('Manage curriculum opponents',()=>openCurriculumOpponentDialog(j)));
             const fullLearning=learningSummary(j)+evaluation+availability+regressionText;

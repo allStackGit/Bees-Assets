@@ -64,4 +64,66 @@ function availableMemoryMb(osApi=os,fsApi=fs) {
     if(!Number.isSafeInteger(available)||available<0)return null;
     return Math.floor(Math.min(total,available)/1048576);
 }
-module.exports={inspectHost,availableMemoryMb};
+// Linux package energy only: never sum package and core/DRAM subdomains.
+function readCpuPackages(osApi=os,fsApi=fs) {
+    if(osApi.platform()!=='linux')return [];
+    const path=require('node:path');
+    const read=(file)=>{
+        const value=fsApi.readFileSync(file,'utf8').trim();
+        if(value.length>80)throw Error('Invalid energy sensor attribute.');
+        return value;
+    };
+    const number=file=>{
+        const value=read(file);
+        if(!/^[0-9]{1,16}$/.test(value)||!Number.isSafeInteger(Number(value)))
+            throw Error('Invalid energy counter.');
+        return Number(value);
+    };
+    const entries=dir=>{
+        try {
+            const names=fsApi.readdirSync(dir);
+            return names.length<=256?names:[];
+        }catch{return [];}
+    };
+    const root='/sys/class/powercap';
+    const domain=/^(?:intel|amd)-rapl:[0-9]{1,3}$/;
+    let zones=entries(root).filter(n=>domain.test(n)).map(n=>path.join(root,n));
+    if(!zones.length)for(const driver of ['intel-rapl','amd-rapl'])
+        zones.push(...entries(path.join(root,driver)).filter(n=>domain.test(n))
+            .map(n=>path.join(root,driver,n)));
+    try {
+        const packages=[];
+        for(const zone of zones) {
+            const name=read(path.join(zone,'name'));
+            if(!/^package-[0-9]{1,3}$/.test(name))continue;
+            const energy=number(path.join(zone,'energy_uj'));
+            const range=number(path.join(zone,'max_energy_range_uj'));
+            if(!range||energy>range)throw Error('Invalid energy range.');
+            packages.push({id:'powercap-'+name,energy_uj:energy,max_energy_range_uj:range});
+        }
+        if(packages.length&&packages.length<=32&&new Set(packages.map(p=>p.id)).size===packages.length)
+            return packages;
+    }catch{ /* Unreadable package domains are unavailable, not zero. */ }
+    // Optional AMD hwmon driver exposes accumulated microjoules by socket.
+    // A decreasing counter without a known range is treated as discontinuous.
+    try {
+        const packages=[];
+        for(const name of entries('/sys/class/hwmon').filter(n=>/^hwmon[0-9]{1,3}$/.test(n))) {
+            const dir=path.join('/sys/class/hwmon',name);
+            let driver;
+            try{driver=read(path.join(dir,'name'));}catch{continue;}
+            if(driver!=='amd_energy')continue;
+            for(const attr of entries(dir).filter(n=>/^energy[0-9]{1,4}_label$/.test(n))) {
+                const label=read(path.join(dir,attr));
+                if(!/^Esocket[0-9]{1,3}$/.test(label))continue;
+                packages.push({id:'amd-energy-socket-'+label.slice(7),
+                    energy_uj:number(path.join(dir,attr.replace('_label','_input'))),
+                    max_energy_range_uj:null});
+            }
+        }
+        if(packages.length<=32&&new Set(packages.map(p=>p.id)).size===packages.length)
+            return packages;
+    }catch{ /* Optional, permission-dependent hardware telemetry. */ }
+    return [];
+}
+module.exports={inspectHost,availableMemoryMb,readCpuPackages};

@@ -8,7 +8,7 @@ const http = require('node:http');
 const os = require('node:os');
 const fs=require('node:fs');
 const crypto=require('node:crypto');
-const {inspectHost,availableMemoryMb}=require('./experiment_hub_host');
+const {inspectHost,availableMemoryMb,readCpuPackages}=require('./experiment_hub_host');
 const {discoverAmdGpus,discoverNvidiaGpus}=require('./experiment_hub_gpu_inventory');
 const {fromEnvironment}=require('./experiment_hub_execution');
 const {syncArtifacts}=require('./experiment_hub_artifact_agent');
@@ -106,6 +106,7 @@ function observations(machineId) {
         // Both inventories are physical observations, not execution quotas.
         gpu_inventory_source:gpuSource,
         gpu_devices:gpus,
+        host_cpu_packages:readCpuPackages(),
     };
 }
 
