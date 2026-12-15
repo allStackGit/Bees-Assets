@@ -2609,6 +2609,18 @@ def _poca_bounded_observation_tensor(field, observation_shape):
 
     shape = tuple(int(dimension) for dimension in observation_shape)
     rows = len(field)
+    numeric_view = getattr(field, "_numeric_array_view", None)
+    if callable(numeric_view):
+        source = numeric_view()
+        if (source is not None and
+                source.shape == (rows, *shape) and
+                source.dtype == np.float32 and
+                source.flags.c_contiguous):
+            # A single dense native segment already has the tensor layout the
+            # learner needs. The CPU tensor retains the NumPy owner after the
+            # update buffer releases its reference.
+            return _poca_cpu_tensor(source, torch.float32)
+
     with learner_stage("ppo.observations.allocate"):
         observations = np.empty((rows, *shape), dtype=np.float32)
 
