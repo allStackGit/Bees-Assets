@@ -51,10 +51,12 @@ struct EditSnapshot {
 #[derive(Default)]
 pub(super) struct TextCursor {
     position: usize,
+    view_start: usize,
     anchor: Option<usize>,
     undo: Vec<EditSnapshot>,
     redo: Vec<EditSnapshot>,
     typing: Option<(Instant, usize)>,
+    last_click: Option<(Instant, f32)>,
 }
 
 impl TextCursor {
@@ -103,9 +105,87 @@ impl TextCursor {
         self.anchor = None;
     }
 
+    fn visible_parts<'a>(&self, value: &'a str, width: usize) -> (&'a str, &'a str) {
+        let start = if self.view_start <= self.position && value.is_char_boundary(self.view_start) {
+            self.view_start
+        } else { 0 };
+        let before = text::fit_tail(&value[start..self.position], width.saturating_sub(1));
+        let after = text::fit(&value[self.position..], width.saturating_sub(text::width(before, 1)));
+        (before, after)
+    }
+
+    fn update_view(&mut self, value: &str, width: usize) {
+        let (before, _) = self.visible_parts(value, width);
+        self.view_start = self.position - before.len();
+    }
+
+    /// Place the caret using the same visible glyphs and scrolling as drawing.
+    /// Extending preserves the initial selection anchor during a drag.
+    pub(super) fn place_from_pointer(&mut self, value: &str, width: usize, x: f32, extend: bool) {
+        let (before, after) = self.visible_parts(value, width);
+        let start = self.position - before.len();
+        let end = self.position + after.len();
+        let mut position = end;
+        let mut advance = 0usize;
+        for (offset, ch) in value[start..end].char_indices() {
+            let mut encoded = [0; 4];
+            let glyph_width = text::width(ch.encode_utf8(&mut encoded), 1);
+            if x < advance as f32 + glyph_width as f32 * 0.5 {
+                position = start + offset;
+                break;
+            }
+            advance += glyph_width;
+        }
+        if extend && x < 0.0 && start > 0 {
+            position = value[..start].char_indices().next_back().map_or(0, |(i, _)| i);
+        } else if extend && x > width as f32 && end < value.len() {
+            position = end + value[end..].chars().next().map_or(0, char::len_utf8);
+        }
+        self.move_to(position, extend);
+        self.view_start = start;
+        self.update_view(value, width);
+        self.typing = None;
+    }
+
+    pub(super) fn click_from_pointer(&mut self, value: &str, width: usize, x: f32, shift: bool) {
+        let now = Instant::now();
+        let double_click = !shift && self.last_click.is_some_and(|(time, previous_x)|
+            now.duration_since(time) <= Duration::from_millis(400) && (x - previous_x).abs() <= 4.0);
+        self.place_from_pointer(value, width, x, shift);
+        if double_click && !value.is_empty() {
+            let at = if self.position == value.len() {
+                value.char_indices().next_back().map_or(0, |(i, _)| i)
+            } else { self.position };
+            let class = word_class(value[at..].chars().next().unwrap());
+            let mut start = at;
+            while let Some((index, ch)) = value[..start].char_indices().next_back() {
+                if word_class(ch) != class { break; }
+                start = index;
+            }
+            let mut end = at;
+            for ch in value[at..].chars() {
+                if word_class(ch) != class { break; }
+                end += ch.len_utf8();
+            }
+            self.anchor = Some(start);
+            self.position = end;
+            self.update_view(value, width);
+            self.last_click = None;
+        } else {
+            self.last_click = Some((now, x));
+        }
+    }
+
     /// Apply text input and navigation while retaining UTF-8 boundaries.
     pub(super) fn edit(&mut self, window: &Window, value: &mut String,
-                       typed: &str, limit: usize) -> bool {
+                       typed: &str, limit: usize, width: usize) -> bool {
+        let changed = self.edit_inner(window, value, typed, limit);
+        self.update_view(value, width);
+        changed
+    }
+
+    fn edit_inner(&mut self, window: &Window, value: &mut String,
+                  typed: &str, limit: usize) -> bool {
         // AltGr can be reported as Ctrl+RightAlt on Windows keyboards.
         let control = (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl))
             && !window.is_key_down(Key::RightAlt);
@@ -201,6 +281,7 @@ impl TextCursor {
             }
         }
         if changed {
+            self.last_click = None;
             let now = Instant::now();
             let continued = plain_typing && self.typing.is_some_and(|(time, position)|
                 position == cursor_before.0 && now.duration_since(time) < Duration::from_millis(600));
@@ -218,11 +299,16 @@ impl TextCursor {
         changed
     }
 
+    pub(super) fn draw_unfocused(&self, pixels: &mut [u32], stride: usize, x: usize, top: usize,
+                                 width: usize, value: &str, color: [u8; 3]) {
+        let (before, after) = self.visible_parts(value, width);
+        text::draw_at(pixels, stride, x, top, before, 1, color);
+        text::draw_at(pixels, stride, x + text::width(before, 1), top, after, 1, color);
+    }
+
     pub(super) fn draw(&self, pixels: &mut [u32], stride: usize, x: usize, top: usize,
                        width: usize, value: &str, color: [u8; 3]) {
-        let trailing_width = text::width(&value[self.position..], 1).min(width / 2);
-        let before = text::fit_tail(&value[..self.position], width - trailing_width);
-        let after = text::fit(&value[self.position..], width - text::width(before, 1));
+        let (before, after) = self.visible_parts(value, width);
         let start = self.position - before.len();
         let end = self.position + after.len();
         let selected = self.selection();

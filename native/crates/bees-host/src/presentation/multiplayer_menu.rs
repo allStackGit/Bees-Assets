@@ -107,6 +107,7 @@ fn connection_form(
     let mut focus = 0;
     let mut cursors = std::array::from_fn::<_, 4, _>(|index| TextCursor::at_end(&fields[index]));
     let mut mouse_down = false;
+    let mut dragging = None;
     let mut show_error = false;
     let mut remember = false;
 
@@ -116,13 +117,14 @@ fn connection_form(
         }
         if let Some(field) = fields.get_mut(focus).filter(|_| focus < field_count) {
             let limit = if focus == 0 { 255 } else { 4096 };
-            cursors[focus].edit(&window, field, &typed.borrow(), limit);
+            cursors[focus].edit(&window, field, &typed.borrow(), limit, 610);
         }
         typed.borrow_mut().clear();
 
         if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
             let reverse = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
             focus = (focus + if reverse { button } else { 1 }) % (button + 1);
+            dragging = None;
         }
         if let Some(role) = role.as_mut().filter(|_| focus == 3) {
             if window.is_key_pressed(Key::Left, KeyRepeat::No) {
@@ -145,6 +147,12 @@ fn connection_form(
                         (top as f32..(top + 54) as f32).contains(&y))
                     {
                         focus = row;
+                        if row < field_count {
+                            let shift = window.is_key_down(Key::LeftShift) ||
+                                window.is_key_down(Key::RightShift);
+                            cursors[row].click_from_pointer(&fields[row], 610, x - 91.0, shift);
+                            dragging = Some((row, x));
+                        }
                         if let Some(role) = role.as_mut().filter(|_| row == 3) {
                             *role = (*role + 1) % ROLES.len();
                         }
@@ -158,6 +166,15 @@ fn connection_form(
                     }
                 }
             }
+        } else if pressed {
+            if let (Some((row, previous)), Some((x, _))) = (dragging, virtual_window_mouse(&window, WIDTH, HEIGHT)) {
+                if previous != x || x < 91.0 || x > 701.0 {
+                    cursors[row].place_from_pointer(&fields[row], 610, x - 91.0, true);
+                    dragging = Some((row, x));
+                }
+            }
+        } else {
+            dragging = None;
         }
         mouse_down = pressed;
 
@@ -197,6 +214,8 @@ fn connection_form(
             };
             if active && row < field_count {
                 cursors[row].draw(&mut pixels, WIDTH, 91, top + 25, 610, value, TEXT);
+            } else if row < field_count {
+                cursors[row].draw_unfocused(&mut pixels, WIDTH, 91, top + 25, 610, value, TEXT);
             } else {
                 text::draw_at(&mut pixels, WIDTH, 91, top + 25,
                     text::fit_tail(value, 610), 1, TEXT);

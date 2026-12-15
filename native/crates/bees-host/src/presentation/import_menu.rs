@@ -6,11 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
 
 use super::multiplayer_menu::TypedText;
 use super::text_edit::TextCursor;
-use super::{BattleMenuRow, select_library_list, show_library_notice, text};
+use super::{BattleMenuRow, select_library_list, show_library_notice, text, virtual_window_mouse};
 
 fn folder_children(folder: &Path) -> io::Result<Vec<(std::ffi::OsString, PathBuf)>> {
     let mut children = Vec::new();
@@ -99,12 +99,34 @@ fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
     let mut value = String::new();
     let mut cursor = TextCursor::default();
     let mut invalid_folder = false;
+    let mut mouse_down = false;
+    let mut dragging = None;
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
         let input = std::mem::take(&mut *typed.borrow_mut());
-        if cursor.edit(&window, &mut value, &input, 4096) {
+        if cursor.edit(&window, &mut value, &input, 4096, WIDTH - 100) {
             invalid_folder = false;
         }
+        let pressed = window.get_mouse_down(MouseButton::Left);
+        if pressed {
+            if let Some((x, y)) = virtual_window_mouse(&window, WIDTH, HEIGHT) {
+                if !mouse_down && (50.0..(WIDTH - 50) as f32).contains(&x) &&
+                    (220.0..260.0).contains(&y)
+                {
+                    let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+                    cursor.click_from_pointer(&value, WIDTH - 100, x - 50.0, shift);
+                    dragging = Some(x);
+                } else if mouse_down && dragging.is_some_and(|previous|
+                    previous != x || x < 50.0 || x > (WIDTH - 50) as f32)
+                {
+                    cursor.place_from_pointer(&value, WIDTH - 100, x - 50.0, true);
+                    dragging = Some(x);
+                }
+            }
+        } else {
+            dragging = None;
+        }
+        mouse_down = pressed;
         if window.is_key_pressed(Key::Enter, KeyRepeat::No) && !value.trim().is_empty() {
             let path = current.join(value.trim());
             match path.canonicalize().and_then(|path| {
