@@ -412,13 +412,16 @@ def balanced_round_plan(root, baseline, completed, round_number):
 def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest, learner_slot):
     if type(round_number) is not int or round_number <= 0:
         raise ValueError("distributed round number must be positive")
-    source = read_unique_json(run["path"])
+    source_run_bytes, source = read_unique_json_document(run["path"])
+    source_run_sha256 = hashlib.sha256(source_run_bytes).hexdigest()
+    if source_run_sha256 != run["sha256"]:
+        raise ValueError("distributed source run changed after discovery")
     source_run_id = source.get("run_id")
     if not isinstance(source_run_id, str) or not source_run_id.strip():
         raise ValueError("distributed collectors require a source run ID")
     identity = {
         "source_run_id": source_run_id,
-        "source_run_sha256": run["sha256"],
+        "source_run_sha256": source_run_sha256,
         "checkpoint_sha256": file_sha256(checkpoint),
         "manifest_sha256": file_sha256(manifest),
         "learner_slot": learner_slot,
@@ -435,8 +438,10 @@ def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest
         "kind": "native_distributed_collection_orders",
         "source_run_id": source_run_id,
         "source_run_config": run["path"],
-        "source_run_config_sha256": run["sha256"],
-        "source_run_contract_sha256": native_source_contract_sha256(Path(run["path"])),
+        "source_run_config_sha256": source_run_sha256,
+        "source_run_contract_sha256": native_source_contract_sha256(
+            Path(run["path"]), source_document=source,
+        ),
         "source_run_contract_version": 2,
         "checkpoint": str(checkpoint),
         "input_checkpoint_sha256": identity["checkpoint_sha256"],

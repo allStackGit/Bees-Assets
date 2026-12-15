@@ -299,7 +299,10 @@ def normalized_python_source_sha256(path: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def native_source_contract_sha256(path: Path, *, include_allocation: bool = False) -> str:
+def native_source_contract_sha256(
+    path: Path, *, include_allocation: bool = False,
+    source_document: dict | None = None,
+) -> str:
     """Content identity for a native collector's *physical* training task.
 
     A learner on Linux and a collector on Windows cannot share literal
@@ -310,7 +313,8 @@ def native_source_contract_sha256(path: Path, *, include_allocation: bool = Fals
     Reject missing files rather than trusting path spellings or empty hashes.
     """
     path = path.resolve(strict=True)
-    source = json.loads(path.read_text(encoding="utf-8"))
+    source = (json.loads(path.read_text(encoding="utf-8"))
+              if source_document is None else source_document)
     if not isinstance(source, dict) or not isinstance(source.get("levels"), list) or not source["levels"]:
         raise ValueError("native source contract requires explicit physical Levels")
     if (source.get("hivemind") is not None or source.get("model_updates") or
