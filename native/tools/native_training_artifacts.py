@@ -888,15 +888,38 @@ def sync_directory(path: Path) -> None:
             os.close(directory)
 
 
+def _rename_new_linux(staged: Path, destination: Path) -> None:
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, "renameat2 is unavailable")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                       ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    # AT_FDCWD and RENAME_NOREPLACE from Linux's renameat2 interface.
+    if rename(-100, os.fsencode(staged), -100, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
 def publish_new_file(staged: Path, destination: Path) -> None:
     """Publish a completed same-directory file without replacing an existing one."""
     if os.name == "nt":
-        # Windows rename fails when the destination exists and also works on
-        # filesystems that do not support hard links.
         os.rename(staged, destination)
-    else:
-        # POSIX rename would replace the destination.
-        os.link(staged, destination)
+        return
+    if sys.platform == "linux":
+        import errno
+        try:
+            _rename_new_linux(staged, destination)
+            return
+        except OSError as error:
+            if error.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                raise
+    # Filesystems without no-replace rename may still support hard links.
+    os.link(staged, destination)
 
 
 def publish_new_directory(staged: Path, destination: Path) -> None:
@@ -904,18 +927,7 @@ def publish_new_directory(staged: Path, destination: Path) -> None:
     if os.name == "nt":
         os.rename(staged, destination)
     elif sys.platform == "linux":
-        import ctypes
-        libc = ctypes.CDLL(None, use_errno=True)
-        rename = getattr(libc, "renameat2", None)
-        if rename is None:
-            raise OSError("create-only directory publication requires renameat2")
-        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-                           ctypes.c_char_p, ctypes.c_uint)
-        rename.restype = ctypes.c_int
-        # AT_FDCWD and RENAME_NOREPLACE from Linux's renameat2 interface.
-        if rename(-100, os.fsencode(staged), -100, os.fsencode(destination), 1) != 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), str(destination))
+        _rename_new_linux(staged, destination)
     else:
         raise OSError("create-only directory publication requires Windows or Linux")
     sync_directory(destination.parent)
