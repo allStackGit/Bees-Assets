@@ -695,17 +695,11 @@ def native_poca_complete_trajectory(
                 np.mean(values),
             )
 
-    trainer.collected_rewards["environment"][agent_id] += np.sum(
-        buffer[FieldKey.ENVIRONMENT_REWARDS]
-    )
-    trainer.collected_group_rewards[agent_id] += np.sum(
-        buffer[FieldKey.GROUP_REWARD]
-    )
-
     global_advantages = None
     global_advantages_field = buffer[FieldKey.ADVANTAGES]
     global_advantages_in_field = False
     advantage_count = 0
+    computed_reward_totals = {}
 
     def float32_field_view(field):
         view = getattr(field, "_numeric_array_view", None)
@@ -719,11 +713,15 @@ def native_poca_complete_trajectory(
     for name, reward_signal in reward_signals.items():
         rewards = buffer[(RewardPrefix.REWARDS, name)]
         reward_total = reward_signal.evaluate_into(buffer, rewards)
-        trainer.collected_rewards[name][agent_id] += reward_total
 
         local_rewards = float32_field_view(rewards)
         if local_rewards is None:
             local_rewards = np.asarray(rewards, dtype=np.float32)
+        if (not np.isfinite(local_rewards).all() or
+                not np.isfinite(reward_total)):
+            raise ValueError(
+                f"native POCA fused rewards overflowed for {name!r}"
+            )
         baseline_field = buffer[(RewardPrefix.BASELINES, name)]
         baseline = float32_field_view(baseline_field)
         if baseline is None:
@@ -747,6 +745,10 @@ def native_poca_complete_trajectory(
                 lambd,
                 value_next[name],
             )
+            if not np.isfinite(returns).all():
+                raise ValueError(
+                    f"native POCA returns overflowed for {name!r}"
+                )
             returns_field.set(returns)
         else:
             # Borrowed native storage holds the clipped-loss predictions,
@@ -764,6 +766,10 @@ def native_poca_complete_trajectory(
                 lambd,
                 value_next[name],
             )
+            if not np.isfinite(returns).all():
+                raise ValueError(
+                    f"native POCA returns overflowed for {name!r}"
+                )
             if returns_view is None:
                 returns_field.set(returns)
         advantage_field = buffer[(RewardPrefix.ADVANTAGE, name)]
@@ -773,6 +779,11 @@ def native_poca_complete_trajectory(
         else:
             advantage = returns - baseline
             advantage_field.set(advantage)
+        if not np.isfinite(advantage).all():
+            raise ValueError(
+                f"native POCA advantages overflowed for {name!r}"
+            )
+        computed_reward_totals[name] = reward_total
         if global_advantages is None:
             global_advantages_field.set(advantage)
             global_advantages = float32_field_view(global_advantages_field)
@@ -794,8 +805,19 @@ def native_poca_complete_trajectory(
         np.float32(advantage_count),
         out=global_advantages,
     )
+    if not np.isfinite(global_advantages).all():
+        raise ValueError("native POCA combined advantages overflowed")
     if not global_advantages_in_field:
         global_advantages_field.set(global_advantages)
+
+    trainer.collected_rewards["environment"][agent_id] += np.sum(
+        buffer[FieldKey.ENVIRONMENT_REWARDS], dtype=np.float64,
+    )
+    trainer.collected_group_rewards[agent_id] += np.sum(
+        buffer[FieldKey.GROUP_REWARD], dtype=np.float64,
+    )
+    for name, reward_total in computed_reward_totals.items():
+        trainer.collected_rewards[name][agent_id] += reward_total
 
     append_native_buffer = getattr(trainer, "append_trajectory_buffer", None)
     if append_native_buffer is None:
