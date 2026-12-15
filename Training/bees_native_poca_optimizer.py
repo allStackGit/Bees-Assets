@@ -902,13 +902,34 @@ def native_poca_batched_lambda_returns(rewards, values, lengths, bootstrap, gamm
     # length vector at every step, especially for mixed short and long runs.
     length_order = np.argsort(lengths, kind="stable")
     sorted_lengths = lengths[length_order]
+    sorted_starts = starts[length_order]
+    rows_storage = np.empty(len(lengths), dtype=np.int64)
+    next_storage = np.empty_like(rows_storage)
+    gathered = np.empty(len(lengths), dtype=np.float32)
+    first_storage = np.empty(len(lengths), dtype=carry_dtype)
+    last_storage = np.empty(len(lengths), dtype=prediction_dtype)
+    result_dtype = np.result_type(carry_dtype, prediction_dtype)
+    combined_storage = (first_storage if result_dtype == first_storage.dtype else
+                        np.empty(len(lengths), dtype=result_dtype))
     for step in range(int(sorted_lengths[-1]) - 2, -1, -1):
         first_active = np.searchsorted(sorted_lengths, step + 2)
-        rows = starts[length_order[first_active:]] + step
-        following = rows + 1
-        first = returns[following].astype(carry_dtype, copy=False) * carry
-        last = values[following].astype(prediction_dtype, copy=False) * prediction
-        returns[rows] = first + rewards[rows] + last
+        count = len(lengths) - first_active
+        rows, following = rows_storage[:count], next_storage[:count]
+        scratch = gathered[:count]
+        first, last = first_storage[:count], last_storage[:count]
+        combined = combined_storage[:count]
+        np.add(sorted_starts[first_active:], step, out=rows)
+        np.add(rows, 1, out=following)
+        # All indices are derived from validated trajectory boundaries.
+        # Clip mode avoids np.take's buffered output in raise mode.
+        np.take(returns, following, out=scratch, mode="clip")
+        np.multiply(scratch, carry, out=first, dtype=carry_dtype)
+        np.take(rewards, rows, out=scratch, mode="clip")
+        np.add(first, scratch, out=first)
+        np.take(values, following, out=scratch, mode="clip")
+        np.multiply(scratch, prediction, out=last, dtype=prediction_dtype)
+        np.add(first, last, out=combined)
+        returns[rows] = combined
     return returns
 
 
