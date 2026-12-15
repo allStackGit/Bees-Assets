@@ -1612,6 +1612,8 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True,
         return None
     advantages = (batch.target_column(BufferKey.ADVANTAGES)
                   if isinstance(batch, _PocaPreparedUpdateBuffer) else None)
+    destination = (batch._target_storage[4,:batch.num_experiences]
+                   if advantages is not None and not write_back else None)
     if advantages is None:
         advantages = staged(BufferKey.ADVANTAGES)
     if advantages is None:
@@ -1633,12 +1635,23 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True,
 
     weight_sum = float(weights.sum())
     if weight_sum <= 0.0:
-        normalized = np.zeros_like(advantages, dtype=np.float32)
+        normalized = (np.zeros_like(advantages,dtype=np.float32) if destination is None
+                      else destination)
+        if destination is not None:
+            destination.fill(0)
     else:
         mean = float(np.sum(weights * advantages) / weight_sum)
-        centered = advantages - mean
-        variance = float(np.sum(weights * centered * centered) / weight_sum)
-        normalized = centered / (math.sqrt(max(0.0, variance)) + 1e-10)
+        if destination is None:
+            centered = advantages - mean
+            variance = float(np.sum(weights * centered * centered) / weight_sum)
+            normalized = centered / (math.sqrt(max(0.0, variance)) + 1e-10)
+        else:
+            np.subtract(advantages,mean,out=destination)
+            weighted = weights * destination
+            np.multiply(weighted,destination,out=weighted)
+            variance = float(weighted.sum() / weight_sum)
+            np.divide(destination,math.sqrt(max(0.0,variance))+1e-10,out=destination)
+            normalized = destination
 
     if write_back:
         field = batch[BufferKey.ADVANTAGES]
@@ -2608,7 +2621,7 @@ def _poca_compact_group_action_cache(chunks,size,counts,*,staged=None,first=0):
         if maximum==0:
             staged.group_valid[first:first+size] = True
             return True
-        lookup_rows = staged.group_lookup[:,first:first+size]
+        lookup_rows = staged.group_lookup[:maximum,first:first+size]
         lookup = lookup_rows[:,:,0]
         continuous,discrete = staged.group_tables
     jobs = []
@@ -3993,7 +4006,8 @@ class _PocaPreparedUpdateBuffer:
         # Rows 1..3 are the admitted return/value/baseline columns.
         # Row 0 stays raw for compatibility; row 4 receives the normalized
         # advantages exactly once, then weights and optional movement.
-        np.copyto(storage[4,:size],normalized_advantages)
+        if normalized_advantages.ctypes.data != storage[4].ctypes.data:
+            np.copyto(storage[4,:size],normalized_advantages)
         np.copyto(storage[5,:size],weights.numpy())
         names = [("returns","extrinsic"),("old_values","extrinsic"),
                  ("old_baselines","extrinsic"),(None,"advantages"),
@@ -6159,10 +6173,11 @@ class _PocaStagedActionStorage:
         limit = (budget-width*self.capacity*4)//(11*(4+8))
         if rows>limit:
             return False
-        # Never shrink the action backing under a live view.
-        capacity = old_rows if rows<=old_rows else min(limit,max(rows,self.capacity+1,2*old_rows))
-        if capacity>limit:
-            return False
+        # A growing lookup can consume previously spare table capacity.
+        # Resize the backing, not existing views. Published IDs remain
+        # unchanged, and only their populated numerical prefix is copied.
+        capacity = (min(old_rows,limit) if rows<=old_rows
+                    else min(limit,max(rows,self.capacity+1,2*old_rows)))
         lookup,tables = self.group_lookup,self.group_tables
         if width>old_width:
             # Keep the native gather's trailing element axis from allocation.
@@ -6170,7 +6185,7 @@ class _PocaStagedActionStorage:
             lookup = np.zeros((width,self.capacity,1),dtype=np.int32)
             if old_width:
                 lookup[:old_width] = self.group_lookup
-        if capacity>old_rows:
+        if capacity!=old_rows:
             tables = (np.empty((capacity,11),dtype=np.float32),
                       np.empty((capacity,11),dtype=np.int64))
             if self.group_tables is None:
@@ -6948,39 +6963,35 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
     with torch.cuda.device(device):
         storage, credit = _poca_take_observation_storage(optimizer,pool,device)
         fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,fixed,device)
-        free,total = torch.cuda.mem_get_info(device)
-        reserve,comparable = _poca_workspace_reserve(
-            workspace,_poca_workspace_shape(cache,batch_size),total)
-        # Reused bytes are already allocated; all new bytes must fit the
-        # same physical headroom and conservative workspace reserve.
-        if not comparable or pool.device_bytes-credit+fixed_bytes-fixed_credit+2*reserve>free:
-            return
-        with gate["lock"]:
-            if not gate["open"] or gate["started"]:
-                return
-            # Mark even failed allocations: global allocator peaks no
-            # longer measure only the current optimizer after this point.
-            gate["peak_before"] = int(torch.cuda.max_memory_allocated(device))
-            gate["started"] = True
-        started = time.perf_counter()
-        # Stage workers can rotate between updates. Keep one transfer
-        # stream on the optimizer so its allocator working set can be
-        # reused instead of warming a new stream's allocations.
         stream = getattr(optimizer,"_bees_observation_preload_stream",None)
-        if stream is None or stream.device != device:
-            stream = optimizer._bees_observation_preload_stream = torch.cuda.Stream(device=device)
         try:
-            with torch.cuda.stream(stream):
-                resident = pool.to(device,storage=storage)
-                resident_fixed = _poca_move_cache_tensors(fixed,device,storage=fixed_storage,non_blocking=True)
-                if (build_lookup and type(resident) is CompactObservationPool
-                        and cache.get("_dual_focal_presence") is not None
-                        and _poca_dual_options_compatible()):
-                    remaining,_ = torch.cuda.mem_get_info(device)
-                    resident.prepare_resident_feature_lookup(max(0,remaining-2*reserve))
+            with gate["lock"]:
+                if not gate["open"] or gate["started"]:
+                    return
+                free,total = torch.cuda.mem_get_info(device)
+                reserve,comparable = _poca_workspace_reserve(
+                    workspace,_poca_workspace_shape(cache,batch_size),total)
+                if not comparable or pool.device_bytes-credit+fixed_bytes-fixed_credit+2*reserve>free:
+                    return
+                # Global peaks after this claim include next-update
+                # inputs. Serialize allocation, not the DMA completion.
+                gate["peak_before"] = int(torch.cuda.max_memory_allocated(device))
+                gate["started"] = True
+                started = time.perf_counter()
+                if stream is None or stream.device != device:
+                    stream = optimizer._bees_observation_preload_stream = torch.cuda.Stream(device=device)
+                with torch.cuda.stream(stream):
+                    resident = pool.to(device,storage=storage)
+                    resident_fixed = _poca_move_cache_tensors(fixed,device,storage=fixed_storage,non_blocking=True)
+                    if (build_lookup and type(resident) is CompactObservationPool
+                            and cache.get("_dual_focal_presence") is not None
+                            and _poca_dual_options_compatible()):
+                        remaining,_ = torch.cuda.mem_get_info(device)
+                        resident.prepare_resident_feature_lookup(max(0,remaining-2*reserve))
             stream.synchronize()
         except torch.cuda.OutOfMemoryError:
-            stream.synchronize()
+            if stream is not None:
+                stream.synchronize()
             return
         cache["_preloaded_static_inputs"] = (resident,resident_fixed,fixed_bytes,fixed_storage)
         print("[Bees PPO observation preload] "
@@ -7955,12 +7966,16 @@ def _poca_compact_input_bytes(pool, ids, rows, maximum):
             + rows * (1 + maximum) * 4096)
 
 
-def _poca_forward_input_bytes(cache, indices, device):
+def _poca_forward_input_bytes(cache, indices, device, *, plan=None):
     """Conservative input allocation bound for the selected exact compact union."""
+    source,local = _poca_resolve_forward_source(cache,indices,device)
+    return _poca_resolved_input_bytes(source,local,plan=plan)
+
+
+def _poca_resolved_input_bytes(source, local, *, plan=None):
     import numpy as np
     from bees_poca_compact_observations import CompactObservationPool
 
-    source, local = _poca_resolve_forward_source(cache, indices, device)
     counts = source["groupmate_counts"][local]
     maximum = int(counts.max()) if len(counts) else 0
     dense = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
@@ -7970,6 +7985,15 @@ def _poca_forward_input_bytes(cache, indices, device):
     if (not isinstance(pool, CompactObservationPool)
             or pool.feature_counts is None or source.get("_dual_focal_presence") is None):
         return dense
+    if (plan is not None and plan["source_id"]==id(source)
+            and np.array_equal(plan["local"],local)):
+        union = plan.get("compact_union")
+        group = source.get("groupmate_obs")
+        if (union is not None and (not maximum or
+                (isinstance(group,_PocaPackedGroupObs)
+                 and group.focal_ids is not None
+                 and np.array_equal(group.focal_ids[local],local)))):
+            return _poca_compact_input_bytes(pool,union,len(local),maximum)
     ids = local
     if maximum:
         group = source.get("groupmate_obs")
@@ -8822,12 +8846,13 @@ def _poca_materialize_forward_plan(source, local, device, plan):
 class _PocaDualPlanPrefetcher:
     """One-minibatch lookahead; only the update-owned primary may stage GPU work."""
 
-    def __init__(self, optimizer=None):
+    def __init__(self, optimizer=None, *, preload_gate=None):
         from bees_runtime_capacity import PocaExecutor
         # Exactly one outstanding lookahead. Do not compete for the generic
         # CPU pool with unrelated preparation/ingress tasks.
         self.executor = PocaExecutor("prefetch")
         self.optimizer = optimizer
+        self.preload_gate = preload_gate
         self.stream = None
         self.fence = None
         self.pending = None
@@ -8860,9 +8885,11 @@ class _PocaDualPlanPrefetcher:
         needs_cpu_staging = any(t is not None for snapshot in snapshots
                                 for fields in snapshot[6:8] for t in fields)
         gpu_source = None
-        # No concurrent CUDA submissions during capture setup. Primary
-        # staging also needs a comparable measured full eager workspace.
-        if self.optimizer is not None and not _POCA_OPTIMIZATIONS.cuda_graphs:
+        # Replay-only updates cannot capture on either device. Reuse their
+        # existing admission gate; discovery/qualification stays CPU-only.
+        replay_only = bool(getattr(_POCA_UPDATE_CACHE_STATE,"graph_replay_only",False))
+        if (self.optimizer is not None and
+                (not _POCA_OPTIMIZATIONS.cuda_graphs or replay_only)):
             source, local = _poca_resolve_forward_source(cache, selections[0], devices[0])
             if self.workspace_cache is not cache or self.workspace_shape["batch_size"] != len(indices):
                 self.workspace_shape = _poca_workspace_shape(cache, len(indices))
@@ -8888,7 +8915,8 @@ class _PocaDualPlanPrefetcher:
                 # or discarded future has joined its previous prefetch, so
                 # its producer fence can be recorded again safely.
                 self.fence.record(torch.cuda.current_stream(devices[0]))
-                gpu_source = (source, local, devices[0], self.stream, self.fence, previous, shape)
+                gpu_source = (source,local,devices[0],self.stream,self.fence,
+                              previous,shape,replay_only)
         self.pending = self.executor.submit(self._build, snapshots, needs_cpu_staging, gpu_source)
         elapsed = time.perf_counter()-started
         self.submit_seconds += elapsed
@@ -8912,60 +8940,59 @@ class _PocaDualPlanPrefetcher:
                 used += _poca_stage_dual_plan_cpu(plan, snapshot, budget-used)
         rejection = None
         if gpu_source is not None:
-            source, local, device, stream, fence, previous, shape = gpu_source
-            # Driver queries can block. Run them on the lookahead worker,
-            # at the actual allocation boundary, not before the optimizer
-            # submits the current minibatch.
-            started = time.perf_counter()
-            free, total = torch.cuda.mem_get_info(device)
-            reserve, comparable = _poca_workspace_reserve(previous, shape, total)
-            reusable = (max(0,torch.cuda.memory_reserved(device)-torch.cuda.memory_allocated(device))
-                        if sys.platform.startswith("linux") else 0)
-            self.resource_seconds += time.perf_counter()-started
-            room = max(0,free+reusable-reserve)
-            if not comparable or room <= 0:
-                return plans, used, "headroom" if comparable else "workspace"
+            source,local,device,stream,fence,previous,shape,replay_only = gpu_source
             counts = source["groupmate_counts"][local]
             maximum = int(counts.max()) if len(counts) else 0
             dedup = plans[0]["dedup"]
             if dedup is not None:
-                # Focal/extra rows, the concatenated unique matrix and
-                # reconstruction workspace; group placeholders are narrow.
                 required = (int(dedup["unique_rows"]) * BEES_OBSERVATION_SIZE * 12
                             + len(local) * (maximum * 32 + 4096))
             else:
                 required = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
-            # For the compact path use the same actual-union bound as GPU
-            # admission. The snapshot is already the resolved local source.
             from bees_poca_compact_observations import CompactObservationPool
             pool = source["current_obs"][0]
-            if isinstance(pool, CompactObservationPool):
-                union = plans[0].get("compact_union")
-                if union is not None and pool.feature_counts is not None:
-                    required = _poca_compact_input_bytes(pool, union, len(local), maximum)
-                else:
-                    required = _poca_forward_input_bytes(source, local, device)
-            if required <= room:
-                # Source ownership extends through the producer barrier.
-                try:
-                    with torch.no_grad(), torch.cuda.device(device), torch.cuda.stream(stream):
-                        # The owner records the fence; only an admitted
-                        # producer needs to submit the corresponding wait.
-                        stream.wait_event(fence)
-                        ready = _poca_materialize_forward_plan(source, local, device, plans[0])
+            if isinstance(pool,CompactObservationPool):
+                required = _poca_resolved_input_bytes(source,local,plan=plans[0])
+            from contextlib import nullcontext
+            gate = self.preload_gate
+            try:
+                # Both speculative routes inspect physical headroom and
+                # submit allocations under the same existing update gate.
+                with gate["lock"] if gate is not None else nullcontext():
+                    if replay_only and (gate is None or not gate["open"]):
+                        return plans,used,None
                     started = time.perf_counter()
-                    stream.synchronize()
-                    self.device_wait_seconds += time.perf_counter()-started
-                    # The completed GPU inputs own their storage. Do not
-                    # retain the now-unused pinned host copy during PPO.
-                    plans[0].pop("staged_cpu", None)
-                    plans[0]["primary_ready"] = ready
-                except torch.cuda.OutOfMemoryError:
-                    stream.synchronize()
-                    rejection = "oom"
-            else:
-                rejection = "input"
+                    free,total = torch.cuda.mem_get_info(device)
+                    reserve,comparable = _poca_workspace_reserve(previous,shape,total)
+                    # Captured pools are private; do not credit reserved
+                    # allocator bytes as reusable on a prefetch stream.
+                    reusable = (max(0,torch.cuda.memory_reserved(device)-torch.cuda.memory_allocated(device))
+                                if sys.platform.startswith("linux") and not replay_only else 0)
+                    self.resource_seconds += time.perf_counter()-started
+                    room = max(0,free+reusable-reserve)
+                    if not comparable or room<=0:
+                        return plans,used,"headroom" if comparable else "workspace"
+                    if required>room:
+                        return plans,used,"input"
+                    with torch.no_grad(),torch.cuda.device(device),torch.cuda.stream(stream):
+                        stream.wait_event(fence)
+                        ready = _poca_materialize_forward_plan(source,local,device,plans[0])
+                started = time.perf_counter()
+                stream.synchronize()
+                self.device_wait_seconds += time.perf_counter()-started
+                plans[0].pop("staged_cpu",None)
+                plans[0]["primary_ready"] = ready
+            except torch.cuda.OutOfMemoryError:
+                stream.synchronize()
+                rejection = "oom"
         return plans, used, rejection
+
+    def ready_plan(self, device_index):
+        future = self.pending
+        if future is None or not future.done() or future.cancelled():
+            return None
+        plans = future.result()[0]
+        return plans[device_index] if device_index<len(plans) else None
 
     def consume(self, cache, indices, rows):
         import numpy as np
@@ -8981,18 +9008,27 @@ class _PocaDualPlanPrefetcher:
         self.primary_oom += int(rejection == "oom")
         self.wait_seconds += time.perf_counter()-started
         selections = (indices[:-rows], indices[-rows:]) if rows else (indices,)
-        if len(plans) != len(selections):
+        matched = []
+        for i,selection in enumerate(selections):
+            plan = plans[i] if i<len(plans) else None
+            source,local = _poca_resolve_forward_source(cache,selection,torch.device("cuda",i))
+            if (plan is not None and plan["source_id"]==id(source)
+                    and np.array_equal(plan["local"],local)):
+                matched.append(plan)
+            else:
+                matched.append(None)
+        if not any(plan is not None for plan in matched):
             self.misses += 1
             return None
-        for i, (plan, selection) in enumerate(zip(plans, selections)):
-            source, local = _poca_resolve_forward_source(cache, selection, torch.device("cuda", i))
-            if plan["source_id"] != id(source) or not np.array_equal(plan["local"], local):
-                self.misses += 1
-                return None
-        self.hits += 1
-        self.staged_bytes += staged_bytes
-        self.primary_ready += int("primary_ready" in plans[0])
-        return plans
+        # Preserve the existing full-hit metric: a partial hit still needs
+        # a synchronous plan for the changed shard.
+        if all(plan is not None for plan in matched):
+            self.hits += 1
+            self.staged_bytes += staged_bytes
+        else:
+            self.misses += 1
+        self.primary_ready += int(matched[0] is not None and "primary_ready" in matched[0])
+        return tuple(matched)
 
     def discard(self):
         future, self.pending = self.pending, None
@@ -10681,10 +10717,8 @@ def _poca_dual_device_forward(
                         non_blocking=True,defer_observations=True,
                         defer_group_actions=cached.get("group_actions_deferred",False))
             _POCA_GROUP_BATCH_STATE.valid_rows = (
-                _poca_groupmate_valid_row_indices(cached["groupmate_counts"][start:end])
-                if forward_source is not None else
-                [_poca_remap_rows(rows, start, end) for rows in valid_rows]
-                if valid_rows is not None else None)
+                [_poca_remap_rows(rows,start,end) for rows in valid_rows]
+                if forward_source is None and valid_rows is not None else None)
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             _POCA_GROUP_BATCH_STATE.freeze_max_agents = True
             _POLICY_DIMENSION_MASK_STATE.mask = (
@@ -10705,8 +10739,12 @@ def _poca_dual_device_forward(
                     focal = [move(t) for t in current_obs]
                     groups = [[move(t) for t in member] for member in groupmate_obs]
                 else:
-                    focal, groups, actor_plan, dedup = prepared.pop(start)
+                    focal,groups,actor_plan,dedup = prepared.pop(start)
                     _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
+                    rows = None if dedup is None else dedup.get("valid_rows")
+                    _POCA_GROUP_BATCH_STATE.valid_rows = (
+                        rows if rows is not None else
+                        _poca_groupmate_valid_row_indices(cached["groupmate_counts"][start:end]))
                 if shared_group_fixed is not None:
                     # Each critic shard consumes the global FIFO indices
                     # from the same immutable PPO action table. Do not
@@ -16714,7 +16752,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 from bees_runtime_capacity import PocaExecutor
                 _POCA_UPDATE_CACHE_STATE.dual_executor = PocaExecutor("secondary")
             if packed_lookahead or (tensor_cache is not None and dual_enabled):
-                _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher(self.optimizer)
+                _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher(
+                    self.optimizer,preload_gate=gate)
             gradient_noise = _sample_poca_gradient_noise(
                 self, update_buffer, tensor_cache, batch_size,
             )
@@ -18132,6 +18171,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     cached["current_obs"] = current_obs
                     cached["groupmate_obs"] = groupmate_obs
                     cached["observations_deferred"] = False
+                    _POCA_GROUP_BATCH_STATE.valid_rows = _poca_groupmate_valid_row_indices(
+                        cached["groupmate_counts"])
                 if cached.get("group_actions_deferred"):
                     groupmate_actions,_ = _poca_shared_group_actions(
                         _POCA_UPDATE_CACHE_STATE.cache,_POCA_UPDATE_CACHE_STATE.indices,
@@ -18406,13 +18447,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     # If residency itself prevents the requested shard from
                     # fitting, drop it and retry once before shrinking or
                     # reverting to one GPU. Prefer useful compute to caching.
+                    plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE,"dual_plan_prefetcher",None)
+                    secondary_device = torch.device("cuda",1)
+                    input_bytes = None
                     while rows:
-                        counts = cache["groupmate_counts"][indices[-rows:]]
-                        shape = _poca_workspace_shape(cache, rows)
-                        shape["max_groupmates"] = int(counts.max()) if counts.size else 0
-                        input_bytes = _poca_forward_input_bytes(
-                            cache, indices[-rows:], torch.device("cuda", 1)
-                        )
+                        if input_bytes is None:
+                            counts = cache["groupmate_counts"][indices[-rows:]]
+                            shape = _poca_workspace_shape(cache,rows)
+                            shape["max_groupmates"] = int(counts.max()) if counts.size else 0
+                            input_bytes = _poca_forward_input_bytes(
+                                cache,indices[-rows:],secondary_device,
+                                plan=None if plan_prefetcher is None else plan_prefetcher.ready_plan(1))
                         if _poca_secondary_memory_admitted(self,shape,input_bytes):
                             break
                         if _poca_release_dual_graphs(self, torch.device("cuda", 1)):
@@ -18421,8 +18466,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             continue
                         if _poca_drop_secondary_residency(cache):
                             indices, rows = original_indices, requested_rows
+                            input_bytes = None
                             continue
                         rows //= 2
+                        input_bytes = None
                     if rows:
                         # Re-establish reliable compute after an actual OOM
                         # before spending memory on optional update residency.
@@ -18436,7 +18483,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
                         _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = rows
                         _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
-                        plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
                         try:
                             if plan_prefetcher is not None:
                                 _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = plan_prefetcher.consume(cache, indices, rows)
@@ -18569,8 +18615,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         dedup = None if cached is None else cached.get("observation_dedup")
         valid_rows = None if dedup is None else dedup.get("valid_rows")
         _POCA_GROUP_BATCH_STATE.valid_rows = (
-            valid_rows if valid_rows is not None else _poca_groupmate_valid_row_indices(groupmate_counts)
-        )
+            valid_rows if valid_rows is not None else
+            None if cached is not None and cached.get("observations_deferred") else
+            _poca_groupmate_valid_row_indices(groupmate_counts))
         _POCA_GROUP_BATCH_STATE.encoded_cache = {}
         _POCA_GROUP_BATCH_STATE.dedup_plan = (
             cached.get("observation_dedup")
