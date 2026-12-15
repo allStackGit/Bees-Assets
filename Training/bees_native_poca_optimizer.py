@@ -264,6 +264,46 @@ def native_poca_normalize_advantages(advantages, weights=None):
     return advantages
 
 
+def native_poca_groupmate_counts(buffer, batch_size):
+    """Count native POCA teammates from the unpadded group-observation rows."""
+    import numpy as np
+
+    from bees_native_poca_buffer import NativePocaObservationPrefix
+
+    if batch_size <= 0:
+        return None
+    group_field = buffer[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)]
+    if len(group_field) != batch_size:
+        return None
+    try:
+        return np.fromiter(
+            (len(group_entry) for group_entry in group_field),
+            dtype=np.int32,
+            count=batch_size,
+        )
+    except TypeError:
+        return None
+
+
+def native_poca_group_size_weights(
+    groupmate_counts, batch_size, loss_masks=None,
+):
+    """Compute the native learner's inverse team-size weight per row."""
+    import numpy as np
+
+    if groupmate_counts is None:
+        return None
+    counts = np.asarray(groupmate_counts, dtype=np.int32)
+    if counts.ndim != 1 or counts.shape[0] != batch_size:
+        return None
+    weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
+    if loss_masks is not None:
+        masks = np.asarray(loss_masks, dtype=np.float32)
+        if masks.ndim > 0 and masks.shape[0] == batch_size:
+            weights *= (masks > 0.0).astype(np.float32)
+    return weights
+
+
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 

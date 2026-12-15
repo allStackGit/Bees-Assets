@@ -1118,14 +1118,14 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     if len(policy.behavior_spec.observation_specs) != 1 or batch_size <= 0:
         return None
 
-    from bees_native_poca_buffer import (
-        NativePocaBuffer, NativePocaObservationPrefix,
-    )
+    from bees_native_poca_buffer import NativePocaBuffer
     if isinstance(batch, NativePocaBuffer):
-        group_field = batch[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)]
-    else:
-        from mlagents.trainers.trajectory import GroupObsUtil
-        group_field = batch[GroupObsUtil.get_name_at(0)]
+        from bees_native_poca_optimizer import native_poca_groupmate_counts
+
+        return native_poca_groupmate_counts(batch, batch_size)
+
+    from mlagents.trainers.trajectory import GroupObsUtil
+    group_field = batch[GroupObsUtil.get_name_at(0)]
 
     if len(group_field) != batch_size:
         return None
@@ -1164,7 +1164,7 @@ def _compact_factorized_poca_buffer_group_observations(buffer):
         compact_group_observation_numpy,
     )
 
-    field = buffer[GroupObsUtil.get_name_at(0)]
+    field = buffer[group_observation_key(0)]
     if not field:
         return
 
@@ -1245,10 +1245,20 @@ def _poca_inverse_group_size_weight_array(
     import numpy as np
     from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
     if isinstance(batch, NativePocaBuffer):
-        loss_mask_key = NativePocaFieldKey.MASKS
-    else:
-        from mlagents.trainers.buffer import BufferKey
-        loss_mask_key = BufferKey.MASKS
+        from bees_native_poca_optimizer import native_poca_group_size_weights
+
+        counts = (
+            _poca_groupmate_counts(policy, batch, batch_size)
+            if groupmate_counts is None else groupmate_counts
+        )
+        masks = (
+            batch[NativePocaFieldKey.MASKS]
+            if loss_masks is None else loss_masks
+        )
+        return native_poca_group_size_weights(counts, batch_size, masks)
+
+    from mlagents.trainers.buffer import BufferKey
+    loss_mask_key = BufferKey.MASKS
 
     counts = (
         _poca_groupmate_counts(policy, batch, batch_size)
