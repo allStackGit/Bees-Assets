@@ -4,7 +4,8 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::{Arc, atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}},
     thread,
     time::Duration,
 };
@@ -43,6 +44,7 @@ enum WorkerCommand { Send(PreparedSocketRequest), Close }
 
 pub struct NativeSocketWorker {
     outgoing: SyncSender<WorkerCommand>,
+    queued_commands: Arc<AtomicUsize>,
     incoming: Receiver<WorkerEvent>,
     ready: bool,
     closed: bool,
@@ -74,6 +76,8 @@ impl NativeSocketWorker {
     pub fn start(url: String, allow_insecure_loopback: bool) -> Result<Self, NativeSocketWorkerError> {
         let (outgoing, commands) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (events, incoming) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let queued_commands = Arc::new(AtomicUsize::new(0));
+        let worker_queue = Arc::clone(&queued_commands);
         thread::Builder::new().name("bees-hivemind-io".into()).spawn(move || {
             let mut socket = match NativeHiveMindSocket::connect(&url, allow_insecure_loopback) {
                 Ok(socket) => socket,
@@ -87,14 +91,19 @@ impl NativeSocketWorker {
                     // under sustained strategy traffic or full output queues.
                     for _ in 0..QUEUE_CAPACITY {
                         match commands.try_recv() {
-                            Ok(WorkerCommand::Send(request)) => socket.send_prepared(request)?,
-                            Ok(WorkerCommand::Close) => {
-                                socket.close_and_wait(Duration::from_secs(1))?;
-                                let _ = events.send(WorkerEvent {
-                                    result: Ok(None),
-                                    measurements: socket.measurements(),
-                                });
-                                return Ok(());
+                            Ok(command) => {
+                                worker_queue.fetch_sub(1, Ordering::AcqRel);
+                                match command {
+                                    WorkerCommand::Send(request) => socket.send_prepared(request)?,
+                                    WorkerCommand::Close => {
+                                        socket.close_and_wait(Duration::from_secs(1))?;
+                                        let _ = events.send(WorkerEvent {
+                                            result: Ok(None),
+                                            measurements: socket.measurements(),
+                                        });
+                                        return Ok(());
+                                    }
+                                }
                             }
                             Err(TryRecvError::Disconnected) => {
                                 let _ = socket.close();
@@ -115,7 +124,7 @@ impl NativeSocketWorker {
                 let _ = events.send(WorkerEvent { result: Err(error), measurements: socket.measurements() });
             }
         }).map_err(NativeSocketWorkerError::Spawn)?;
-        Ok(Self { outgoing, incoming, ready: false, closed: false, queued_stores: HashSet::new(),
+        Ok(Self { outgoing, queued_commands, incoming, ready: false, closed: false, queued_stores: HashSet::new(),
             retried_stores: HashSet::new(), transient_store_retries: 0,
             queued_requests: HashSet::new(), pending_user_data: HashMap::new(),
             user_data_responses: 0, user_data_correlation_rejections: 0,
@@ -136,14 +145,38 @@ impl NativeSocketWorker {
     pub fn transient_store_retries(&self) -> u64 { self.transient_store_retries }
 
     fn enqueue(&mut self, request: PreparedSocketRequest) -> Result<(), NativeSocketWorkerError> {
-        match self.outgoing.try_send(WorkerCommand::Send(request)) {
+        self.enqueue_command(WorkerCommand::Send(request))
+    }
+
+    fn enqueue_command(&mut self, command: WorkerCommand) -> Result<(), NativeSocketWorkerError> {
+        // Increment before sending so the receiver can never decrement first.
+        self.queued_commands.fetch_add(1, Ordering::AcqRel);
+        match self.outgoing.try_send(command) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
+                self.queued_commands.fetch_sub(1, Ordering::AcqRel);
                 self.queue_backpressure += 1;
                 Err(NativeSocketWorkerError::Backpressure)
             }
-            Err(TrySendError::Disconnected(_)) => { self.ready = false; Err(NativeSocketWorkerError::Closed) }
+            Err(TrySendError::Disconnected(_)) => {
+                self.queued_commands.fetch_sub(1, Ordering::AcqRel);
+                self.ready = false;
+                Err(NativeSocketWorkerError::Closed)
+            }
         }
+    }
+
+    fn ensure_user_data_capacity(&mut self) -> Result<(), NativeSocketWorkerError> {
+        if self.closed { return Err(NativeSocketWorkerError::Closed); }
+        // This worker has one producer. Between this check and enqueue only
+        // the receiver can change the count, and it can only decrease it.
+        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS ||
+            self.queued_commands.load(Ordering::Acquire) >= QUEUE_CAPACITY
+        {
+            self.queue_backpressure += 1;
+            return Err(NativeSocketWorkerError::Backpressure);
+        }
+        Ok(())
     }
 
     pub fn send_setup(
@@ -190,10 +223,7 @@ impl NativeSocketWorker {
         &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
         data_file: &str, auth_ticket: Option<&str>,
     ) -> Result<i64, NativeSocketWorkerError> {
-        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
-            self.queue_backpressure += 1;
-            return Err(NativeSocketWorkerError::Backpressure);
-        }
+        self.ensure_user_data_capacity()?;
         let (hash, prepared) = PreparedSocketRequest::user_data_get(
             connection, user_id, data_file.to_owned(), auth_ticket,
         )?;
@@ -213,10 +243,7 @@ impl NativeSocketWorker {
         &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
         data_file: &str, contents: String, auth_ticket: Option<&str>,
     ) -> Result<i64, NativeSocketWorkerError> {
-        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
-            self.queue_backpressure += 1;
-            return Err(NativeSocketWorkerError::Backpressure);
-        }
+        self.ensure_user_data_capacity()?;
         let (hash, prepared) = PreparedSocketRequest::user_data_store(
             connection, user_id, data_file.to_owned(), contents, auth_ticket,
         )?;
@@ -237,10 +264,7 @@ impl NativeSocketWorker {
         data_file: &str, contents: String, expected_contents_sha256: Option<String>,
         auth_ticket: Option<&str>,
     ) -> Result<i64, NativeSocketWorkerError> {
-        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
-            self.queue_backpressure += 1;
-            return Err(NativeSocketWorkerError::Backpressure);
-        }
+        self.ensure_user_data_capacity()?;
         let (hash, prepared) = PreparedSocketRequest::user_data_store_conditional(
             connection, user_id, data_file.to_owned(), contents,
             expected_contents_sha256, auth_ticket,
@@ -261,10 +285,7 @@ impl NativeSocketWorker {
         &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
         data_file: &str, auth_ticket: Option<&str>, version: f32,
     ) -> Result<i64, NativeSocketWorkerError> {
-        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
-            self.queue_backpressure += 1;
-            return Err(NativeSocketWorkerError::Backpressure);
-        }
+        self.ensure_user_data_capacity()?;
         let (hash, prepared) = PreparedSocketRequest::user_settings_get(
             connection, user_id, data_file.to_owned(), auth_ticket, version,
         )?;
@@ -378,11 +399,9 @@ impl NativeSocketWorker {
     /// Closing/dropping a worker never alters the connection's durable queue.
     pub fn request_close(&mut self) -> Result<(), NativeSocketWorkerError> {
         if self.closed { return Ok(()); }
-        match self.outgoing.try_send(WorkerCommand::Close) {
-            Ok(()) => { self.ready = false; Ok(()) }
-            Err(TrySendError::Full(_)) => Err(NativeSocketWorkerError::Backpressure),
-            Err(TrySendError::Disconnected(_)) => Err(NativeSocketWorkerError::Closed),
-        }
+        self.enqueue_command(WorkerCommand::Close)?;
+        self.ready = false;
+        Ok(())
     }
 
     pub fn poll_event(&mut self) -> Result<Option<HiveMindSocketEvent>, NativeSocketWorkerError> {
