@@ -581,6 +581,18 @@ class NativePocaRound:
             values = float32_field_view(values_field)
             if values is None:
                 values = np.asarray(values_field, dtype=np.float32)
+            returns_field = trajectory_buffer[(RewardPrefix.RETURNS, name)]
+            returns_field.extend(values)
+            returns = float32_field_view(returns_field)
+            if returns is not None:
+                returns = native_poca_lambda_return_inplace(
+                    local_rewards,
+                    returns,
+                    reward_signal.gamma,
+                    self.lambd,
+                    value_next[name],
+                )
+            else:
                 returns = native_poca_lambda_return(
                     local_rewards,
                     values,
@@ -588,15 +600,7 @@ class NativePocaRound:
                     self.lambd,
                     value_next[name],
                 )
-                values_field.set(returns)
-            else:
-                returns = native_poca_lambda_return_inplace(
-                    local_rewards,
-                    values,
-                    reward_signal.gamma,
-                    self.lambd,
-                    value_next[name],
-                )
+                returns_field.set(returns)
             advantage_field = trajectory_buffer[(RewardPrefix.ADVANTAGE, name)]
             set_difference = getattr(advantage_field, "set_difference", None)
             if callable(set_difference):

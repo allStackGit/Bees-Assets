@@ -43,7 +43,7 @@ class NativePocaRewardKeyPrefix:
     """Framework-independent reward and value field prefixes."""
 
     REWARDS = "rewards"
-    VALUE_ESTIMATES = "returns"
+    VALUE_ESTIMATES = "value_estimates"
     RETURNS = "returns"
     ADVANTAGE = "advantage"
     BASELINES = "baselines"
