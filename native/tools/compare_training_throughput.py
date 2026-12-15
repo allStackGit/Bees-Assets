@@ -20,6 +20,7 @@ import re
 SCOPE = "collection_plus_optimizer_excluding_setup_and_holdout"
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 IDENTITIES = ("hardware_inventory_sha256", "learning_contract_sha256")
+END_TO_END_SCOPE = "controller_process_launch_to_exit"
 
 
 def read_record(path):
@@ -82,6 +83,18 @@ def round_contract(rounds):
     return contract
 
 
+def end_to_end_seconds(record, rounds):
+    """Accept only a completed controller-process measurement for this workload."""
+    if record is None:
+        return None
+    if (not isinstance(record, dict) or record.get("scope") != END_TO_END_SCOPE or
+            type(record.get("exit_code")) is not int or record["exit_code"] != 0 or
+            type(record.get("completed_rounds")) is not int or
+            record["completed_rounds"] != rounds):
+        raise ValueError("invalid end-to-end session measurement")
+    return positive_seconds(record.get("wall_seconds"))
+
+
 def compare(progress, progress_sha, native_identity, unity):
     if (native_identity.get("kind") != "native_training_measurement_identity" or
             native_identity.get("schema_version") != 1 or
@@ -117,6 +130,10 @@ def compare(progress, progress_sha, native_identity, unity):
     native_seconds = positive_seconds(metrics.get("measured_collection_plus_optimizer_wall_seconds"))
     unity_seconds = positive_seconds(unity.get("collection_plus_optimizer_wall_seconds"))
     speedup = unity_seconds / native_seconds
+    native_total = end_to_end_seconds(native_identity.get("end_to_end"), len(native_rounds))
+    unity_total = end_to_end_seconds(unity.get("end_to_end"), len(native_rounds))
+    full_speedup = (unity_total / native_total
+                    if native_total is not None and unity_total is not None else None)
     return {
         "kind": "training_throughput_comparison", "scope": SCOPE,
         "equivalence_basis": "matching_operator_declared_inventory_and_learning_contract",
@@ -125,7 +142,13 @@ def compare(progress, progress_sha, native_identity, unity):
         "unity_world_steps_per_second": steps / unity_seconds,
         "native_policy_rows_per_second": rows / native_seconds,
         "unity_policy_rows_per_second": rows / unity_seconds,
-        "measured_speedup": speedup, "meets_5x_on_declared_workload": speedup >= 5,
+        "measured_speedup": speedup,
+        "collection_optimizer_meets_5x": speedup >= 5,
+        "end_to_end_scope": END_TO_END_SCOPE,
+        "native_end_to_end_wall_seconds": native_total,
+        "unity_end_to_end_wall_seconds": unity_total,
+        "end_to_end_speedup": full_speedup,
+        "meets_5x_on_declared_workload": (full_speedup >= 5 if full_speedup is not None else None),
         "learning_effectiveness_verified": False,
     }
 
@@ -137,7 +160,9 @@ def main():
         "Unity fields: kind=unity_training_throughput_measurement, schema_version=1, "
         f"scope={SCOPE}, both identity digests, rounds (round, source_run_config_sha256, "
         "world_steps, optimizer_input_steps), successful_world_steps, successful_policy_rows, "
-        "collection_plus_optimizer_wall_seconds. Identities require independent verification."
+        "collection_plus_optimizer_wall_seconds. Both records may include end_to_end with "
+        f"scope={END_TO_END_SCOPE}, wall_seconds, exit_code=0, completed_rounds. "
+        "Identities and measurement scope require independent verification."
     ))
     parser.add_argument("native_progress", type=Path)
     parser.add_argument("native_identity", type=Path)
