@@ -39,10 +39,14 @@ def register_playable(save_root: Path, game_id: str, title: str, receipt: Path):
     path = directory / (game_id + ".json")
     value = {"schema_version": 1, "id": game_id, "title": title,
              "receipt": str(receipt)}
-    if path.exists():
+    if path.is_symlink():
+        raise ValueError("native game registration cannot be a symbolic link")
+    try:
+        atomic_json(path, value, create_only=True)
+    except FileExistsError:
+        if path.is_symlink():
+            raise ValueError("native game registration cannot be a symbolic link")
         previous = json.loads(path.read_text(encoding="utf-8"))
         if previous != value:
             raise FileExistsError(f"native game ID already registered with different content: {game_id}")
-    else:
-        atomic_json(path, value)
     return path

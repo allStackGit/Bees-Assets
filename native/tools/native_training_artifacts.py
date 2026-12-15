@@ -641,7 +641,7 @@ def publish_new_file(staged: Path, destination: Path) -> None:
         # POSIX rename would replace the destination.
         os.link(staged, destination)
 
-def atomic_json(path: Path, value) -> None:
+def atomic_json(path: Path, value, *, create_only=False) -> None:
     """Publish a derived progress snapshot or a completed output receipt.
 
     The final path appears only after fully writing and syncing its content.
@@ -660,7 +660,10 @@ def atomic_json(path: Path, value) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(pending, path)
+        if create_only:
+            publish_new_file(pending, path)
+        else:
+            os.replace(pending, path)
         sync_directory(path.parent)
     finally:
         if pending is not None:

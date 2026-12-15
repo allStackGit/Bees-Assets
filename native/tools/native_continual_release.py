@@ -30,12 +30,16 @@ from bees_continual_behavior_sanity import apply_behavior_sanity
 
 
 def immutable_json(path, value):
-    if path.exists():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"immutable native release contract cannot be a symlink: {path}")
+    try:
+        atomic_json(path, value, create_only=True)
+    except FileExistsError:
+        if path.is_symlink():
+            raise ValueError(f"immutable native release contract cannot be a symlink: {path}")
         if document(path) != value:
             raise ValueError(f"immutable native release contract changed: {path}")
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_json(path, value)
 
 
 def native_model(store, model_id):
