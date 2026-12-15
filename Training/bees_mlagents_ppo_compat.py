@@ -13395,6 +13395,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union,
                                  preload_device,workspace,int(trainer.hyperparameters.batch_size),active,
                                  trainer.hyperparameters.num_epoch>1)
+        # Retain the transfer ownership on the existing future. A stale
+        # preview can be retired on the CPU, but its GPU allocation must
+        # finish before a different optimizer starts measuring/capturing.
+        future._bees_preload_gate = getattr(active,"_bees_preload_gate",None)
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
 
     def _schedule_poca_value_input(trainer, step, boundary):
@@ -14014,6 +14018,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     trainer._bees_poca_next_cache = (None,None,prepared_future,union)
             else:
                 _retire_poca_next_cache(trainer,plan)
+                preload_gate = getattr(prepared_future,"_bees_preload_gate",None)
+                if preload_gate is not None and preload_gate["started"]:
+                    # The preceding optimizer has completed and closed
+                    # its gate. Join only a GPU transfer that actually
+                    # started; ordinary stale CPU work stays asynchronous.
+                    from concurrent.futures import wait
+                    wait((prepared_future,union))
+                    trainer._bees_poca_next_cache = None
+                    prepared_future = union = plan = None
                 if parts is not None:
                     print("[Bees PPO lookahead] accepted prefix changed; using normal preparation",flush=True)
         trainer.update_buffer = AgentBuffer()
@@ -14067,6 +14080,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         queues = trainer.trajectory_queues
         update = getattr(trainer, "_bees_poca_update_future", None)
         preparing = getattr(trainer, "_bees_poca_preparation", None)
+        preview = getattr(trainer,"_bees_poca_next_cache",None)
+        if (update is not None and not preparing
+                and trainer._bees_poca_staged_experiences >=
+                    int(trainer.hyperparameters.buffer_size)+POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                and (preview is False or (preview and preview[0] is not None))):
+            # The full ready window has no additional admissible work.
+            # Collection/ingress and the existing preview workers progress
+            # independently. Polling the same queue and capacity here only
+            # competes with GPU dispatch for the learner interpreter.
+            update.result()
+            return
         if len(queues) != 1 or (update is None and trainer._bees_poca_staged_trajectories):
             time.sleep(0.0001)
             return
@@ -14837,7 +14861,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # concurrent lookahead allocation.
         from bees_hub_live_metrics import completed_ppo_work
         update_index = completed_ppo_work()["completed_ppo_updates"]
-        if (gate is not None and workspace_baseline is not None and overlap_workspace is not None
+        if (gate is not None and sys.platform.startswith("linux")
+                and workspace_baseline is not None and overlap_workspace is not None
                 and overlap_workspace["peak_extra_bytes"]>0
                 and _poca_workspace_covers(overlap_workspace,workspace_shape)
                 and not requested_secondary_share and not self.optimizer.bc_module
