@@ -436,6 +436,10 @@ pub enum StepError<E> {
     FailedWorld { id: WorldId },
     CompletedWorld { id: WorldId },
     Rules { id: WorldId, source: E },
+    /// A parallel worker panicked after its World may have been partially
+    /// mutated. The scheduler retires every World in that batch before
+    /// returning this error; each must be reset before further stepping.
+    WorkerPanicked { id: WorldId },
 }
 
 /// Work assigned to one CPU worker in an independent simulation window.
@@ -1032,8 +1036,12 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 match summary {
                     Ok(summary) => summary,
                     Err(_) => {
-                        for world in &mut self.worlds { world.failed = true; }
-                        panic!("native model-step physics worker panicked");
+                        for (index, world) in self.worlds.iter_mut().enumerate() {
+                            world.failed = true;
+                            report.failed_worlds.push((index,
+                                StepError::WorkerPanicked { id: world.id }));
+                        }
+                        return Ok(report);
                     }
                 };
             report.parallel_workers = worker_mask.count_ones() as usize;
@@ -1089,9 +1097,14 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             Ok(()) => {}
             Err(_) => {
                 // A worker panic may have left arbitrary world scratch and
-                // policy state partly mutated. Retire the complete batch.
-                for world in &mut self.worlds { world.failed = true; }
-                panic!("native model-step physics worker panicked");
+                // policy state partly mutated. Retire and report the complete
+                // batch so the host can reset it without losing the process.
+                for (index, world) in self.worlds.iter_mut().enumerate() {
+                    world.failed = true;
+                    report.failed_worlds.push((index,
+                        StepError::WorkerPanicked { id: world.id }));
+                }
+                return Ok(report);
             }
         }
         // Rayon's fold may split one physical worker into several tasks.
@@ -1282,12 +1295,14 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         }
         if panicked {
             // A panicking policy or rules callback may have partially
-            // mutated its world. Invalidate the whole window. Never let a
-            // caught panic cause a silent continuation from corrupt state.
+            // mutated its world. Invalidate and report the whole window;
+            // callers already handle failed worlds and can reset them.
             for world in &mut self.worlds {
                 world.failed = true;
+                result.failed_worlds.push(StepError::WorkerPanicked {
+                    id: world.id,
+                });
             }
-            panic!("native world rollout worker panicked");
         }
         result.wall_elapsed = started.elapsed();
         result
