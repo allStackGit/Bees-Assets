@@ -1722,6 +1722,26 @@ def indexed_wire_observation_union(parts):
     return maps,extras,size+len(sources)
 
 
+def complete_native_observation_cohorts(parts):
+    """Reuse a shared numerical cohort only if its original FIFO parts survive."""
+    result = []
+    i = 0
+    while i < len(parts):
+        marker = parts[i].get("_bees_native_cohort")
+        if marker is not None:
+            merged, position, length = marker
+            if (position == 0 and i + length <= len(parts)
+                    and all((entry := parts[i+j].get("_bees_native_cohort")) is not None
+                            and entry[0] is merged and entry[1] == j
+                            for j in range(length))):
+                result.append(merged)
+                i += length
+                continue
+        result.append(parts[i])
+        i += 1
+    return result
+
+
 class PreparedObservationChunks:
     """CPU-only compact observation staging for a growing, unshuffled buffer.
 
@@ -1931,8 +1951,13 @@ class PreparedObservationChunks:
             chunk.pop("weapon_mapping",None)
 
     def finish_segmented(self):
-        # Use the same exact cross-trajectory interning and weapon metadata
-        # as the contiguous PPO cache, without copying its packed blocks.
+        # Native staging has already constructed the shared upload row
+        # maps. Reconcile only the surviving cohort boundaries.
+        if self.defer_registration:
+            parts = complete_native_observation_cohorts(self.chunks)
+            registered = PreparedObservationChunks()
+            registered.append_many([dict(part) for part in parts])
+            return registered.finish(segmented=True)
         return self.finish(segmented=True)
 
     @staticmethod

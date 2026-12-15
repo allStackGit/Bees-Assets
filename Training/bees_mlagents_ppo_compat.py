@@ -1372,7 +1372,10 @@ def _poca_prepared_group_counts(parts, size):
         end = start + part["rows"]
         if groups.shape[0] != part["rows"] or end > size:
             raise RuntimeError("Prepared POCA group row count differs from its source.")
-        if groups.shape[1]:
+        prepared_counts = part.get("_bees_group_counts")
+        if prepared_counts is not None:
+            counts[start:end] = prepared_counts
+        elif groups.shape[1]:
             counts[start:end] = np.count_nonzero(groups >= 0, axis=1)
         start = end
     if start != size:
@@ -2802,6 +2805,8 @@ def _poca_staged_value_source(parts, counts, limits):
     maximum = int(counts.max()) if size else 0
     if sum(part["rows"] for part in parts) != size:
         return None
+    from bees_poca_compact_observations import complete_native_observation_cohorts
+    parts = complete_native_observation_cohorts(parts)
 
     def segmented_source():
         from bees_poca_compact_observations import PreparedObservationChunks
@@ -3886,12 +3891,15 @@ class _PocaPreparedUpdateBuffer:
         self._bees_device_value_spans = None
 
 
-def _new_poca_prepared_buffer(trainer, keys):
+def _new_poca_prepared_buffer(trainer, keys, parts):
     plan = getattr(trainer,"_bees_poca_next_cache",None)
-    # Only defer registration when the matching lookahead can replace it.
-    # Non-lookahead updates keep the original incremental memory behavior.
+    # Shared native cohorts are already registered against immutable
+    # upload rows. Preserve them until final FIFO admission. Other paths
+    # retain their existing incremental memory behavior.
     return _PocaPreparedUpdateBuffer(keys,
-        defer_registration=bool(plan and plan[0] is not None),
+        defer_registration=(bool(plan and plan[0] is not None)
+                            or any(part.get("_bees_native_cohort") is not None
+                                   for part in parts)),
         # The last whole trajectory can cross the nominal PPO threshold.
         # Reserve that ordinary overflow without a second allocation.
         target_capacity=int(trainer.hyperparameters.buffer_size) +
@@ -4035,7 +4043,8 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
         if any(record is None for record in records):
             records = None
         elif not before:
-            target = trainer.update_buffer = _new_poca_prepared_buffer(trainer,expected_keys)
+            target = trainer.update_buffer = _new_poca_prepared_buffer(
+                trainer,expected_keys,observation_parts)
             actions = target._bees_action_chunks
             observations = target._bees_observation_chunks
 
@@ -5351,7 +5360,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
     from collections import deque
     from bees_poca_compact_observations import (
         CompactObservationPool,SegmentedCompactObservationPool,WeaponSetIndex,
-        wire_observation_identities)
+        indexed_wire_observation_union,wire_observation_identities)
     if (len(policy.behavior_spec.observation_specs)!=1 or
             tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)
             or not _is_bees_action_spec(policy.behavior_spec.action_spec)):
@@ -5489,6 +5498,75 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                 "movement":cohort_movement[first:last],"faction":cohort_faction[first:last],
                 "normalize_focal":normalize,"wire_identities":wire_ids[lo:hi],
                 "fingerprints":None}
+
+        # These exact contiguous upload trajectories share a physical pool,
+        # masks and weapon-key table already. Construct a focal-first
+        # logical cohort directly from those arrays, without a second
+        # registration, block pack or weapon-key union. A partial FIFO
+        # admission still uses the original per-trajectory descriptors.
+        if (len(records)<2 or any(index!=records[0][0]+j
+                                 for j,(index,_,_) in enumerate(records))):
+            return
+        parts = [result[index] for index,_,_ in records]
+        if cohort_weapons is None and any(part["weapons"] is not None for part in parts):
+            return
+        size = int(focal_ends[-1])
+        maximum = max(part["groups"].shape[1] for part in parts)
+        if not maximum and size==len(selected):
+            merged_pool,merged_masks,merged_ids = cohort,masks,wire_ids
+            merged_weapons = cohort_weapons
+            groups = np.empty((size,0),dtype=np.int32)
+        else:
+            # Bound the retained logical metadata, not the shared physical
+            # payload. Large fleet cohorts can retain the existing path.
+            metadata = (len(selected)*64 + sum(mask.nbytes for mask in masks.values())
+                        + size*maximum*4
+                        + (0 if cohort_weapons is None else
+                           sum(ids.nbytes for ids in cohort_weapons.ids.values())))
+            if metadata>min(8*1024**2,max(0,available-1024**3)//16
+                            if available is not None else 0):
+                return
+            maps,extras,total = indexed_wire_observation_union(parts)
+            order = np.empty(total,dtype=np.int32)
+            for j,(lo,n) in enumerate(zip(starts,focal_counts)):
+                first,last = int(focal_ends[j]),int(focal_ends[j+1])
+                order[first:last] = np.arange(lo,lo+n,dtype=np.int32)
+            cursor = size
+            for j,rows in extras:
+                end = cursor+len(rows)
+                order[cursor:end] = starts[j]+rows
+                cursor = end
+            if cursor!=total:
+                raise RuntimeError("Incomplete native observation cohort union.")
+            groups = np.full((size,maximum),-1,dtype=np.int32)
+            for j,part in enumerate(parts):
+                local = part["groups"]
+                if local.shape[1]:
+                    first,last = int(focal_ends[j]),int(focal_ends[j+1])
+                    dest = groups[first:last,:local.shape[1]]
+                    valid = local>=0
+                    dest[valid] = maps[j][local[valid]]
+            merged_rows = selected[order]
+            merged_pool = SegmentedCompactObservationPool(
+                [backing],np.zeros(total,dtype=np.int32),merged_rows,
+                backing.offsets[merged_rows+1]-backing.offsets[merged_rows])
+            merged_masks = {name:mask[order] for name,mask in masks.items()}
+            merged_ids = wire_ids[order]
+            merged_weapons = None if cohort_weapons is None else cohort_weapons.subset(order)
+        if merged_weapons is not None:
+            merged_weapons.keys = weapons.keys
+            merged_weapons.shared_keys = True
+        counts = np.count_nonzero(groups>=0,axis=1).astype(np.int32,copy=False)
+        merged = {"pool":merged_pool,"rows":size,"groups":groups,
+                  "limits":{name:int(values.max()) for name,values in limits.items()},
+                  "presence":merged_masks,"weapons":merged_weapons,
+                  "movement":cohort_movement,"faction":cohort_faction,
+                  "normalize_focal":normalize,"wire_identities":merged_ids,
+                  "fingerprints":None,"_bees_group_counts":counts}
+        for j,part in enumerate(parts):
+            first,last = int(focal_ends[j]),int(focal_ends[j+1])
+            part["_bees_group_counts"] = counts[first:last]
+            part["_bees_native_cohort"] = (merged,j,len(parts))
 
     for table,records in grouped.items():
         try:
@@ -13152,7 +13230,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                                        replacements, keys)
             if record is not None and (not before or target.keys() == keys):
                 if not before:
-                    target = self.update_buffer = _new_poca_prepared_buffer(self,keys)
+                    target = self.update_buffer = _new_poca_prepared_buffer(self,keys,[part])
                 target.retain([record])
                 target._bees_action_chunks.append(action)
                 chunks = target._bees_observation_chunks
