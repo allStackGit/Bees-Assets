@@ -2,10 +2,12 @@
 
 from contextlib import contextmanager
 from collections.abc import Sequence
+from struct import Struct
 from typing import Any, NamedTuple
 
 _DEFAULT_ACTION_MASKS = {}
 _DEFAULT_ZERO_ACTIONS = {}
+_EPISODE_IDENTITY = Struct(">QQ")
 
 
 class NativeEpisodeIdentityIndex:
@@ -35,9 +37,9 @@ class NativeEpisodeIdentityIndex:
 
     @staticmethod
     def _encode(key):
-        # Source identities are pairs of Python integers. Text preserves
-        # their full range, including values outside SQLite's signed int64.
-        return f"{key[0]}:{key[1]}"
+        # Both source IDs are uint64. A fixed-width BLOB preserves their
+        # full range without decimal formatting or SQLite signed-int limits.
+        return _EPISODE_IDENTITY.pack(*key)
 
     def _spill(self):
         import sqlite3
@@ -52,7 +54,7 @@ class NativeEpisodeIdentityIndex:
         db.execute("PRAGMA synchronous=OFF")
         db.execute("PRAGMA cache_size=-8192")
         db.execute("PRAGMA mmap_size=0")
-        db.execute("CREATE TABLE identities (key TEXT PRIMARY KEY) WITHOUT ROWID")
+        db.execute("CREATE TABLE identities (key BLOB PRIMARY KEY) WITHOUT ROWID")
         db.executemany(
             "INSERT INTO identities VALUES (?)",
             ((self._encode(key),) for key in self._keys),
