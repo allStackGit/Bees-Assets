@@ -37,10 +37,12 @@ from package_policy_manifest import (
     POLICY_WORKER_SOURCES, MLAGENTS_ACTOR_SOURCES,
 )
 from original_source_manifest import challenge_authoring_sha256
-from native_training_artifacts import NATIVE_LEARNER_SOURCES, publish_new_directory
+from native_training_artifacts import NATIVE_LEARNER_SOURCES, load_unique_json, publish_new_directory
 from native_binary_target import executable_target
 
 ROOT = Path(__file__).resolve().parents[2]
+MAX_RELEASE_ENTRIES = 200_000
+MAX_RELEASE_MANIFEST_BYTES = 64 * 1024 * 1024
 # Published missions were authored against this historical script. Later
 # authoring changes must not invalidate their immutable source receipts.
 HISTORICAL_SOURCE_BLOBS = {
@@ -941,9 +943,10 @@ def create_manifest(
         manifest["presentation_version"] = 2
         manifest["presentation_audio"] = [path.as_posix() for path in audio_paths]
     receipt = output / "manifest.json"
-    receipt.write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
-    )
+    encoded = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+    if len(files) + 1 > MAX_RELEASE_ENTRIES or len(encoded) > MAX_RELEASE_MANIFEST_BYTES:
+        raise ValueError("native release inventory exceeds its size limit")
+    receipt.write_bytes(encoded)
     digests["manifest.json"] = hashlib.sha256(receipt.read_bytes()).hexdigest(), file_snapshot(receipt.stat())
     return digests
 
@@ -1304,17 +1307,21 @@ def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
     receipt = directory / "manifest.json"
     if not receipt.is_file() or receipt.is_symlink():
         raise ValueError("native release is missing its completion manifest")
-    manifest_bytes = receipt.read_bytes()
+    with receipt.open("rb") as stream:
+        manifest_bytes = stream.read(MAX_RELEASE_MANIFEST_BYTES + 1)
+    if not 0 < len(manifest_bytes) <= MAX_RELEASE_MANIFEST_BYTES:
+        raise ValueError("native release manifest is empty or oversized")
     if _file_digests is not None:
         digest, snapshot = _file_digests["manifest.json"]
         if (hashlib.sha256(manifest_bytes).hexdigest() != digest or
                 file_snapshot(receipt.stat()) != snapshot):
             raise ValueError("native release manifest changed during verification")
-    manifest = json.loads(manifest_bytes)
+    manifest = load_unique_json(manifest_bytes)
     if (not isinstance(manifest, dict) or
             manifest.get("format") != "bees-native-game-package" or
             manifest.get("version") not in (1, 2) or
-            not isinstance(manifest.get("content"), list)):
+            not isinstance(manifest.get("content"), list) or
+            len(manifest["content"]) + 1 > MAX_RELEASE_ENTRIES):
         raise ValueError("unsupported native game release manifest")
 
     expected = {}
@@ -1639,7 +1646,7 @@ def verify_native_archive(archive: Path) -> dict:
     """
     with zipfile.ZipFile(archive) as source:
         members = source.infolist()
-        if not members or len(members) > 200_000:
+        if not members or len(members) > MAX_RELEASE_ENTRIES:
             raise ValueError("native archive has an invalid entry count")
         total = 0
         names = set()
@@ -1656,6 +1663,9 @@ def verify_native_archive(archive: Path) -> dict:
                     (member.is_dir() and member.file_size != 0) or stat.S_ISLNK(mode) or
                     (stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR))):
                 raise ValueError(f"unsafe native archive entry: {member.filename}")
+            if name == "manifest.json" and (member.is_dir() or
+                    not 0 < member.file_size <= MAX_RELEASE_MANIFEST_BYTES):
+                raise ValueError("native archive manifest is empty or oversized")
             key = name.casefold()
             if key in names:
                 raise ValueError(f"duplicate native archive entry: {name}")
@@ -1668,6 +1678,9 @@ def verify_native_archive(archive: Path) -> dict:
             total += member.file_size
             if total > 32 * 1024**3:
                 raise ValueError("native archive exceeds the 32 GiB extraction limit")
+
+        if "manifest.json" not in {member.filename for member in members if not member.is_dir()}:
+            raise ValueError("native archive is missing its release manifest")
 
         # ZIP extraction does not normally restore POSIX permissions. Check
         # the archive's own metadata even when verifying on Windows.
