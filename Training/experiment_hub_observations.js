@@ -86,8 +86,14 @@ class ObservationArchive {
         }
     }
     energySummary(job,jobs,override) {
-        return energySummary(job,jobs,j=>j.id===job.id&&override!==undefined
-            ?override:this.energyState(j));
+        try {
+            return energySummary(job,jobs,j=>j.id===job.id&&override!==undefined
+                ?override:this.energyState(j));
+        }catch(error) {
+            this.issues.set('energy:'+job.id,'Energy summary unavailable: '+
+                String(error.message||error).slice(0,140));
+            return null;
+        }
     }
     record(job,progress,resourceMetrics,receivedMs,energySample=null,jobs=[job]) {
         if(!progress)return false;
@@ -167,9 +173,9 @@ class ObservationArchive {
                 const raw=bees?gameplayMetrics(progress.metrics):{};
                 const fingerprint=raw.bees_raw_epoch?crypto.createHash('sha256').update(
                     JSON.stringify([job.dispatch_id,raw])).digest('hex'):last?.gameplayFingerprint??null;
-                let nextEnergy,energyValues={};
+                const priorEnergy=this.energyState(job);
+                let nextEnergy=priorEnergy,energyValues={};
                 try {
-                    const priorEnergy=this.energyState(job);
                     if(priorEnergy!==undefined) {
                         nextEnergy=advanceEnergy(priorEnergy,job,energySample);
                         if(nextEnergy) {
@@ -180,11 +186,13 @@ class ObservationArchive {
                                 summary.peak_measured_power_w=nextEnergy.group_peak_w;
                             }
                             energyValues=energyMetrics(summary,nextEnergy);
-                            this.issues.delete('energy:'+job.id);
+                            if(summary)this.issues.delete('energy:'+job.id);
                         }
                     }
                 }catch(error) {
-                    nextEnergy=undefined;
+                    // Preserve the last committed totals even if one optional
+                    // measurement cannot be processed.
+                    nextEnergy=priorEnergy;
                     this.issues.set('energy:'+job.id,'Energy accounting unavailable: '+
                         String(error.message||error).slice(0,140));
                 }
@@ -201,7 +209,11 @@ class ObservationArchive {
                     ...(raw.bees_raw_epoch&&fingerprint!==last?.gameplayFingerprint?
                         {gameplay_totals:raw}:{}),
                     resource_metrics:{...resourceMetrics,...energyValues},
-                    ...(nextEnergy?{energy_state:nextEnergy}:{}),
+                    // Persist an explicit unavailable marker when a retained
+                    // ledger could not be recovered. A later restart must not
+                    // silently replace unknown historical energy with zero.
+                    ...(nextEnergy?{energy_state:nextEnergy}:priorEnergy===undefined
+                        ?{energy_state:{version:1,job_id:job.id,unavailable:true}}:{}),
                     ...(hostOnly?{
                         observation_kind:'host_only',
                         trainer_source_status:sourceStatus,

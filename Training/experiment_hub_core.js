@@ -7381,9 +7381,16 @@ class ExperimentHub {
                 const otherClaims=liveOwner?this.state.reservations.filter(r=>
                     r.machine_id===machine.id&&r.job_id!==job.id&&
                     ['active','offered','acknowledged'].includes(r.status)):[];
+                const energyLearner=job.project_id==='bees_rollout'
+                    ?this.executionTelemetry.get(job.frozen_parameters?.learner_job_id):null;
+                const energyLearnerAge=received-Date.parse(energyLearner?.at||'');
                 const energyProgress=job.project_id==='bees_rollout'
-                    ?this.executionTelemetry.get(job.frozen_parameters?.learner_job_id)?.progress
-                    :progress||previousProgress;
+                    ?(energyLearnerAge>=0&&energyLearnerAge<AGENT_HEARTBEAT_TTL_MS&&
+                        ['running','stop_requested'].includes(energyLearner?.state)
+                            ?energyLearner.progress:null)
+                    :progress&&(!previousProgress||
+                        Date.parse(progress.source_modified_at)>=Date.parse(previousProgress.source_modified_at))
+                        ?progress:previousProgress;
                 const energySample=liveOwner?{at:received,dispatch:item.dispatch_id,
                     machine:machine.id,previousAt:continuous?Date.parse(previousTelemetry.at):null,
                     stage:energyProgress?.metrics?.curriculum_stage?.value,

@@ -106,6 +106,7 @@ function advanceEnergy(previous,job,sample) {
 function validEnergyState(state,job) {
     if(!state||state.version!==1||state.job_id!==job.id||
         !Number.isSafeInteger(state.first_at)||!Number.isSafeInteger(state.last?.at)||
+        state.first_at<0||state.last.at>8640000000000000||
         state.first_at>state.last.at||!Array.isArray(state.last.cpu)||
         !Array.isArray(state.last.gpus)||!state.devices||!state.stage_wh||
         typeof state.devices!=='object'||typeof state.stage_wh!=='object'||
