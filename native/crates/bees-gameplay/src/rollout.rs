@@ -95,6 +95,7 @@ pub enum NativeBatchedStepError<SourceError, BackendError> {
         failures: Vec<(usize, StepError<NativeLevelStepError>)>,
     },
     ParallelPlan(&'static str),
+    BatchLifecycle(NativeInferenceError),
 }
 
 /// Synchronous GPU/CPU model batching across all current worlds.
@@ -340,7 +341,13 @@ where
     }
     let sample_phases =
         batch.sample_rollout_phase_timing(simulation.timing_sample_period());
-    batch.clear();
+    batch.begin_batch_for_worlds(
+        (0..simulation.world_count()).map(|index| {
+            simulation.world(index)
+                .expect("registered world index remains valid during batch setup")
+                .id
+        }),
+    ).map_err(NativeBatchedStepError::BatchLifecycle)?;
     let mut counts = NativeBatchedStepCounts {
         phase_timing_sampled: sample_phases,
         ..NativeBatchedStepCounts::default()

@@ -212,6 +212,9 @@ pub struct NativeLevelInferenceBatch {
     /// Reused per-world row positions, avoiding rescanning every agent
     /// in the multi-world model batch at every dispatch.
     world_rows: HashMap<WorldId, Vec<usize>>,
+    /// Current cohort identity scratch. Retaining only these worlds' row
+    /// caches bounds memory when a batch instance is reused for new arenas.
+    live_world_ids: Vec<WorldId>,
     routes: Vec<NativePolicyRoute>,
     /// Source MA-POCA Agent identity per inference row, distinct from
     /// PolicyAgentKey.agent which is always the current physical ship.
@@ -260,12 +263,43 @@ impl NativeLevelInferenceBatch {
     }
 
     pub fn clear(&mut self) {
+        self.clear_batch_fields();
+        let live_world_ids = &self.live_world_ids;
+        self.world_rows.retain(|world, rows| {
+            if live_world_ids.binary_search_by_key(&world.0, |id| id.0).is_ok() {
+                rows.clear();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Begin a batch for the current simulation cohort. Reuse row-index
+    /// allocations for surviving worlds and drop caches for retired WorldIds
+    /// so a long-lived inference batch does not grow with cohort turnover.
+    pub fn begin_batch_for_worlds<I>(
+        &mut self,
+        world_ids: I,
+    ) -> Result<(), NativeInferenceError>
+    where
+        I: ExactSizeIterator<Item = WorldId>,
+    {
+        self.live_world_ids.clear();
+        self.live_world_ids
+            .try_reserve(world_ids.len())
+            .map_err(|_| NativeInferenceError::Batch(PolicyBatchError::AllocationFailed))?;
+        self.live_world_ids.extend(world_ids);
+        self.live_world_ids.sort_unstable_by_key(|world| world.0);
+
+        self.clear();
+        Ok(())
+    }
+
+    fn clear_batch_fields(&mut self) {
         self.behavior_statistics.clear();
         self.batch.clear();
         self.keyed_decisions.clear();
-        for rows in self.world_rows.values_mut() {
-            rows.clear();
-        }
         self.routes.clear();
         self.group_agent_ids.clear();
         self.group_agents_seen.clear();
