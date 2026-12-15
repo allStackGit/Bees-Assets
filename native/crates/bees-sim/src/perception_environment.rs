@@ -123,12 +123,16 @@ impl EnvironmentSlotEncoder {
         frame: PolicyFrame,
     ) -> Result<usize, PerceptionError> {
         valid_row(row, observer)?;
-        if candidates.iter().any(|item| !geometry_valid(item.position, item.half_extents) ||
-            !valid_fraction(item.resource_fraction)) {
-            return Err(PerceptionError::InvalidSource);
-        }
         self.mining.clear();
-        self.mining.extend(candidates.iter().copied().filter(|item| item.alive));
+        for item in candidates.iter().copied() {
+            if !geometry_valid(item.position, item.half_extents) ||
+                !valid_fraction(item.resource_fraction) {
+                return Err(PerceptionError::InvalidSource);
+            }
+            if item.alive {
+                self.mining.push(item);
+            }
+        }
         sort_nearest(&mut self.mining, MINING_SLOTS, |left, right| {
             center_distance(left.position, observer).total_cmp(
                 &center_distance(right.position, observer)
@@ -163,12 +167,16 @@ impl EnvironmentSlotEncoder {
         frame: PolicyFrame,
     ) -> Result<usize, PerceptionError> {
         valid_row(row, observer)?;
-        if candidates.iter().any(|item| !geometry_valid(item.position, item.half_extents) ||
-            !valid_fraction(item.health_fraction)) {
-            return Err(PerceptionError::InvalidSource);
-        }
         self.objects.clear();
-        self.objects.extend(candidates.iter().copied().filter(|item| item.alive));
+        for item in candidates.iter().copied() {
+            if !geometry_valid(item.position, item.half_extents) ||
+                !valid_fraction(item.health_fraction) {
+                return Err(PerceptionError::InvalidSource);
+            }
+            if item.alive {
+                self.objects.push(item);
+            }
+        }
         sort_nearest(&mut self.objects, MAP_OBJECT_SLOTS, |left, right| {
             center_distance(left.position, observer).total_cmp(
                 &center_distance(right.position, observer)
@@ -211,13 +219,18 @@ impl EnvironmentSlotEncoder {
         frame: PolicyFrame,
     ) -> Result<usize, PerceptionError> {
         valid_row(row, observer)?;
-        if candidates.iter().any(|item| !geometry_valid(item.position, item.half_extents) ||
-            !item.rotation_degrees.is_finite() || !item.level_velocity.is_finite() ||
-            !valid_fraction(item.health_fraction)) {
-            return Err(PerceptionError::InvalidSource);
-        }
         self.asteroids.clear();
-        self.asteroids.extend(candidates.iter().copied().filter(|item| item.alive));
+        for item in candidates.iter().copied() {
+            if !geometry_valid(item.position, item.half_extents) ||
+                !item.rotation_degrees.is_finite() ||
+                !item.level_velocity.is_finite() ||
+                !valid_fraction(item.health_fraction) {
+                return Err(PerceptionError::InvalidSource);
+            }
+            if item.alive {
+                self.asteroids.push(item);
+            }
+        }
         sort_nearest(&mut self.asteroids, ASTEROID_SLOTS, |left, right| {
             distance_to_bounds_squared(left, observer).total_cmp(
                 &distance_to_bounds_squared(right, observer)

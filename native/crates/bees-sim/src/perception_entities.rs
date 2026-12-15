@@ -187,9 +187,16 @@ impl EntitySlotEncoder {
     fn prepare(
         &mut self, ships: &[ObservedShip], position: Vec2, slots: usize,
         eligible: impl Fn(&ObservedShip) -> bool,
-    ) {
+    ) -> Result<(), PerceptionError> {
         self.sorted.clear();
-        self.sorted.extend(ships.iter().copied().filter(eligible));
+        for ship in ships.iter().copied() {
+            if !observed_ship_valid(&ship) {
+                return Err(PerceptionError::InvalidSource);
+            }
+            if eligible(&ship) {
+                self.sorted.push(ship);
+            }
+        }
         let mut order = |left: &ObservedShip, right: &ObservedShip| {
             let left_distance = (left.position - position).length_squared();
             let right_distance = (right.position - position).length_squared();
@@ -204,6 +211,7 @@ impl EntitySlotEncoder {
             self.sorted.truncate(slots);
         }
         self.sorted.sort_unstable_by(order);
+        Ok(())
     }
 
     /// The caller provides the true same-side Level registry of allies;
@@ -219,13 +227,12 @@ impl EntitySlotEncoder {
         side_starting_tsv: i32,
     ) -> Result<usize, PerceptionError> {
         validate_row(row)?;
-        if !observer_position.is_finite() ||
-            candidates.iter().any(|ship| !observed_ship_valid(ship)) {
+        if !observer_position.is_finite() {
             return Err(PerceptionError::InvalidSource);
         }
         self.prepare(candidates, observer_position, MAX_ALLIES, |ship|
             ship.is_alive && ship.entity_id != own_ship_id && ship.side == own_side
-        );
+        )?;
         let mut used = 0;
         for &ship in &self.sorted {
             let start = ALLIES_START + used * ALLY_LEN;
@@ -252,13 +259,12 @@ impl EntitySlotEncoder {
         side_starting_tsv: i32,
     ) -> Result<usize, PerceptionError> {
         validate_row(row)?;
-        if !observer_position.is_finite() ||
-            visible_enemies.iter().any(|ship| !observed_ship_valid(ship)) {
+        if !observer_position.is_finite() {
             return Err(PerceptionError::InvalidSource);
         }
         self.prepare(visible_enemies, observer_position, MAX_ENEMIES, |ship|
             ship.is_alive && ship.side != own_side
-        );
+        )?;
         let mut used = 0;
         for &ship in &self.sorted {
             let start = ENEMIES_START + used * ENEMY_LEN;
