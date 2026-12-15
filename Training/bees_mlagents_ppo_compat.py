@@ -8882,13 +8882,14 @@ def install_inactive_continuous_action_masking(
     def profiled_poca_update(self, batch, num_sequences):
         """Pinned ML-Agents 1.1.0 POCA update with non-overlapping phase timing."""
 
-        from mlagents.torch_utils import torch
         from bees_native_poca_buffer import (
             NativePocaBuffer, NativePocaRewardKeyPrefix,
         )
 
         native_buffer = isinstance(batch, NativePocaBuffer)
         if native_buffer:
+            import torch
+
             from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
             from bees_native_poca_optimizer import (
                 native_poca_average_gradients,
@@ -8913,6 +8914,7 @@ def install_inactive_continuous_action_masking(
                 field, device=tensor_device, dtype=dtype,
             )
         else:
+            from mlagents.torch_utils import torch
             from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
 
             from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
