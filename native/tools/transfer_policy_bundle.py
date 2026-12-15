@@ -303,7 +303,7 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
                         sink.write(raw)
                         sink.flush()
                         os.fsync(sink.fileno())
-                    verify_bundle(receipt, job, orders)
+                    verified_receipt = verify_bundle(receipt, job, orders)
                     expected = artifact_paths(load_unique_json(raw))
                     continue
                 name = item.name
@@ -352,6 +352,7 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
     return {
         "bundle": str(destination / "rollout-bundle.json"),
         "collector_id": job["id"],
+        "receipt_sha256": verified_receipt["sha256"],
         "capture_files": len(received),
         "capture_bytes": transferred,
         "archive_import_wall_seconds": time.perf_counter() - started,

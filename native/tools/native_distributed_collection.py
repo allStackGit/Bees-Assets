@@ -862,7 +862,14 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
             archive = archive_inbox / (name + ".tar")
             imported = import_bundle_archive(archive, job, orders, inbox)
         verified = verify_bundle(receipt, job, orders)
-        verify_bundle_files(receipt, expected_receipt_sha256=verified["sha256"])
+        if imported is not None:
+            # Import hashes every artifact while writing it. Bind that work
+            # to the published receipt without rereading the entire capture.
+            # The learner verifies the files again at its consumption boundary.
+            if imported["receipt_sha256"] != verified["sha256"]:
+                raise ValueError("collector receipt changed during archive publication")
+        else:
+            verify_bundle_files(receipt, expected_receipt_sha256=verified["sha256"])
         return verified, imported, receipt
 
     started = time.monotonic()
