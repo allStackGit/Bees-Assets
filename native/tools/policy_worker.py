@@ -516,6 +516,61 @@ def read_reused(reader, storage: bytearray, count: int, *, limit: int, spare: in
     return storage, view
 
 
+class ObservationFrameStorage:
+    """Receive observation frames directly into reusable host storage.
+
+    Accelerator workers can DMA from pinned storage without first staging a
+    pageable Python allocation. Large frames and unavailable pinning use the
+    ordinary bounded receive buffer.
+    """
+
+    PINNED_LIMIT = 256 << 20
+
+    def __init__(self, pin):
+        self.pin = pin
+        self.pinned = None
+        self.storage = bytearray()
+        self.capacity = 0
+        self.pin_failures = 0
+
+    def read(self, reader, count, *, limit):
+        if not 0 <= count <= limit:
+            raise ValueError("invalid inference frame size")
+        if self.pin and count > self.PINNED_LIMIT:
+            # Avoid retaining a large pinned allocation alongside an even
+            # larger pageable frame for the rest of this worker's lifetime.
+            self.pinned = None
+            self.pin = False
+        if self.pin and count <= self.PINNED_LIMIT:
+            import torch
+
+            if self.pinned is None or self.pinned.numel() < count:
+                old_capacity = 0 if self.pinned is None else self.pinned.numel()
+                capacity = max(count, min(limit, self.PINNED_LIMIT,
+                    old_capacity + min(old_capacity // 2, 64 << 20)))
+                # The previous inference has completed its host readback.
+                self.pinned = None
+                try:
+                    self.pinned = torch.empty(
+                        capacity, dtype=torch.uint8, device="cpu", pin_memory=True,
+                    )
+                except RuntimeError:
+                    # Pinning is an optimization. Continue with pageable
+                    # storage if the OS or accelerator allocator refuses it.
+                    self.pin = False
+                    self.pin_failures += 1
+            if self.pinned is not None:
+                self.capacity = self.pinned.numel()
+                view = memoryview(self.pinned.numpy()).cast("B")
+                _, payload = read_reused(reader, view, count, limit=limit, spare=0)
+                return payload
+        self.storage, payload = read_reused(
+            reader, self.storage, count, limit=limit, spare=64 << 20,
+        )
+        self.capacity = len(self.storage)
+        return payload
+
+
 def validate_finite_observations(observations, scratch):
     """Validate every row using a bounded, reusable boolean workspace."""
     chunk_rows = min(len(observations), 256)
@@ -1184,7 +1239,10 @@ def main() -> None:
     writer.write(signature)
     writer.write(manifest_digest)
     writer.flush()
-    observation_storage = bytearray()
+    observation_storage = ObservationFrameStorage(any(
+        isinstance(model, MlagentsPolicy) and model.device.type == "cuda"
+        for model in policy_map.values()
+    ))
     metadata_storage = bytearray()
     finite_scratch = np.empty((0, OBS_FLOATS), dtype=np.bool_)
     while True:
@@ -1269,16 +1327,19 @@ def main() -> None:
         capture_behavior = magic == b"BINF"
         if not 0 < rows <= MAX_BATCH_ROWS:
             raise ValueError("invalid model batch size")
-        prior_capacity = len(metadata_storage) + len(observation_storage)
+        prior_capacity = len(metadata_storage) + observation_storage.capacity
         metadata_storage, meta = read_reused(
             reader, metadata_storage, rows * ROW_META_BYTES,
             limit=MAX_BATCH_ROWS * ROW_META_BYTES, spare=1 << 20,
         )
-        observation_storage, payload = read_reused(
-            reader, observation_storage, rows * OBS_FLOATS * 4,
-            limit=MAX_BATCH_ROWS * OBS_FLOATS * 4, spare=64 << 20,
+        payload = observation_storage.read(
+            reader, rows * OBS_FLOATS * 4, limit=MAX_BATCH_ROWS * OBS_FLOATS * 4,
         )
-        capacity = len(metadata_storage) + len(observation_storage)
+        measurements["pinned_observation_capacity_bytes"] = (
+            0 if observation_storage.pinned is None else observation_storage.pinned.numel()
+        )
+        measurements["observation_pinning_failures"] = observation_storage.pin_failures
+        capacity = len(metadata_storage) + observation_storage.capacity
         if capacity > prior_capacity:
             measurements["input_buffer_growths"] += 1
             measurements["input_buffer_capacity_bytes"] = capacity
