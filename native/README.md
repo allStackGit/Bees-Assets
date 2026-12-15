@@ -2517,6 +2517,17 @@ batches, with observations, allowed masks, actions, policy generation and
 controller identities. The notification journal still owns rewards and
 terminal events. Match rows using world ID and episode revision. A row
 records the observation tick immediately before its action is applied.
+Create a separate learner environment with Python 3.10 or 3.11 on x86-64:
+
+```sh
+python native/tools/install-native-learner.py --backend cpu --venv .venv-native
+```
+
+Select `cuda` for the pinned CUDA build or `rocm` for the pinned Linux ROCm
+build. Add `--wheelhouse PATH` to install entirely from local wheels. The
+installer checks the Torch backend without starting training. Activate the
+new environment before running learner commands.
+
 Use `python native/tools/read_policy_capture.py decisions.bin events.jsonl`
 to check the pairing and count completed rows. The reader rejects captures
 without the completion footer, including interrupted runs. The ML-Agents

@@ -253,7 +253,8 @@ def package_native_training_runtime(
                  (source.suffix == ".py" and
                   not source.name.endswith("_tests.py")) or
                  source.name in ("rl_1v1_config.yaml", "continual_learning_config.json",
-                                 "bees_learner_requirements.txt", "bees_native_learner_requirements.txt", "requirements-continual.txt"))):
+                                 "bees_learner_requirements.txt", "bees_native_learner_requirements.txt",
+                                 "bees_native_learner_dependencies.txt", "requirements-continual.txt"))):
             shutil.copy2(source, training / source.name)
     if rollout_binary is not None:
         target_name = "policy_rollout.exe" if (
@@ -1465,6 +1466,7 @@ def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
             "native/crates/bees-hivemind/src/lib.rs",
             "native/crates/bees-sim/src/lib.rs",
             "native/tools/bootstrap_policy.py",
+            "native/tools/install-native-learner.py",
             "native/tools/train_policy_capture.py",
             "native/tools/native_learner_service.py",
             "native/tools/native_distributed_learner_service.py",
@@ -1505,6 +1507,7 @@ def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
             "Training/bees_mlagents_structured_policy.py",
             "Training/bees_learner_requirements.txt",
             "Training/bees_native_learner_requirements.txt",
+            "Training/bees_native_learner_dependencies.txt",
             "Training/bees_native_actor.py",
             "Training/bees_native_critic.py",
             "Training/bees_native_policy_contract.py",
