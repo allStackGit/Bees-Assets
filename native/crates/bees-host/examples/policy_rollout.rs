@@ -37,6 +37,12 @@ fn bind_rollout_parent() -> std::io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() ==
+        Some(std::ffi::OsStr::new("--native-source-runtime-sha256"))
+    {
+        println!("{}", env!("BEES_NATIVE_SOURCE_RUNTIME_SHA256"));
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     bind_rollout_parent()?;
     launch::run()

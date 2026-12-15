@@ -2165,6 +2165,19 @@ def main() -> None:
                 if "native_source_runtime_sha256" not in previous_attempt:
                     identity.pop("native_source_runtime_sha256")
                     native_source_sha = None
+            if native_source_sha is not None:
+                # The source tree alone cannot establish which code a
+                # prebuilt executable contains. Query its embedded build
+                # identity before accepting any physical experience.
+                probe = subprocess.run(
+                    [str(binary), "--native-source-runtime-sha256"],
+                    capture_output=True, text=True, timeout=30, check=True,
+                )
+                if probe.stdout.strip() != native_source_sha:
+                    raise ValueError(
+                        "native rollout executable was built from a different source "
+                        "identity; rebuild policy_rollout from this installation"
+                    )
             if existed and not attempt_path.exists() and any(output.iterdir()):
                 raise ValueError("existing collector shards lack an immutable execution contract")
             publish_receipt(output, attempt_path.name, identity, announce=False)
