@@ -2448,17 +2448,26 @@ def _complete_poca_trajectory(
             ],
             dtype=np.float32,
         )
-        v_estimates = np.asarray(
-            agent_buffer_trajectory[
-                RewardSignalUtil.value_estimates_key(name)
-            ],
-            dtype=np.float32,
-        )
+        value_rows = value_estimates[name]
+        if (
+            native_buffer
+            and isinstance(value_rows, np.ndarray)
+            and value_rows.dtype == np.float32
+            and value_rows.flags.writeable
+        ):
+            # The field extension above has already retained independent scalar
+            # rows, so this per-trajectory slice can become returns in place.
+            v_estimates = value_rows
+        else:
+            v_estimates = np.asarray(
+                agent_buffer_trajectory[
+                    RewardSignalUtil.value_estimates_key(name)
+                ],
+                dtype=np.float32,
+            )
 
         if native_buffer:
-            # np.asarray above owns a writable copy of the rollout predictions;
-            # reuse it for returns while preserving the original buffer field
-            # needed by PPO's clipped value loss.
+            # Preserve the original buffer field needed by PPO's clipped loss.
             lambd_returns = native_poca_lambda_return_inplace(
                 rewards=local_rewards,
                 value_estimates=v_estimates,
