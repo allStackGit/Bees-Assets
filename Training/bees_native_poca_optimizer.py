@@ -559,6 +559,17 @@ def native_poca_complete_trajectory(
     reward_signals = getattr(trainer, "reward_signals", None)
     if reward_signals is None:
         reward_signals = trainer.optimizer.reward_signals
+    if not reward_signals:
+        raise RuntimeError("native POCA trajectory has no reward signals")
+    unsupported_signals = [
+        name for name, provider in reward_signals.items()
+        if not isinstance(provider, NativePocaExtrinsicRewardProvider)
+    ]
+    if unsupported_signals:
+        raise RuntimeError(
+            "native POCA cannot complete reward signals "
+            + ", ".join(repr(name) for name in unsupported_signals)
+        )
     lambd = getattr(trainer, "lambd", None)
     if lambd is None:
         lambd = trainer.hyperparameters.lambd
@@ -586,12 +597,7 @@ def native_poca_complete_trajectory(
     )
 
     global_advantages = None
-    advantage_count = 0
     for name, reward_signal in reward_signals.items():
-        if not isinstance(reward_signal, NativePocaExtrinsicRewardProvider):
-            raise RuntimeError(
-                f"native POCA cannot complete reward signal {name!r}"
-            )
         rewards = buffer[(RewardPrefix.REWARDS, name)]
         reward_total = reward_signal.evaluate_into(buffer, rewards)
         trainer.collected_rewards[name][agent_id] += reward_total
@@ -632,10 +638,6 @@ def native_poca_complete_trajectory(
                 out=global_advantages,
                 casting="unsafe",
             )
-        advantage_count += 1
-
-    if not advantage_count:
-        raise RuntimeError("native POCA trajectory has no reward signals")
     np.divide(
         global_advantages,
         np.float32(advantage_count),
