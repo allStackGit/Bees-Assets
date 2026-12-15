@@ -3053,6 +3053,8 @@ fn run_hivemind_user_data(
 }
 
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
+       bees export-native-profile <save-root> <new-private-file>
+       bees restore-native-profile <private-file> <new-private-dir>
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
        bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --import-unity-profile <new-private-dir> | --store <source-file> | --backup-native-profile <save-root> [--replace-native-profile-backup] | --restore-native-profile <new-private-dir>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
@@ -3768,6 +3770,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     if first == "--help" || first == "-h" {
         println!("{USAGE}");
+        return Ok(());
+    }
+    if first == "export-native-profile" || first == "restore-native-profile" {
+        let source = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let destination = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        if first == "export-native-profile" {
+            // A backup inside its source would be included in later exports.
+            let source_root = source.canonicalize()?;
+            let target = bees_host::checkpoint_file::canonical_writer_checkpoint_path(
+                destination.clone(),
+            )?;
+            if target.starts_with(&source_root) {
+                return Err(invalid("native profile backup must be outside its source directory").into());
+            }
+            let contents = native_profile_backup::encode_profile(&source)?;
+            persist_new_private_bytes(&target, contents.as_bytes())?;
+            println!("{}", json!({"kind": "native_profile_export", "bytes": contents.len()}));
+        } else {
+            let bytes = native_profile_backup::restore_profile_file(&source, &destination)?;
+            println!("{}", json!({"kind": "native_profile_restore", "bytes": bytes}));
+        }
         return Ok(());
     }
     if first == "hivemind-user-data" {

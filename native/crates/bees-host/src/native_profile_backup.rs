@@ -18,6 +18,16 @@ const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 64;
 static NEXT_STAGING_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
+/// Read the same bounded portable format used by the online backup service.
+pub fn restore_profile_file(source: &Path, destination: &Path) -> io::Result<usize> {
+    let (_, bytes) = crate::private_file::read_bounded_regular_file(
+        source, MAX_BACKUP_BYTES as u64, "native profile backup",
+    )?;
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|error| invalid(format!("native profile backup is not UTF-8: {error}")))?;
+    restore_profile(contents, destination)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeProfileBackup {
