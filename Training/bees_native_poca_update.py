@@ -934,19 +934,25 @@ def native_poca_update_policy(self):
     _POCA_TIMING_STATE.dedup_unique_rows = 0
 
     if stats_reporter is not None:
+        # Reduce each metric in its original dtype, then transfer all scalar
+        # results on the same device together.
+        device_stats = {}
+        stat_values = {}
         for stat, stat_list in batch_update_stats.items():
             if stat_list and hasattr(stat_list[0], "detach"):
                 import torch
 
-                stat_value = float(
-                    torch.stack([value.detach() for value in stat_list])
-                    .mean()
-                    .cpu()
-                    .item()
-                )
+                value = torch.stack([value.detach() for value in stat_list]).mean()
+                device_stats.setdefault(value.device, []).append((stat, value))
             else:
-                stat_value = np.mean(stat_list)
-            stats_reporter.add_stat(stat, stat_value)
+                stat_values[stat] = np.mean(stat_list)
+        for entries in device_stats.values():
+            import torch
+
+            values = torch.stack([value for _, value in entries]).cpu().tolist()
+            stat_values.update((stat, float(value)) for (stat, _), value in zip(entries, values))
+        for stat in batch_update_stats:
+            stats_reporter.add_stat(stat, stat_values[stat])
 
     if self.optimizer.bc_module:
         update_stats = self.optimizer.bc_module.update()
