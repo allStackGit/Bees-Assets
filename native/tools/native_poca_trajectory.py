@@ -704,7 +704,7 @@ def process_prepared_native_poca_trajectory_batch(
     trainer, trajectories, buffers, materialize_seconds,
 ):
     """Apply prepared trajectories in order on the learner thread."""
-    from bees_mlagents_ppo_compat import _process_prepared_poca_trajectory_batch
+    from bees_poca_trajectory_batch import _process_prepared_poca_trajectory_batch
 
     _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
     # The prepared helper reports model-side preparation separately. Preserve visibility
