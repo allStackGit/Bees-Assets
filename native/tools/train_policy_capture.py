@@ -2501,6 +2501,7 @@ def main(argv=None):
     # expensive reads on the common same-filesystem path. A cross-volume
     # copy is measured and verified, never silently substituted.
     frozen_artifacts = {}
+    verified_frozen_sources = set()
     frozen_snapshot_copies = 0
     frozen_snapshot_copy_bytes = 0
     frozen_snapshot_started = time.perf_counter()
@@ -2524,8 +2525,9 @@ def main(argv=None):
                 any(char not in "0123456789abcdef" for char in expected)):
             raise ValueError("frozen opponent has an invalid checkpoint digest")
         old_artifact = (args.manifest.parent / entry["path"]).resolve(strict=True)
-        if not old_artifact.is_file() or file_sha256(old_artifact) != expected:
+        if not old_artifact.is_file():
             raise ValueError(f"opponent artifact changed: slot {entry['slot']}")
+        source_identity = (old_artifact, expected)
         if expected not in frozen_artifacts:
             directory = args.output / "opponents"
             directory.mkdir(exist_ok=True)
@@ -2541,8 +2543,17 @@ def main(argv=None):
             # Hard links and copied files are both pinned to the manifest
             # bytes, including if an external source is modified while read.
             if file_sha256(destination) != expected:
+                destination.unlink(missing_ok=True)
                 raise ValueError(f"frozen opponent bytes changed during publication: {entry['slot']}")
             frozen_artifacts[expected] = destination
+            # The snapshot authenticates the source used to create it.
+            verified_frozen_sources.add(source_identity)
+        elif source_identity not in verified_frozen_sources:
+            # A different source claiming the same digest still needs its
+            # own verification even when we reuse the published snapshot.
+            if file_sha256(old_artifact) != expected:
+                raise ValueError(f"opponent artifact changed: slot {entry['slot']}")
+            verified_frozen_sources.add(source_identity)
         entry["path"] = "opponents/" + expected + ".model"
     frozen_snapshot_wall_seconds = time.perf_counter() - frozen_snapshot_started
     next_manifest = args.output / "manifest.json"
