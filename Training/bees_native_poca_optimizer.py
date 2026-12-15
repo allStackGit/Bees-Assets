@@ -125,15 +125,7 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
         hyperparameters = settings.hyperparameters
         self.policy = policy
         self.hyperparameters = hyperparameters
-        self.update_dict = {}
-        self.value_heads = {}
-        self.memory_in = None
-        self.memory_out = None
-        self.m_size = 0
         self.bc_module = None
-        self.critic_memory_dict = {}
-        self.value_memory_dict = {}
-        self.baseline_memory_dict = {}
         self.reward_signals = {}
         for signal, signal_settings in settings.reward_signals.items():
             signal_name = getattr(signal, "value", signal)
