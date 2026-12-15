@@ -33,7 +33,7 @@ from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
 from native_training_artifacts import (
     DigestWriter, sync_directory, read_pinned_rollout_list, publish_new_file, learner_runtime_sha256,
-    publish_verified_snapshot,
+    publish_verified_snapshot, load_unique_json,
 )
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
@@ -47,6 +47,20 @@ from native_mission_contract import (
 _LOADED_LEARNER_SOURCE_SHA = learner_runtime_sha256()
 _RESIDENT_LEARNER = None
 MAX_LEARNER_DOCUMENT_BYTES = 16 * 1024 * 1024
+MAX_JOURNAL_RECORD_BYTES = 64 * 1024 * 1024
+
+
+def native_journal_records(stream):
+    """Read complete records within the native journal writer's limit."""
+    while True:
+        line = stream.readline(MAX_JOURNAL_RECORD_BYTES + 1)
+        if not line:
+            return
+        size = len(line) if isinstance(line, bytes) else len(line.encode("utf-8"))
+        newline = b"\n" if isinstance(line, bytes) else "\n"
+        if size > MAX_JOURNAL_RECORD_BYTES or not line.endswith(newline):
+            raise ValueError("native journal record is oversized or incomplete")
+        yield line
 
 
 def read_learner_document(path):
@@ -508,12 +522,12 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     world_sequences = {}
     with (journal.open("rb") if isinstance(journal, Path)
           else nullcontext(journal)) as stream:
-        for sequence, line in enumerate(stream):
+        for sequence, line in enumerate(native_journal_records(stream)):
             if journal_digest is not None:
                 if not isinstance(line, bytes):
                     raise TypeError("native journal hashing requires a binary stream")
                 journal_digest.update(line)
-            row = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
+            row = load_unique_json(line.decode("utf-8") if isinstance(line, bytes) else line)
             if journal_id is None:
                 journal_id = row["journal_id"]
                 run_id = row["run_id"]
