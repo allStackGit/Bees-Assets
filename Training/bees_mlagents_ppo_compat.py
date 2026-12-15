@@ -10282,6 +10282,37 @@ def _poca_dual_device_forward(
             torch.cuda.current_stream(primary).wait_stream(pcopy)
             torch.cuda.current_stream(secondary).wait_stream(scopy)
 
+    graph_states = getattr(optimizer, "_bees_dual_graphs", {})
+    # Capture policy belongs to the owner update, not the thread-local
+    # state of the persistent secondary submission worker.
+    replay_only = getattr(_POCA_UPDATE_CACHE_STATE,"graph_replay_only",False)
+    graph_setup_possible = (
+        not replay_only and shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
+        and any(not graph_states.get(index, {}).get("disabled")
+                and graph_states.get(index, {}).get("graph") is None
+                and graph_states.get(index, {}).get("candidate_signature") is not None
+                for index in (0, 1))
+    )
+
+    independent_preparation = (known_maximum is not None
+                               and transfer_streams is not None and not graph_setup_possible)
+
+    def prepare_shard(start,end,device,stream):
+        source,indices = forward_source
+        with torch.no_grad(),torch.cuda.stream(stream),torch.cuda.device(device),torch.device(device):
+            if actions is not None or source.get("_dual_focal_presence") is not None:
+                result = _poca_dual_forward_inputs(source,indices[start:end],device,
+                    None if prefetched_plans is None else prefetched_plans[int(start!=0)])
+            else:
+                focal,groups = _poca_select_forward_observations(source,indices[start:end],device)
+                result = (focal,groups,None,None)
+            maximum = None
+            if known_maximum is None:
+                focal,groups = result[:2]
+                mask = body._get_masks_from_nans([focal]+groups)
+                maximum = torch.sum(1-mask,dim=1).max()
+            return result,maximum
+
     def prepare_inputs():
         with torch.no_grad():
             if forward_source is None:
@@ -10289,40 +10320,23 @@ def _poca_dual_device_forward(
                 maximum = transfer_tensor(torch.sum(1-mask,dim=1).max(),
                     body._current_max_agents.device,dtype=body._current_max_agents.dtype)
             else:
-                source,indices = forward_source
                 primary_stream = torch.cuda.current_stream(primary)
                 secondary_stream = torch.cuda.current_stream(secondary)
-
-                def prepare(start,end,device,stream):
-                    with torch.no_grad(),torch.cuda.stream(stream),torch.cuda.device(device),torch.device(device):
-                        if actions is not None or source.get("_dual_focal_presence") is not None:
-                            plans = prefetched_plans
-                            result = _poca_dual_forward_inputs(source,indices[start:end],device,
-                                None if plans is None else plans[int(start!=0)])
-                        else:
-                            focal,groups = _poca_select_forward_observations(source,indices[start:end],device)
-                            result = (focal,groups,None,None)
-                        maximum = None
-                        if known_maximum is None:
-                            focal,groups = result[:2]
-                            mask = body._get_masks_from_nans([focal]+groups)
-                            maximum = torch.sum(1-mask,dim=1).max()
-                        return result,maximum
 
                 def prepare_secondary():
                     with torch.inference_mode(owner_inference):
                         refresh_replica()
-                        return prepare(split,size,secondary,secondary_stream)
+                        return prepare_shard(split,size,secondary,secondary_stream)
 
                 if executor is None:
                     prepared[split],right_max = prepare_secondary()
-                    prepared[0],left_max = prepare(0,split,primary,primary_stream)
+                    prepared[0],left_max = prepare_shard(0,split,primary,primary_stream)
                 else:
                     # Submit the replica copy and secondary preparation
                     # together while the primary constructs its inputs.
                     future = executor.submit(prepare_secondary)
                     try:
-                        prepared[0],left_max = prepare(0,split,primary,primary_stream)
+                        prepared[0],left_max = prepare_shard(0,split,primary,primary_stream)
                     except BaseException:
                         try:
                             future.result()
@@ -10340,7 +10354,22 @@ def _poca_dual_device_forward(
             body._current_max_agents.copy_(torch.maximum(body._current_max_agents,maximum))
 
     try:
-        prepare_inputs()
+        if independent_preparation:
+            # The source snapshot must precede any in-place mutation in
+            # the primary forward. Its independent secondary observation
+            # preparation does not have that dependency.
+            snapshot = executor.submit(refresh_replica)
+            try:
+                prepared[0],_ = prepare_shard(0,split,primary,torch.cuda.current_stream(primary))
+            except BaseException:
+                try:
+                    snapshot.result()
+                except BaseException:
+                    pass
+                raise
+            snapshot.result()
+        else:
+            prepare_inputs()
         finish_replica_transfer()
         if state is not None and known_maximum is None:
             # Uncertified observations retain the exact device-side mask
@@ -10573,17 +10602,6 @@ def _poca_dual_device_forward(
         if pairs:
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, None)
 
-        graph_states = getattr(optimizer, "_bees_dual_graphs", {})
-        # Capture policy belongs to the owner update, not the thread-local
-        # state of the persistent secondary submission worker.
-        replay_only = getattr(_POCA_UPDATE_CACHE_STATE,"graph_replay_only",False)
-        graph_setup_possible = (
-            not replay_only and shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
-            and any(not graph_states.get(index, {}).get("disabled")
-                    and graph_states.get(index, {}).get("graph") is None
-                    and graph_states.get(index, {}).get("candidate_signature") is not None
-                    for index in (0, 1))
-        )
         if executor is None or graph_setup_possible:
             # Only discovery/warmup/capture require serialized submissions.
             # A captured graph either replays or runs eager on a mismatch;
@@ -10620,7 +10638,9 @@ def _poca_dual_device_forward(
                                for name in counter_names)
                 with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
                     with torch.cuda.stream(exchange_stream or primary_stream), torch.cuda.stream(secondary_stream):
-                        output = run(split, size, secondary, True, replica, state)
+                        if independent_preparation:
+                            prepared[split],_ = prepare_shard(split,size,secondary,secondary_stream)
+                        output = run(split,size,secondary,True,replica,state)
                 increments = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) - count
                                    for name, count in zip(counter_names, before))
                 return output, increments
