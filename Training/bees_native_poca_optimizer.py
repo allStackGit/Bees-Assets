@@ -130,7 +130,6 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
         self.memory_in = None
         self.memory_out = None
         self.m_size = 0
-        self.global_step = torch.tensor(0)
         self.bc_module = None
         self.critic_memory_dict = {}
         self.value_memory_dict = {}
