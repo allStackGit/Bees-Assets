@@ -141,6 +141,33 @@ def _normalize_update_advantages(policy, buffer, **options):
 
 
 def native_poca_update_policy(self):
+    """Apply an update, retiring the trainer if its state becomes uncertain."""
+    if getattr(self, "_bees_failed_update", False):
+        raise RuntimeError("native POCA learner must reload its checkpoint after a failed update")
+    try:
+        return _run_native_poca_update_policy(self)
+    except BaseException:
+        # An exception can occur before the minibatch loop's cleanup, or after
+        # Adam has already changed some state. Never reuse that trainer. Drop
+        # thread-local GPU references so a resident service can load a fresh
+        # learner without retaining the failed update's cache or graphs.
+        self._bees_failed_update = True
+        _POCA_UPDATE_CACHE_STATE.cache = None
+        _POCA_UPDATE_CACHE_STATE.indices = None
+        _POCA_UPDATE_CACHE_STATE.minibatch = None
+        _POCA_TIMING_STATE.cuda_events = None
+        _POCA_TIMING_STATE.parallel_streams = ()
+        _POCA_TIMING_STATE.timing_totals = None
+        _POCA_TIMING_STATE.timing_counts = None
+        _POCA_TIMING_STATE.timing_samples = None
+        adam = getattr(getattr(self, "optimizer", None), "optimizer", None)
+        _poca_release_full_cuda_graph(adam)
+        if adam is not None:
+            adam._bees_cuda_graph_state = None
+        raise
+
+
+def _run_native_poca_update_policy(self):
     """Apply the Bees POCA update using cached feed-forward minibatch tensors."""
     execution_options = poca_learner_optimization_options()
 

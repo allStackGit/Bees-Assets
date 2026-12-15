@@ -371,6 +371,9 @@ class NativePocaRound:
         self.optimizer = optimizer
         for name in self.optimizer.reward_signals:
             self.collected_rewards[name] = defaultdict(float)
+        # Only installing a newly initialized or restored learner clears a
+        # failed update. Its previous optimizer may have been partly advanced.
+        self._bees_failed_update = False
 
     def load_checkpoint(self, behavior_spec, checkpoint):
         """Initialize this round's resident policy and optimizer from weights."""
@@ -405,12 +408,16 @@ class NativePocaRound:
 
     def checkpoint_modules(self):
         """Return the policy and optimizer modules at one update boundary."""
+        if getattr(self, "_bees_failed_update", False):
+            raise RuntimeError("cannot publish a native POCA learner after a failed update")
         if self.policy is None or self.optimizer is None:
             raise RuntimeError("native POCA round has no initialized learner")
         return {**self.policy.get_modules(), **self.optimizer.get_modules()}
 
     def begin_next_round(self):
         """Reset collection state while retaining the resident learner and storage."""
+        if getattr(self, "_bees_failed_update", False):
+            raise RuntimeError("native POCA learner must reload its checkpoint after a failed update")
         if self.policy is None or self.optimizer is None:
             raise RuntimeError("native POCA round has no initialized learner")
         if any(len(field) for field in self.update_buffer.values()):
