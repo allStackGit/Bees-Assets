@@ -24,7 +24,16 @@ fn read_bounded_regular_file_with_empty(
         io::Error::new(io::ErrorKind::InvalidInput, format!("{label} is too large")))?;
     let mut contents = Vec::with_capacity(capacity);
     file.by_ref().take(max_bytes.saturating_add(1)).read_to_end(&mut contents)?;
-    if contents.len() as u64 != opened.len() || contents.len() as u64 > max_bytes {
+    let finished = file.metadata()?;
+    let mut unchanged = finished.len() == opened.len() &&
+        finished.modified()? == opened.modified()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        unchanged &= finished.dev() == opened.dev() && finished.ino() == opened.ino() &&
+            finished.ctime() == opened.ctime() && finished.ctime_nsec() == opened.ctime_nsec();
+    }
+    if !unchanged || contents.len() as u64 != opened.len() || contents.len() as u64 > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             format!("{label} changed while reading")));
     }
@@ -44,6 +53,13 @@ pub(crate) fn open_bounded_regular_file(
 
     let mut options = fs::OpenOptions::new();
     options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path swapped for a symlink or FIFO after symlink_metadata must
+        // neither redirect the read nor block the host on open.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
