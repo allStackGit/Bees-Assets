@@ -60,6 +60,43 @@ def _linux_cpu_limits(cgroup_text, mount_text, read):
                 directory = directory.parent
 
 
+def _windows_cpu_limits(kernel, logical_count):
+    """Read the process affinity and visible Job Object hard CPU cap."""
+    import ctypes
+    from ctypes import wintypes
+
+    get_process = kernel.GetCurrentProcess
+    get_process.argtypes = []
+    get_process.restype = wintypes.HANDLE
+    affinity = kernel.GetProcessAffinityMask
+    affinity.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    affinity.restype = wintypes.BOOL
+    process_mask, system_mask = ctypes.c_size_t(), ctypes.c_size_t()
+    if affinity(get_process(), ctypes.byref(process_mask), ctypes.byref(system_mask)):
+        if process_mask.value:
+            yield process_mask.value.bit_count()
+
+    class CpuRateControl(ctypes.Structure):
+        _fields_ = [("flags", wintypes.DWORD), ("rate", wintypes.DWORD)]
+
+    query = kernel.QueryInformationJobObject
+    query.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    query.restype = wintypes.BOOL
+    control = CpuRateControl()
+    # A null job handle queries the caller's current job, if there is one.
+    if query(None, 15, ctypes.byref(control), ctypes.sizeof(control), None):
+        enabled, hard_cap = 0x1, 0x4
+        if ((control.flags & (enabled | hard_cap)) == (enabled | hard_cap)
+                and not control.flags & (0x2 | 0x10) and 0 < control.rate <= 10000):
+            yield max(1, (logical_count * control.rate + 9999) // 10000)
+
+
 def process_cpu_capacity():
     """Return a conservative integer capacity for this process's worker pools."""
     capacity = os.cpu_count() or 1
@@ -71,6 +108,14 @@ def process_cpu_capacity():
             capacity = min(capacity, os.process_cpu_count() or capacity)
     except OSError:
         pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            for limit in _windows_cpu_limits(kernel, os.cpu_count() or 1):
+                capacity = min(capacity, limit)
+        except (AttributeError, OSError):
+            pass
     if sys.platform.startswith("linux"):
         try:
             groups = Path("/proc/self/cgroup").read_text()
