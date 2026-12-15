@@ -143,6 +143,25 @@ class DigestReader:
         return data
 
 
+class DigestWriter:
+    """Hash the exact archive bytes as the sequential tar writer emits them."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+        self.bytes_written = 0
+
+    def write(self, data):
+        written = self.stream.write(data)
+        if written != len(data):
+            raise OSError("incomplete native bundle archive write")
+        self.digest.update(data)
+        self.bytes_written += written
+        return written
+
+    def tell(self):
+        return self.bytes_written
+
+
 def archive_info(name, size):
     info = tarfile.TarInfo(name)
     info.size = size
@@ -168,7 +187,8 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
         with NamedTemporaryFile(mode="w+b", prefix=".native-bundle-", suffix=".partial",
                                 dir=archive_parent, delete=False) as sink:
             temporary = Path(sink.name)
-            with tarfile.open(fileobj=sink, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            archive_writer = DigestWriter(sink)
+            with tarfile.open(fileobj=archive_writer, mode="w|", format=tarfile.PAX_FORMAT) as archive:
                 archive.addfile(archive_info("rollout-bundle.json", len(raw)), io.BytesIO(raw))
                 for name, expected in sorted(files.items()):
                     source = bundle_root.joinpath(*PurePosixPath(name).parts)
@@ -193,10 +213,10 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
             temporary.unlink(missing_ok=True)
     return {
         "archive": str(archive_path),
-        "archive_sha256": file_sha256(archive_path),
+        "archive_sha256": archive_writer.digest.hexdigest(),
         "capture_files": len(files),
         "capture_bytes": transferred,
-        "archive_bytes": archive_path.stat().st_size,
+        "archive_bytes": archive_writer.bytes_written,
         "archive_export_wall_seconds": time.perf_counter() - started,
     }
 
