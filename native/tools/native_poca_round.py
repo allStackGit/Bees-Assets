@@ -501,6 +501,8 @@ class NativePocaRound:
             self.collected_rewards[name][agent_id] += reward_total
 
         global_advantages = None
+        global_advantages_field = trajectory_buffer[FieldKey.ADVANTAGES]
+        global_advantages_in_field = False
         advantage_count = 0
 
         def float32_field_view(field):
@@ -541,12 +543,23 @@ class NativePocaRound:
                     self.lambd,
                     value_next[name],
                 )
-            advantage = returns - baseline
-            trajectory_buffer[("advantage", name)].set(advantage)
+            advantage_field = trajectory_buffer[("advantage", name)]
+            set_difference = getattr(advantage_field, "set_difference", None)
+            if callable(set_difference):
+                advantage = set_difference(returns, baseline)
+            else:
+                advantage = returns - baseline
+                advantage_field.set(advantage)
             if global_advantages is None:
-                global_advantages = np.array(
-                    advantage, dtype=np.float32, copy=True,
+                global_advantages_field.set(advantage)
+                global_advantages = float32_field_view(
+                    global_advantages_field,
                 )
+                global_advantages_in_field = global_advantages is not None
+                if global_advantages is None:
+                    global_advantages = np.array(
+                        advantage, dtype=np.float32, copy=True,
+                    )
             else:
                 np.add(
                     global_advantages,
@@ -561,7 +574,8 @@ class NativePocaRound:
             np.float32(advantage_count),
             out=global_advantages,
         )
-        trajectory_buffer[FieldKey.ADVANTAGES].set(global_advantages)
+        if not global_advantages_in_field:
+            global_advantages_field.set(global_advantages)
         self.append_trajectory_buffer(trajectory_buffer)
         trajectory_buffer.reset_agent()
 

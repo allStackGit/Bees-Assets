@@ -419,6 +419,28 @@ class NativePocaPreallocatedField:
         self.clear()
         self.extend(values)
 
+    def set_difference(self, left, right):
+        """Write a scalar-row difference directly into this bounded field."""
+        import numpy as np
+
+        left_rows = np.asarray(left, dtype=np.float32)
+        right_rows = np.asarray(right, dtype=np.float32)
+        if left_rows.ndim != 1 or right_rows.shape != left_rows.shape:
+            raise ValueError("native POCA advantage rows must be matching scalars")
+        count = len(left_rows)
+        if count > self._capacity:
+            raise OverflowError("native POCA preallocated field capacity exceeded")
+
+        self.clear()
+        if self._rows.dtype == object or self._rows.ndim != 1:
+            self._rows = np.empty(self._capacity, dtype=np.float32)
+        else:
+            self._prepare_numeric_dtype(np.dtype(np.float32))
+        output = self._rows[:count]
+        np.subtract(left_rows, right_rows, out=output, casting="unsafe")
+        self._length = count
+        return output
+
     def shuffle_sequences(self, order, sequence_length):
         """Reorder complete sequence blocks using one sequence of scratch."""
         selected = len(order) * sequence_length
