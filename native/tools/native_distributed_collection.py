@@ -839,6 +839,7 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
                          archive_inbox=None, check_unfinished=None, delivery_event=None):
     """Verify delivered bundles concurrently and return them in issued order."""
     from concurrent.futures import ThreadPoolExecutor
+    from collections import deque
     from threading import Event
     from transfer_policy_bundle import verify_bundle_files, import_bundle_archive
 
@@ -868,6 +869,8 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
         receipt = inbox / name / "rollout-bundle.json"
         imported = None
         if not receipt.is_file():
+            if archive_inbox is None:
+                raise FileNotFoundError(f"collector delivery disappeared: {receipt}")
             archive = archive_inbox / (name + ".tar")
             imported = import_bundle_archive(archive, job, orders, inbox)
         verified = verify_bundle(receipt, job, orders)
@@ -884,7 +887,8 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
     started = time.monotonic()
     results = {}
     pending = {}
-    submitted = set()
+    undiscovered = {job["id"]: job for job in jobs}
+    ready = deque()
     next_hub_check = 0.0
     wake = delivery_event if delivery_event is not None else Event()
     workers = min(4, len(jobs))
@@ -897,18 +901,20 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
             # in the scan below. Shared directories still need periodic
             # checks because external publishers cannot signal this event.
             wake.clear()
-            for job in jobs:
-                job_id = job["id"]
-                if job_id in submitted or len(pending) >= workers:
-                    continue
+            # Remember deliveries even when all verification slots are busy.
+            # Only undiscovered jobs need filesystem checks on subsequent wakes.
+            for job_id, job in tuple(undiscovered.items()):
                 name = job["bundle_directory"]
                 receipt_exists = (inbox / name / "rollout-bundle.json").is_file()
                 archive_exists = (
                     archive_inbox is not None and (archive_inbox / (name + ".tar")).is_file()
                 )
-                if not receipt_exists and not archive_exists:
-                    continue
-                submitted.add(job_id)
+                if receipt_exists or archive_exists:
+                    ready.append(job)
+                    del undiscovered[job_id]
+            while ready and len(pending) < workers:
+                job = ready.popleft()
+                job_id = job["id"]
                 future = pool.submit(verify_delivery, job)
                 pending[future] = job_id
                 future.add_done_callback(lambda _future: wake.set())
@@ -916,15 +922,7 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
             # Only missing deliveries belong to the Hub barrier. Verification
             # can continue after the delivery deadline without reclassifying
             # a received collector as unfinished.
-            missing = []
-            for job in jobs:
-                if job["id"] in submitted:
-                    continue
-                name = job["bundle_directory"]
-                if ((inbox / name / "rollout-bundle.json").is_file() or
-                        archive_inbox is not None and (archive_inbox / (name + ".tar")).is_file()):
-                    continue
-                missing.append(job["id"])
+            missing = tuple(undiscovered)
             if missing and check_unfinished is not None and time.monotonic() >= next_hub_check:
                 check_unfinished(tuple(missing))
                 next_hub_check = time.monotonic() + 1.0
