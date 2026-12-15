@@ -293,11 +293,11 @@ class DeviceExchange:
         self.layouts.update(next_layouts)
         return state, pairs
 
-    def pack_gradients(self, pairs):
-        """Coalesce on the producing GPU as soon as its backward is queued.
+    def pack_gradients(self,pairs,*,losses=None,loss_destination=None):
+        """Coalesce participating gradients and an optional same-type loss tail.
 
-        The caller may overlap this work with primary backward. Each pack
-        owns its data and contains only participating gradients.
+        Append detached statistics directly to the gradient pack so the
+        non-peer route does not fence the secondary a second time.
         """
         import torch
 
@@ -307,17 +307,23 @@ class DeviceExchange:
                 groups[(original.device, original.dtype, replica.device)].append(
                     (original, replica.grad))
         packed_groups = []
+        loss_group = None
         with torch.no_grad():
-            for (destination, _, _), entries in groups.items():
-                packed = torch.cat([grad.detach().reshape(-1)
-                                    for _, grad in entries])
-                packed_groups.append((destination, packed, tuple(
-                    (original, grad.numel()) for original, grad in entries)))
+            for (destination,dtype,source),entries in groups.items():
+                parts = [grad.detach().reshape(-1) for _,grad in entries]
+                if (losses is not None and loss_group is None
+                        and destination==loss_destination and losses.device==source
+                        and losses.dtype==dtype and all(part.dtype==dtype for part in parts)):
+                    loss_group = len(packed_groups)
+                    parts.append(losses.detach().reshape(-1))
+                packed = torch.cat(parts)
+                packed_groups.append((destination,packed,tuple(
+                    (original,grad.numel()) for original,grad in entries)))
             # The packed tensors now own the contributions. A captured
             # graph retains its own gradients separately for later replay.
             for _, replica in pairs:
                 replica.grad = None
-        return packed_groups
+        return packed_groups if losses is None else (packed_groups,loss_group)
 
     def reduce(self, pairs, *, packed_groups=None):
         """Return only participating gradients to their authoritative leaves."""
