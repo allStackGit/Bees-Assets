@@ -52,6 +52,9 @@ from native_session_selection import (
 from native_game_registration import register_playable
 from native_curriculum import (load_curriculum, selected_curriculum_run,
                                curriculum_stage_metrics, _monitor_environment)
+from native_training_holdout import (
+    merge_seed_intervals, native_seed_intervals, verify_round_holdout_seeds,
+)
 
 
 ATTEMPT = re.compile(r"round-(\d{5})-attempt-(\d{3})\Z")
@@ -2693,6 +2696,15 @@ def main():
             atomic_json(config_path, recipe)
         check_native_input_dependencies(recipe)
         distributed = "distributed_plan" in recipe
+        holdout_intervals = []
+        for pin in ([recipe["evaluation_config"]] if "evaluation_config" in recipe else []) + list(
+            recipe.get("monitor_evaluations", [])
+        ):
+            path = Path(pin["path"])
+            holdout_intervals.extend(native_seed_intervals(read_json(path)))
+            if file_sha256(path) != pin["sha256"]:
+                raise ValueError("native holdout source changed while reading its seed plan")
+        holdout_intervals = merge_seed_intervals(holdout_intervals)
         if distributed:
             # One imported-bundle template for the entire checkpoint
             # lineage. The original run.json remains the collector's
@@ -2940,6 +2952,12 @@ def main():
                         "round": index, **balancing,
                         "allocations": allocation_plan["collectors"],
                     }), flush=True)
+                if holdout_intervals and not finish_optimizer:
+                    verify_round_holdout_seeds(
+                        read_json(Path(stage_run["path"])), seed_offset,
+                        [(row["world_start"], row["world_count"])
+                         for row in allocation_plan["collectors"]], holdout_intervals,
+                    )
                 orders, order_path = make_orders(
                     root, index, seed_offset, allocation_plan,
                     stage_run, next_checkpoint, next_manifest, args.learner_slot,
@@ -3148,6 +3166,13 @@ def main():
                         "--pinned-rollout-bundle", bundle["path"], bundle["sha256"],
                     ])
             else:
+                if holdout_intervals and not finish_optimizer:
+                    source = read_json(Path(stage_run["path"]))
+                    worlds = (args.rollout_worlds if args.rollout_worlds is not None
+                              else source.get("rollout_worlds"))
+                    start = (args.rollout_world_start if args.rollout_world_start is not None
+                             else source.get("rollout_world_start", 0))
+                    verify_round_holdout_seeds(source, seed_offset, [(start, worlds)], holdout_intervals)
                 command.extend(["--seed-offset", str(seed_offset)])
                 for option, value in (("--rollout-workers", args.rollout_workers),
                                       ("--rollout-gpus", args.rollout_gpus),

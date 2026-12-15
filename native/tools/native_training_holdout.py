@@ -12,6 +12,75 @@ from pathlib import Path
 U64 = 1 << 64
 
 
+def merge_seed_intervals(intervals):
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def native_seed_intervals(run):
+    """Return merged half-open intervals of the actual World episode seeds."""
+    episodes = run.get("episodes_per_world", 1)
+    if type(episodes) is not int or not 1 <= episodes < U64:
+        raise ValueError("native seed plan requires a positive episode count")
+    intervals = []
+    for level in run["levels"]:
+        if not isinstance(level, dict):
+            raise ValueError("native seed plan requires valid Levels")
+        seed, explicit = level.get("seed"), level.get("episode_seeds")
+        if type(seed) is int and explicit is None:
+            if not 0 <= seed < U64:
+                raise ValueError("native seed must be an unsigned 64-bit integer")
+            end = seed + episodes
+            intervals.append((seed, min(end, U64)))
+            if end > U64:
+                intervals.append((0, end - U64))
+        elif (seed is None and isinstance(explicit, list) and len(explicit) == episodes and
+              all(type(value) is int and 0 <= value < U64 for value in explicit)):
+            intervals.extend((value, value + 1) for value in explicit)
+        else:
+            raise ValueError("native Level requires a valid episode seed plan")
+    return merge_seed_intervals(intervals)
+
+
+def seed_intervals_overlap(left, right):
+    """Compare two sorted, merged seed plans without enumerating episodes."""
+    i = j = 0
+    while i < len(left) and j < len(right):
+        a, b = left[i], right[j]
+        if a[0] < b[1] and b[0] < a[1]:
+            return True
+        if a[1] <= b[0]:
+            i += 1
+        else:
+            j += 1
+    return False
+
+
+def verify_round_holdout_seeds(run, offset, windows, holdout_intervals):
+    """Check the exact shifted and expanded seed plans used by collectors."""
+    from train_policy_round import shifted_seeds, expand_rollout_worlds
+
+    # Expansion only depends on these fields. Avoid copying full scene or
+    # command data for every collector window.
+    base = {
+        "run_id": run["run_id"], "episodes_per_world": run.get("episodes_per_world", 1),
+        "levels": [{key: level[key] for key in ("world_id", "level_id", "seed", "episode_seeds")
+                    if key in level} for level in run["levels"]],
+    }
+    shifted_seeds(base, offset)
+    for start, count in windows:
+        plan = {**base, "levels": [dict(level) for level in base["levels"]]}
+        if count is not None or start:
+            expand_rollout_worlds(plan, count if count is not None else len(base["levels"]), start)
+        if seed_intervals_overlap(native_seed_intervals(plan), holdout_intervals):
+            raise ValueError("native training round reuses a fixed holdout episode seed")
+
+
 def distinct_physical_scenarios(training_run: dict) -> list[dict]:
     """Find exact authored gameplay scenarios, disregarding only arena RNG/IDs.
 
@@ -56,10 +125,8 @@ def write_native_holdout(output: Path, training_run: dict,
             f"balanced native holdout needs at least {count} Worlds, "
             "divisible by the number of distinct source physical scenarios"
         )
-    from bisect import bisect_left
     occupied = set()
-    training_seed_ranges = []
-    training_episode_seed_points = set()
+    training_intervals = native_seed_intervals(run)
     for source in sources:
         if (not isinstance(source, dict) or
                 type(source.get("world_id")) is not int or
@@ -71,25 +138,6 @@ def write_native_holdout(output: Path, training_run: dict,
                 source["world_id"] in occupied):
             raise ValueError("source native holdout identities are incomplete or duplicated")
         occupied.add(source["world_id"])
-        single = type(source.get("seed")) is int and source.get("episode_seeds") is None
-        series = (source.get("seed") is None and
-                  isinstance(source.get("episode_seeds"), list) and
-                  len(source["episode_seeds"]) == run["episodes_per_world"])
-        if not (single or series):
-            raise ValueError("source Level requires its actual independent seed plan")
-        values = [source["seed"]] if single else source["episode_seeds"]
-        if any(type(value) is not int or not 0 <= value < U64 for value in values):
-            raise ValueError("invalid training seed plan for native physical holdout")
-        if single:
-            # LevelConfig.episode_seed(n) derives seed + n (wrapping
-            # uint64), so a single source seed represents its ENTIRE
-            # sequence of original training episodes, not only episode 0.
-            training_seed_ranges.append((
-                values[0], run["episodes_per_world"],
-            ))
-        else:
-            training_episode_seed_points.update(values)
-    fixed_training_seed_points = sorted(training_episode_seed_points)
     max_world = max(row["world_id"] for row in sources)
     max_level = max(row["level_id"] for row in sources)
     if (len({row["level_id"] for row in sources}) != len(sources) or
@@ -111,7 +159,6 @@ def write_native_holdout(output: Path, training_run: dict,
     run["max_rounds"] = per_episode_budget * episodes
     run["episodes_per_world"] = episodes
     run["levels"] = []
-    holdout_seed_ranges = []
     for index in range(worlds):
         original = scenarios[index % count]
         level = dict(original)
@@ -122,39 +169,13 @@ def write_native_holdout(output: Path, training_run: dict,
         # initial seeds. The golden-ratio stride creates distinct 64-bit
         # physical RNG streams without changing the actual game PRNG.
         level_seed = (seed + index * 0x9E3779B97F4A7C15) % U64
-        # Entire holdout episode streams must be disjoint from original
-        # physical training streams, not just their first RNG seed. Unity
-        # native World implements seed + episode offset with uint64 wrap.
-        # The fixed 64-bit sampler seed is independent of this World RNG.
-        def overlaps(first, first_count, second, second_count):
-            return (
-                (first - second) % U64 < second_count or
-                (second - first) % U64 < first_count
-            )
-        if (any(overlaps(level_seed, episodes, start, count)
-                for start, count in training_seed_ranges) or
-                any(overlaps(level_seed, episodes, start, episodes)
-                    for start in holdout_seed_ranges)):
-            raise ValueError(
-                "fixed native evaluation RNG stream overlaps another "
-                "evaluation or the original training episode plan"
-            )
-        if fixed_training_seed_points:
-            final = (level_seed + episodes - 1) % U64
-            index_of_seed = bisect_left(fixed_training_seed_points, level_seed)
-            overlap = (
-                index_of_seed < len(fixed_training_seed_points) and
-                fixed_training_seed_points[index_of_seed] <= final
-                if level_seed <= final else
-                fixed_training_seed_points[0] <= final or
-                fixed_training_seed_points[-1] >= level_seed
-            )
-            if overlap:
-                raise ValueError("fixed holdout RNG overlaps a source training episode")
-        holdout_seed_ranges.append(level_seed)
         level["seed"] = level_seed
         level.pop("episode_seeds", None)
         run["levels"].append(level)
+    holdout_intervals = native_seed_intervals(run)
+    if (sum(end - start for start, end in holdout_intervals) != worlds * episodes or
+            seed_intervals_overlap(training_intervals, holdout_intervals)):
+        raise ValueError("fixed native evaluation RNG streams overlap training or each other")
     with (output / "holdout-run.json").open("x", encoding="utf-8", newline="\n") as file:
         json.dump(run, file, indent=2)
         file.write("\n")

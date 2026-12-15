@@ -515,6 +515,7 @@ NATIVE_LEARNER_SOURCES = (
     "native/tools/native_poca_trajectory.py",
     "native/tools/read_policy_capture.py",
     "native/tools/native_training_artifacts.py",
+    "native/tools/native_training_holdout.py",
     "native/tools/native_training_outcomes.py",
     "native/tools/native_gpu_allocation.py",
     "native/tools/native_windows_rollout_job.py",
