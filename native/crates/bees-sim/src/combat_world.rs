@@ -1493,6 +1493,10 @@ pub struct CombatWorld {
     /// Reused current-grid candidate buffer. No per-charge per-tick Vec
     /// allocation even in battles with many active Barges.
     barge_contact_candidates: Vec<usize>,
+    /// Reused transition queues keep simultaneous Barge phase changes linear
+    /// in the number of live Barges without allocating each simulation step.
+    game_barge_transitions: Vec<(i64, u8)>,
+    policy_barge_transitions: Vec<(i64, u8)>,
     /// Reused broadphase scratch for scripted and policy bomb contacts.
     special_contact_candidates: Vec<usize>,
     pending_game_point_orders: HashMap<i64, GamePointOrder>,
@@ -1744,6 +1748,8 @@ impl CombatWorld {
             tracked_order_measurements: TrackedOrderMeasurements::default(),
             barge_charge_hits: HashSet::new(),
             barge_contact_candidates: Vec::new(),
+            game_barge_transitions: Vec::new(),
+            policy_barge_transitions: Vec::new(),
             special_contact_candidates: Vec::new(),
             pending_game_point_orders: HashMap::new(),
             latest_game_point_orders: HashMap::new(),

@@ -459,7 +459,7 @@ impl CombatWorld {
         &mut self, dt: f32,
     ) -> Result<(), CombatWorldError> {
         let rendered_clock = self.rendered_game_clock;
-        let mut transitions = Vec::new();
+        self.game_barge_transitions.clear();
         for (&ship_id, charge) in &mut self.game_barge_charges {
             if rendered_clock {
                 let pending = std::mem::take(&mut charge.pending_rendered_transitions);
@@ -468,7 +468,9 @@ impl CombatWorld {
                     (RENDERED_BARGE_STOP, 3),
                     (RENDERED_BARGE_FINISH, 4),
                 ] {
-                    if pending & bit != 0 { transitions.push((ship_id, phase)); }
+                    if pending & bit != 0 {
+                        self.game_barge_transitions.push((ship_id, phase));
+                    }
                 }
             } else {
                 if charge.phase == 4 { continue }
@@ -477,17 +479,19 @@ impl CombatWorld {
                     1 if charge.elapsed >= WINDUP => {
                         charge.phase = 2;
                         charge.elapsed -= WINDUP;
-                        transitions.push((ship_id, 2));
+                        self.game_barge_transitions.push((ship_id, 2));
                     }
                     2 if charge.elapsed >= CHARGING =>
-                        transitions.push((ship_id, 3)),
+                        self.game_barge_transitions.push((ship_id, 3)),
                     3 if charge.elapsed >= COOLDOWN =>
-                        transitions.push((ship_id, 4)),
+                        self.game_barge_transitions.push((ship_id, 4)),
                     _ => {}
                 }
             }
         }
-        for (ship_id, next_phase) in transitions {
+        for transition_index in 0..self.game_barge_transitions.len() {
+            let (ship_id, next_phase) =
+                self.game_barge_transitions[transition_index];
             let Some(&index) = self.ship_by_id.get(&ship_id) else {
                 self.game_barge_charges.remove(&ship_id);
                 continue;
@@ -818,8 +822,7 @@ impl CombatWorld {
         &mut self, dt: f32,
     ) -> Result<(), CombatWorldError> {
         let rendered_clock = self.rendered_game_clock;
-        // BTreeMap gives stable IDs without sorting or a temporary vector.
-        // Only phase transitions change world-owned health and events.
+        self.policy_barge_transitions.clear();
         for (&ship_id, runtime) in &mut self.policy_ship_runtime {
             let Some(PolicyShipSpecial::Barge(barge)) =
                 runtime.special.as_mut() else { continue };
@@ -834,6 +837,12 @@ impl CombatWorld {
                     motion.movement_direction = barge.heading;
                     motion.cannot_change_movement_orders = true;
                     self.events.push(CombatEvent::BargeChargeActivated { ship_id });
+                }
+                if barge.pending_rendered_transitions & RENDERED_BARGE_STOP != 0 {
+                    self.policy_barge_transitions.push((ship_id, 3));
+                }
+                if barge.pending_rendered_transitions & RENDERED_BARGE_FINISH != 0 {
+                    self.policy_barge_transitions.push((ship_id, 4));
                 }
                 continue;
             }
@@ -853,8 +862,8 @@ impl CombatWorld {
                     self.events.push(CombatEvent::BargeChargeActivated { ship_id });
                 }
                 2 if barge.elapsed >= CHARGING => {
-                    // Deferred until outside this mutable policy iteration.
                     barge.phase = 4;
+                    self.policy_barge_transitions.push((ship_id, 4));
                 }
                 3 if barge.elapsed >= COOLDOWN => {
                     barge.phase = 0;
@@ -866,47 +875,48 @@ impl CombatWorld {
                 _ => {}
             }
         }
-        // Collecting one ended ID at a time avoids a per-frame heap
-        // allocation and preserves order for any lethal recoil events.
-        loop {
-            let ended = self.policy_ship_runtime.iter().find_map(|(&ship_id, runtime)|
-                if matches!(runtime.special, Some(PolicyShipSpecial::Barge(
-                    PolicyBargeCharge { phase: 4, .. }
-                ))) { Some(ship_id) } else { None }
-            );
-            let Some(ship_id) = ended else { break };
-            self.finish_policy_barge_charge(ship_id, false)?;
-        }
         if rendered_clock {
-            loop {
-                let stopping = self.policy_ship_runtime.iter().find_map(|(&ship_id, runtime)|
-                    if matches!(runtime.special, Some(PolicyShipSpecial::Barge(barge))
-                        if barge.pending_rendered_transitions & RENDERED_BARGE_STOP != 0)
-                    { Some(ship_id) } else { None }
-                );
-                let Some(ship_id) = stopping else { break };
-                if let Some(PolicyShipSpecial::Barge(barge)) = self.policy_ship_runtime
-                    .get_mut(&ship_id).and_then(|runtime| runtime.special.as_mut()) {
-                    barge.pending_rendered_transitions &= !RENDERED_BARGE_STOP;
+            // Preserve source ordering: every stop is applied before any
+            // cooldown completion, with each queue already in stable ID order.
+            for phase in [3, 4] {
+                for transition_index in 0..self.policy_barge_transitions.len() {
+                    let (ship_id, transition) =
+                        self.policy_barge_transitions[transition_index];
+                    if transition != phase { continue; }
+                    let pending = self.policy_ship_runtime.get(&ship_id)
+                        .and_then(|runtime| runtime.special)
+                        .and_then(|special| match special {
+                            PolicyShipSpecial::Barge(barge) =>
+                                Some(barge.pending_rendered_transitions),
+                            _ => None,
+                        }).unwrap_or(0);
+                    let bit = if phase == 3 {
+                        RENDERED_BARGE_STOP
+                    } else {
+                        RENDERED_BARGE_FINISH
+                    };
+                    if pending & bit == 0 { continue; }
+                    if let Some(PolicyShipSpecial::Barge(barge)) = self.policy_ship_runtime
+                        .get_mut(&ship_id).and_then(|runtime| runtime.special.as_mut()) {
+                        barge.pending_rendered_transitions &= !bit;
+                    }
+                    if phase == 3 {
+                        self.finish_policy_barge_charge(ship_id, true)?;
+                    } else {
+                        let index = self.ship_by_id[&ship_id];
+                        let motion = &mut self.physics.ships_mut()[index].motion;
+                        motion.current_speed = motion.base_speed;
+                        motion.cannot_change_movement_orders = false;
+                        motion.stop_moving();
+                    }
                 }
-                self.finish_policy_barge_charge(ship_id, true)?;
             }
-            loop {
-                let finishing = self.policy_ship_runtime.iter().find_map(|(&ship_id, runtime)|
-                    if matches!(runtime.special, Some(PolicyShipSpecial::Barge(barge))
-                        if barge.pending_rendered_transitions & RENDERED_BARGE_FINISH != 0)
-                    { Some(ship_id) } else { None }
-                );
-                let Some(ship_id) = finishing else { break };
-                if let Some(PolicyShipSpecial::Barge(barge)) = self.policy_ship_runtime
-                    .get_mut(&ship_id).and_then(|runtime| runtime.special.as_mut()) {
-                    barge.pending_rendered_transitions &= !RENDERED_BARGE_FINISH;
+        } else {
+            for transition_index in 0..self.policy_barge_transitions.len() {
+                let (ship_id, phase) = self.policy_barge_transitions[transition_index];
+                if phase == 4 {
+                    self.finish_policy_barge_charge(ship_id, false)?;
                 }
-                let index = self.ship_by_id[&ship_id];
-                let motion = &mut self.physics.ships_mut()[index].motion;
-                motion.current_speed = motion.base_speed;
-                motion.cannot_change_movement_orders = false;
-                motion.stop_moving();
             }
         }
         Ok(())
