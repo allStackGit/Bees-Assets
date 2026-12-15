@@ -1076,7 +1076,10 @@ class NativePocaSegmentedField:
         if len(self._fields) == 1:
             if destination is not None:
                 if self._fields[0].dtype == destination.dtype:
-                    np.take(self._fields[0], source_indices, axis=0, out=destination)
+                    # Indices were normalized and bounds-checked above.
+                    # NumPy buffers `out` in its default "raise" mode.
+                    np.take(self._fields[0], source_indices, axis=0,
+                            out=destination, mode="clip")
                 else:
                     destination[:] = self._fields[0][source_indices]
                 return destination
