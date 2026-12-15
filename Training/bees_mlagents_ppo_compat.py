@@ -1563,7 +1563,10 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True,
                 and all(key in part[1] for part in chunks)):
             return _poca_join_staged_column(chunks,key)
         return None
-    advantages = staged(BufferKey.ADVANTAGES)
+    advantages = (batch.target_column(BufferKey.ADVANTAGES)
+                  if isinstance(batch, _PocaPreparedUpdateBuffer) else None)
+    if advantages is None:
+        advantages = staged(BufferKey.ADVANTAGES)
     if advantages is None:
         advantages = np.asarray(batch[BufferKey.ADVANTAGES].get_batch(),dtype=np.float32)
     if advantages.size == 0:
@@ -3561,10 +3564,16 @@ class _PocaPreparedUpdateBuffer:
     vendor fallback. Reconstruct optimizer fields from the same numerical
     data only if the cached consumer cannot accept the frozen update.
     """
-    def __init__(self, keys, *, defer_registration=False):
+    def __init__(self, keys, *, defer_registration=False, target_capacity=0):
         from bees_poca_compact_observations import PreparedObservationChunks
 
         self._keys = set(keys)
+        # The four finalized optimizer columns are small, but their
+        # trajectory-fragmented representation is expensive to rejoin.
+        # Allocate only for the admitted buffer, not speculative lookahead.
+        self._target_capacity = int(target_capacity)
+        self._target_storage = None
+        self._target_rows = 0
         self._records = []
         self._stock = None
         self.num_experiences = 0
@@ -3619,9 +3628,77 @@ class _PocaPreparedUpdateBuffer:
                     and not isinstance(grouped.get(key), _PocaIndexedGroupChunk)}
         return part, action, residual
 
-    def retain(self, records):
+    def retain(self, records, *, finalized_targets=None):
+        rows = sum(record[1][0] for record in records)
+        self._retain_targets(records, rows, finalized_targets)
         self._records.extend(records)
-        self.num_experiences += sum(record[1][0] for record in records)
+        self.num_experiences += rows
+
+    @staticmethod
+    def _optimizer_target_keys():
+        from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
+
+        return (BufferKey.ADVANTAGES,
+                RewardSignalUtil.returns_key("extrinsic"),
+                RewardSignalUtil.value_estimates_key("extrinsic"),
+                RewardSignalUtil.baseline_estimates_key("extrinsic"))
+
+    def _retain_targets(self, records, rows, finalized_targets):
+        """Write targets once in admitted FIFO order, before freezing the update."""
+        import numpy as np
+
+        if not self._target_capacity or self._target_rows != self.num_experiences:
+            return
+        keys = self._optimizer_target_keys()
+        before = self.num_experiences
+        end = before + rows
+        try:
+            if self._target_storage is None or end > self._target_storage.shape[1]:
+                old = self._target_storage
+                capacity = max(end, self._target_capacity,
+                               0 if old is None else 2 * old.shape[1])
+                self._target_storage = np.empty((len(keys), capacity), dtype=np.float32)
+                if old is not None:
+                    self._target_storage[:, :before] = old[:, :before]
+            if finalized_targets is not None:
+                # Cohort completion already produced contiguous arrays.
+                # Never split and rejoin them to build the PPO cache.
+                for index, key in enumerate(keys):
+                    column = finalized_targets[key]
+                    if column.shape != (rows,) or column.dtype != np.float32:
+                        raise ValueError("Unexpected native PPO target column layout")
+                    self._target_storage[index, before:end] = column
+            else:
+                # Boundary trajectories use exactly the same admitted rows.
+                cursor = before
+                for _, (count, fixed, _), _ in records:
+                    for index, key in enumerate(keys):
+                        offset = cursor
+                        for column in _poca_column_parts(fixed[key]):
+                            if column.ndim != 1 or column.dtype != np.float32:
+                                raise ValueError("Unexpected native PPO target column layout")
+                            stop = offset + len(column)
+                            if stop > cursor + count:
+                                raise ValueError("Unexpected native PPO target row count")
+                            self._target_storage[index, offset:stop] = column
+                            offset = stop
+                        if offset != cursor + count:
+                            raise ValueError("Unexpected native PPO target row count")
+                    cursor += count
+            self._target_rows = end
+        except (KeyError, ValueError, MemoryError):
+            # The retained records remain the exact compatibility source.
+            self._target_storage = None
+            self._target_rows = -1
+
+    def target_column(self, key):
+        if (self._stock is not None or self._target_storage is None
+                or self._target_rows != self.num_experiences):
+            return None
+        keys = self._optimizer_target_keys()
+        if key not in keys:
+            return None
+        return self._target_storage[keys.index(key), :self._target_rows]
 
     def materialize(self):
         """Build the stock representation only at a compatibility boundary."""
@@ -3679,10 +3756,13 @@ class _PocaPreparedUpdateBuffer:
         # no future stock reader. Release fallback-only fields immediately.
         self._records.clear()
         self._stock = None
+        self._target_storage = None
+        self._target_rows = -1
 
     def reset_agent(self):
         self.release_sources()
         self.num_experiences = 0
+        self._target_rows = 0
         self._bees_action_chunks = None
         self._bees_observation_chunks = None
         self._bees_observation_suffix = None
@@ -3695,7 +3775,8 @@ def _new_poca_prepared_buffer(trainer, keys):
     # Only defer registration when the matching lookahead can replace it.
     # Non-lookahead updates keep the original incremental memory behavior.
     return _PocaPreparedUpdateBuffer(keys,
-        defer_registration=bool(plan and plan[0] is not None))
+        defer_registration=bool(plan and plan[0] is not None),
+        target_capacity=int(trainer.hyperparameters.buffer_size) + 1)
 
 
 def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
@@ -3849,7 +3930,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     trainer._increment_step(rows, behavior)
 
     if records is not None:
-        target.retain(records)
+        target.retain(records, finalized_targets=columns)
     else:
         for key in excluded:
             target.pop(key, None)
@@ -5546,6 +5627,11 @@ def _prepare_poca_action_chunk(buffer):
 def _poca_update_field_tensor(buffer, chunks, size, key, dtype):
     from mlagents.torch_utils import torch
     import numpy as np
+
+    if isinstance(buffer, _PocaPreparedUpdateBuffer) and dtype == torch.float32:
+        column = buffer.target_column(key)
+        if column is not None:
+            return torch.from_numpy(column)
 
     if chunks and all(key in part[1] for part in chunks):
         numpy_dtype = {torch.float32:np.float32,torch.long:np.int64,
@@ -13992,7 +14078,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     self.update_buffer = stock
                 update_buffer = stock
             else:
-                update_buffer.release_sources()
+                with learner_stage("ppo.cache.release_sources"):
+                    update_buffer.release_sources()
         if tensor_cache is None:
             from mlagents.trainers.buffer import BufferKey
             # The legacy optimizer expects actual vendor ndarray fields.
