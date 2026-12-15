@@ -107,7 +107,7 @@ class NativePocaActionLogProbs:
         return torch.cat(values, dim=1)
 
 
-def native_poca_action_from_buffer(buffer):
+def native_poca_action_from_buffer(buffer, *, device=None):
     """Convert one native focal action row set to the shared network contract."""
     import numpy as np
     import torch
@@ -119,12 +119,12 @@ def native_poca_action_from_buffer(buffer):
     if FieldKey.CONTINUOUS_ACTION in buffer:
         continuous = torch.as_tensor(
             np.asanyarray(buffer[FieldKey.CONTINUOUS_ACTION]),
-            dtype=torch.float32,
+            dtype=torch.float32, device=device,
         )
     if FieldKey.DISCRETE_ACTION in buffer:
         discrete_tensor = torch.as_tensor(
             np.asanyarray(buffer[FieldKey.DISCRETE_ACTION]),
-            dtype=torch.long,
+            dtype=torch.long, device=device,
         )
         discrete = [
             discrete_tensor[..., index]
@@ -133,7 +133,42 @@ def native_poca_action_from_buffer(buffer):
     return NativePocaAction(continuous, discrete)
 
 
-def native_poca_group_actions_from_buffer(buffer):
+def _native_poca_position_tensors(positions, *, dtype, device):
+    """Transfer padded positions in bounded batches to avoid per-position copies."""
+    import numpy as np
+    import torch
+
+    if device is None or torch.device(device).type == "cpu":
+        return [torch.as_tensor(np.asanyarray(rows), dtype=dtype, device=device)
+                for rows in positions]
+    tensors = []
+    pending = []
+    pending_bytes = 0
+    limit = 8 << 20
+
+    def flush():
+        nonlocal pending, pending_bytes
+        if pending:
+            packed = np.stack(pending, axis=0)
+            tensors.extend(torch.as_tensor(packed, dtype=dtype, device=device).unbind(0))
+            pending, pending_bytes = [], 0
+
+    for rows in positions:
+        array = np.asanyarray(rows)
+        if pending and (array.shape != pending[0].shape or
+                        array.dtype != pending[0].dtype or
+                        pending_bytes + array.nbytes > limit):
+            flush()
+        if array.nbytes >= limit:
+            tensors.append(torch.as_tensor(array, dtype=dtype, device=device))
+        else:
+            pending.append(array)
+            pending_bytes += array.nbytes
+    flush()
+    return tensors
+
+
+def native_poca_group_actions_from_buffer(buffer, *, device=None):
     """Convert ragged native group actions with framework-equivalent padding."""
     from itertools import zip_longest
 
@@ -145,17 +180,15 @@ def native_poca_group_actions_from_buffer(buffer):
     continuous = []
     discrete = []
     if FieldKey.GROUP_CONTINUOUS_ACTION in buffer:
-        continuous = [
-            torch.as_tensor(np.asanyarray(rows), dtype=torch.float32)
-            for rows in buffer[FieldKey.GROUP_CONTINUOUS_ACTION].padded_to_batch()
-        ]
+        continuous = _native_poca_position_tensors(
+            buffer[FieldKey.GROUP_CONTINUOUS_ACTION].padded_to_batch(),
+            dtype=torch.float32, device=device,
+        )
     if FieldKey.GROUP_DISCRETE_ACTION in buffer:
-        discrete = [
-            torch.as_tensor(np.asanyarray(rows), dtype=torch.long)
-            for rows in buffer[FieldKey.GROUP_DISCRETE_ACTION].padded_to_batch(
-                dtype=np.int64,
-            )
-        ]
+        discrete = _native_poca_position_tensors(
+            buffer[FieldKey.GROUP_DISCRETE_ACTION].padded_to_batch(dtype=np.int64),
+            dtype=torch.long, device=device,
+        )
     actions = []
     for cont, disc in zip_longest(continuous, discrete):
         if disc is not None:
@@ -164,7 +197,7 @@ def native_poca_group_actions_from_buffer(buffer):
     return actions
 
 
-def native_poca_log_probs_from_buffer(buffer):
+def native_poca_log_probs_from_buffer(buffer, *, device=None):
     """Convert native behavior log-probability fields for PPO."""
     import numpy as np
     import torch
@@ -176,12 +209,12 @@ def native_poca_log_probs_from_buffer(buffer):
     if FieldKey.CONTINUOUS_LOG_PROBS in buffer:
         continuous = torch.as_tensor(
             np.asanyarray(buffer[FieldKey.CONTINUOUS_LOG_PROBS]),
-            dtype=torch.float32,
+            dtype=torch.float32, device=device,
         )
     if FieldKey.DISCRETE_LOG_PROBS in buffer:
         discrete_tensor = torch.as_tensor(
             np.asanyarray(buffer[FieldKey.DISCRETE_LOG_PROBS]),
-            dtype=torch.float32,
+            dtype=torch.float32, device=device,
         )
         if discrete_tensor.shape[1] > 0:
             discrete = [

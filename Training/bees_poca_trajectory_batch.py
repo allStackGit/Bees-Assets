@@ -256,7 +256,9 @@ def _evaluate_poca_trajectory_batch(
                 native_poca_group_actions_from_buffer,
             )
 
-            groupmate_actions = native_poca_group_actions_from_buffer(merged)
+            groupmate_actions = native_poca_group_actions_from_buffer(
+                merged, device=current_obs[0].device,
+            )
             current_valid_rows = (
                 _poca_groupmate_valid_row_indices(current_counts)
             )

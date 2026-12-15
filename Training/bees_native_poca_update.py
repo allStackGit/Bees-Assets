@@ -1178,7 +1178,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
                 native_poca_action_from_buffer,
             )
 
-            actions = native_poca_action_from_buffer(batch)
+            actions = native_poca_action_from_buffer(batch, device=tensor_device)
         else:
             from mlagents.trainers.torch_entities.agent_action import AgentAction
 
@@ -1194,7 +1194,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
                 native_poca_group_actions_from_buffer,
             )
 
-            groupmate_actions = native_poca_group_actions_from_buffer(batch)
+            groupmate_actions = native_poca_group_actions_from_buffer(batch, device=tensor_device)
         else:
             from mlagents.trainers.torch_entities.agent_action import AgentAction
 
@@ -1247,7 +1247,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
                 native_poca_log_probs_from_buffer,
             )
 
-            old_log_probs = native_poca_log_probs_from_buffer(batch).flatten()
+            old_log_probs = native_poca_log_probs_from_buffer(batch, device=tensor_device).flatten()
         else:
             from mlagents.trainers.torch_entities.action_log_probs import (
                 ActionLogProbs,
