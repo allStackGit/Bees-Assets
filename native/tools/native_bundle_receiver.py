@@ -20,13 +20,14 @@ import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import tempfile
 import tarfile
 import threading
 import time
 from urllib.parse import urlsplit
 
-from native_training_artifacts import file_sha256, sync_directory, publish_new_file
+from native_training_artifacts import sync_directory, publish_new_file
 from transfer_policy_bundle import import_bundle_archive, completed_uploaded_bundle, BUNDLE_NAME
 
 CHUNK = 1024 * 1024
@@ -87,23 +88,54 @@ def bundle_connection_class(parts):
 
 
 def upload_bundle_archive(path, collector_id, base_url, token=None, archive_sha256=None):
+    """Upload from one pinned regular-file handle across all attempts."""
+    source = Path(path).absolute()
+    metadata = source.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("collector archive must be a regular file, not a symlink")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+             getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(os.open(source, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(metadata, opened):
+            raise ValueError("collector archive changed while opening")
+        size = opened.st_size
+        if not 0 < size <= MAX_ARCHIVE_BYTES:
+            raise ValueError("native rollout archive exceeds streaming transfer limit")
+
+        def unchanged():
+            current = os.fstat(stream.fileno())
+            if (current.st_size != size or current.st_mtime_ns != opened.st_mtime_ns or
+                    current.st_ctime_ns != opened.st_ctime_ns):
+                raise ValueError("collector archive changed during transfer")
+
+        if archive_sha256 is None:
+            digest = hashlib.sha256()
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(CHUNK, remaining))
+                if not chunk:
+                    raise ValueError("collector archive was truncated while hashing")
+                digest.update(chunk)
+                remaining -= len(chunk)
+            archive_sha256 = digest.hexdigest()
+            unchanged()
+        result = _upload_bundle_archive(
+            stream, size, archive_sha256, collector_id, base_url, token, unchanged,
+        )
+        unchanged()
+        return result
+
+
+def _upload_bundle_archive(stream, size, sha256, collector_id, base_url, token, unchanged):
     """Stream a verified portable archive with bounded recoverable retries.
 
     The collector keeps its already-completed local artifact. If a transport
     dies, query the receiver's durable receipt before another POST; never
     replay collection or accept a different bundle under the same identity.
     """
-    original = Path(path).absolute()
-    if original.is_symlink():
-        raise ValueError("collector archive cannot be a symlink")
-    archive = original.resolve(strict=True)
-    if not archive.is_file():
-        raise ValueError("collector archive must be a regular file")
     if not BUNDLE_NAME.fullmatch(collector_id):
         raise ValueError("invalid collector identity")
-    size = archive.stat().st_size
-    if not 0 < size <= MAX_ARCHIVE_BYTES:
-        raise ValueError("native rollout archive exceeds streaming transfer limit")
     parts = urlsplit(base_url)
     if parts.scheme not in ("http", "https") or not parts.hostname or (
             parts.username is not None or parts.password is not None or
@@ -113,8 +145,7 @@ def upload_bundle_archive(path, collector_id, base_url, token=None, archive_sha2
     endpoint = parts.path.rstrip("/") + "/v1/bundles/" + collector_id
     connection_class = bundle_connection_class(parts)
     started = time.perf_counter()
-    sha256 = archive_sha256 or file_sha256(archive)
-    if not DIGEST_RE.fullmatch(sha256):
+    if not isinstance(sha256, str) or not DIGEST_RE.fullmatch(sha256):
         raise ValueError("invalid collector archive checksum")
 
     def published_receipt():
@@ -209,13 +240,16 @@ def upload_bundle_archive(path, collector_id, base_url, token=None, archive_sha2
             connection.putheader("X-Archive-Bytes", str(size))
             connection.putheader("X-Resume-Offset", str(offset))
             connection.endheaders()
-            with archive.open("rb") as stream:
-                stream.seek(offset)
-                while True:
-                    chunk = stream.read(CHUNK)
-                    if not chunk:
-                        break
-                    connection.send(chunk)
+            unchanged()
+            stream.seek(offset)
+            remaining = size - offset
+            while remaining:
+                chunk = stream.read(min(CHUNK, remaining))
+                if not chunk:
+                    raise ValueError("collector archive was truncated during transfer")
+                connection.send(chunk)
+                remaining -= len(chunk)
+            unchanged()
             response = connection.getresponse()
             # The bounded receiver can reject a connection before entering
             # its HTTP handler, so a 503 may have an empty body.
