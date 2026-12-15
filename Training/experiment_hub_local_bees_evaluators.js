@@ -128,7 +128,8 @@ function frozenJob(o,target,job) {
         throw Error('Independent Bees evaluator dispatch identity differs.');
     const root=directory(path.join(o.artifacts,job.id));
     const input=path.join(root,'job.json');
-    const frozen=readJson(input,65536);
+    // Match the frozen job's 4 MiB producer and native runtime reader limit.
+    const frozen=readJson(input,4*1024*1024);
     if(frozen.evaluation_schedule?.external!==true)return null;
     if(![2,3].includes(frozen.schema_version)||frozen.job_id!==job.id||frozen.output_root!==root||
         frozen.runtime_version!==job.frozen_parameters?.runtime_version||
