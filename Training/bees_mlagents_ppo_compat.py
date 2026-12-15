@@ -6827,7 +6827,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
         return None
     size = buffer.num_experiences
     contiguous_targets = (isinstance(buffer, _PocaPreparedUpdateBuffer)
-                          and buffer.target_column(BufferKey.ADVANTAGES) is not None
+                          and buffer._stock is None
+                          and buffer._target_storage is not None
+                          and buffer._target_rows == size
                           and set(optimizer.reward_signals) == {"extrinsic"})
     chunks = None if contiguous_targets else getattr(buffer,"_bees_action_chunks",None)
     if chunks is not None and sum(part[0] for part in chunks)!=size:
@@ -6841,19 +6843,31 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
         return _poca_update_field_tensor(buffer,chunks,size,key,torch.float32)
 
     with learner_stage("ppo.cache.returns_and_values"):
-        cache.update({
-            "advantages": (field(BufferKey.ADVANTAGES) if normalized_advantages is None
-                           else _poca_cpu_tensor(normalized_advantages,torch.float32)),
-            "returns": {name:field(RewardSignalUtil.returns_key(name))
-                        for name in optimizer.reward_signals},
-            "old_values": {name:field(RewardSignalUtil.value_estimates_key(name))
-                           for name in optimizer.reward_signals},
-            "old_baselines": {name:field(RewardSignalUtil.baseline_estimates_key(name))
-                              for name in optimizer.reward_signals},
-            "_critic_value_spans": spans,
-        })
         if contiguous_targets:
+            # Targets already occupy the final admitted pinned allocation.
+            # Keep PyTorch views of that allocation rather than creating
+            # four new NumPy-to-Torch descriptors at PPO freeze.
+            targets = buffer._target_tensor[:, :size]
+            cache.update({
+                "advantages": targets[0],
+                "returns": {"extrinsic": targets[1]},
+                "old_values": {"extrinsic": targets[2]},
+                "old_baselines": {"extrinsic": targets[3]},
+                "_critic_value_spans": None,
+            })
             buffer.finalize_scalar_pack(cache,normalized_advantages)
+        else:
+            cache.update({
+                "advantages": (field(BufferKey.ADVANTAGES) if normalized_advantages is None
+                               else _poca_cpu_tensor(normalized_advantages,torch.float32)),
+                "returns": {name:field(RewardSignalUtil.returns_key(name))
+                            for name in optimizer.reward_signals},
+                "old_values": {name:field(RewardSignalUtil.value_estimates_key(name))
+                               for name in optimizer.reward_signals},
+                "old_baselines": {name:field(RewardSignalUtil.baseline_estimates_key(name))
+                                  for name in optimizer.reward_signals},
+                "_critic_value_spans": spans,
+            })
     with learner_stage("ppo.cache.retire_chunks"):
         buffer._bees_action_chunks = None
         buffer._bees_device_value_spans = None
