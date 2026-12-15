@@ -8,12 +8,14 @@ is transport, not a second collector, training protocol or job scheduler.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import tarfile
 import time
 from tempfile import TemporaryDirectory, NamedTemporaryFile
@@ -32,6 +34,28 @@ BUNDLE_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
 MAX_RECEIPT_BYTES = MAX_BUNDLE_RECEIPT_BYTES
 CHUNK = 1024 * 1024
 UPLOAD_RECEIPT = ".native-upload-receipt.json"
+
+
+@contextmanager
+def stable_bundle_file(path):
+    """Pin a regular bundle file for the entire streaming operation."""
+    path = Path(path)
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError(f"bundle file is not a regular file: {path}")
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+             getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(original, opened):
+            raise ValueError(f"bundle file changed before opening: {path}")
+        yield stream, opened
+        final = os.fstat(stream.fileno())
+        current = path.lstat()
+        if (not os.path.samestat(opened, current) or
+                (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) !=
+                (final.st_size, final.st_mtime_ns, final.st_ctime_ns)):
+            raise ValueError(f"bundle file changed while reading: {path}")
 
 
 def checked_order(path, collector_id):
@@ -178,8 +202,8 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
                     if (source.is_symlink() or not source.is_file() or
                             not source.resolve(strict=True).is_relative_to(bundle_root)):
                         raise ValueError(f"collector artifact escaped its bundle: {name}")
-                    size = source.stat().st_size
-                    with source.open("rb") as stream:
+                    with stable_bundle_file(source) as (stream, metadata):
+                        size = metadata.st_size
                         reader = DigestReader(stream)
                         archive.addfile(archive_info(name, size), reader)
                         if reader.bytes_read != size or reader.digest.hexdigest() != expected:
@@ -221,40 +245,50 @@ def verified_existing_bundle_archive(receipt_path, job, orders, archive_path):
     expected = artifact_paths(load_unique_json(raw))
     seen = set()
     capture_bytes = 0
-    with tarfile.open(archive, mode="r|") as stream:
-        for index, member in enumerate(stream):
-            if not member.isfile():
-                raise ValueError("existing native archive contains a non-file entry")
-            reader = stream.extractfile(member)
-            if reader is None:
-                raise ValueError("existing native archive has a missing file stream")
-            if index == 0:
-                if (member.name != "rollout-bundle.json" or
-                        member.size != len(raw) or
-                        reader.read(MAX_RECEIPT_BYTES + 1) != raw):
-                    raise ValueError("existing native archive has a different rollout receipt")
-                continue
-            name = member.name
-            if name not in expected or name in seen:
-                raise ValueError("existing native archive has an unexpected or duplicate artifact")
-            digest = hashlib.sha256()
-            length = 0
-            while True:
-                block = reader.read(CHUNK)
-                if not block:
-                    break
-                digest.update(block)
-                length += len(block)
-            if length != member.size or digest.hexdigest() != expected[name]:
-                raise ValueError(f"existing native archive changed captured artifact: {name}")
-            seen.add(name)
-            capture_bytes += length
+    with stable_bundle_file(archive) as (archive_stream, archive_metadata):
+        with tarfile.open(fileobj=archive_stream, mode="r|") as stream:
+            for index, member in enumerate(stream):
+                if not member.isfile():
+                    raise ValueError("existing native archive contains a non-file entry")
+                reader = stream.extractfile(member)
+                if reader is None:
+                    raise ValueError("existing native archive has a missing file stream")
+                if index == 0:
+                    if (member.name != "rollout-bundle.json" or
+                            member.size != len(raw) or
+                            reader.read(MAX_RECEIPT_BYTES + 1) != raw):
+                        raise ValueError("existing native archive has a different rollout receipt")
+                    continue
+                name = member.name
+                if name not in expected or name in seen:
+                    raise ValueError("existing native archive has an unexpected or duplicate artifact")
+                digest = hashlib.sha256()
+                length = 0
+                while True:
+                    block = reader.read(CHUNK)
+                    if not block:
+                        break
+                    digest.update(block)
+                    length += len(block)
+                if length != member.size or digest.hexdigest() != expected[name]:
+                    raise ValueError(f"existing native archive changed captured artifact: {name}")
+                seen.add(name)
+                capture_bytes += length
+        archive_stream.seek(0)
+        archive_digest = hashlib.sha256()
+        remaining = archive_metadata.st_size
+        while remaining:
+            chunk = archive_stream.read(min(CHUNK, remaining))
+            if not chunk:
+                raise ValueError("existing native archive was truncated")
+            archive_digest.update(chunk)
+            remaining -= len(chunk)
     if seen != set(expected):
         raise ValueError("existing native archive is missing captured artifacts")
     return {
         "archive": str(archive),
-        "archive_sha256": file_sha256(archive),
-        "archive_bytes": archive.stat().st_size,
+        "archive_sha256": archive_digest.hexdigest(),
+        "archive_bytes": archive_metadata.st_size,
         "capture_files": len(seen),
         "capture_bytes": capture_bytes,
         "recovered_archive": True,
@@ -286,7 +320,8 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
         expected = None
         received = set()
         transferred = 0
-        with tarfile.open(archive_path, mode="r|") as archive:
+        with stable_bundle_file(archive_path) as (archive_stream, _), \
+                tarfile.open(fileobj=archive_stream, mode="r|") as archive:
             for item in archive:
                 if not item.isfile():
                     raise ValueError("transfer archive contains a non-file member")
