@@ -2366,7 +2366,7 @@ def main(argv=None):
                     partitions=partitions, pins=input_pins,
                 )
             )
-        if args.learner_nodes > 1:
+        if learner_workers > 1:
             # Compare the issued input identities before allocating the model
             # or decoding captures. The later ingestion check still verifies
             # the actual bytes, including unpinned direct inputs.
@@ -2388,11 +2388,11 @@ def main(argv=None):
             preflight_sha = hashlib.sha256(json.dumps(
                 preflight, sort_keys=True, separators=(",", ":"),
             ).encode("utf-8")).hexdigest()
-    if args.learner_nodes > 1:
+    if learner_workers > 1:
         preflight_reports = [None] * learner_workers
         torch.distributed.all_gather_object(preflight_reports, preflight_sha)
         if len(set(preflight_reports)) != 1:
-            raise ValueError("native learner machines disagree on issued inputs")
+            raise ValueError("native learner ranks disagree on issued inputs")
     # Trainer workspaces are machine-local, including on non-publishing
     # nodes. Only global rank zero owns the durable checkpoint/manifest.
     with native_distributed_stage(torch, learner_workers, "output preparation"):
@@ -2617,7 +2617,7 @@ def main(argv=None):
     with native_distributed_stage(torch, learner_workers, "input identity preparation"):
         numerical_environment = native_learner_numerical_environment(torch, device)
         global_input_sha = None
-        if args.learner_nodes > 1:
+        if learner_workers > 1:
             # Across machines paths and local filesystem metadata differ. Agree
             # on exact source bytes rather than merely equal step counts before
             # any gradient reduction or Adam update. The scan is one-time per
@@ -2646,8 +2646,9 @@ def main(argv=None):
         sources = [None] * learner_workers
         torch.distributed.all_gather_object(sources, own_source_sha)
         if len(set(sources)) != 1:
-            raise ValueError("native learner machines disagree on pinned gameplay or trainer inputs")
-        global_input_sha = own_source_sha
+            raise ValueError("native learner ranks disagree on pinned gameplay or trainer inputs")
+        if args.learner_nodes > 1:
+            global_input_sha = own_source_sha
     if learner_workers > 1:
         # Exactly equal offline source experience is required by the
         # disjoint-global-minibatch sampler. An accidentally different
