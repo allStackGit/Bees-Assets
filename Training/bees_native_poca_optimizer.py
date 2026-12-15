@@ -573,6 +573,49 @@ def validate_native_poca_trajectory_estimates(
             )
 
 
+def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
+    """Reject malformed Bees reward rows before return and episode accounting."""
+    import numpy as np
+
+    from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+    for field_key, label in (
+        (FieldKey.ENVIRONMENT_REWARDS, "individual rewards"),
+        (FieldKey.GROUP_REWARD, "group rewards"),
+    ):
+        try:
+            field = buffer[field_key]
+            rows = np.asarray(field, dtype=np.float32)
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                f"native POCA {label} are missing or not numeric"
+            ) from error
+        if len(field) != trajectory_length or rows.shape != (trajectory_length,):
+            raise ValueError(
+                f"native POCA {label} do not match trajectory length"
+            )
+        if not np.isfinite(rows).all():
+            raise ValueError(f"native POCA {label} contain non-finite values")
+
+    try:
+        groupmate_rewards = buffer[FieldKey.GROUPMATE_REWARDS]
+    except KeyError as error:
+        raise ValueError("native POCA groupmate rewards are missing") from error
+    if len(groupmate_rewards) != trajectory_length:
+        raise ValueError(
+            "native POCA groupmate rewards do not match trajectory length"
+        )
+    for row in groupmate_rewards:
+        try:
+            values = np.asarray(row, dtype=np.float32)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("native POCA groupmate rewards are not numeric") from error
+        if values.ndim != 1 or not np.isfinite(values).all():
+            raise ValueError(
+                "native POCA groupmate rewards must be finite scalar rows"
+            )
+
+
 def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next):
     """Apply the preserved POCA lambda-return recurrence to one signal."""
     import numpy as np
@@ -619,6 +662,7 @@ def native_poca_complete_trajectory(
 
     if not isinstance(buffer, NativePocaBuffer):
         raise TypeError("native POCA completion requires a NativePocaBuffer")
+    validate_native_poca_trajectory_rewards(buffer, buffer.num_experiences)
     agent_id = trajectory.agent_id
     reward_signals = getattr(trainer, "reward_signals", None)
     if reward_signals is None:
