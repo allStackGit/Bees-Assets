@@ -10778,7 +10778,8 @@ def _poca_dual_device_forward(
                         quantum = _poca_graph_entity_quantum(focal[0].shape[0])
                         if focal[0].shape[0]>=2048:
                             quantum *= 2
-                        graph_dedup = _poca_graph_bucket_dedup(dedup, quantum,defer_device=device)
+                        graph_dedup = _poca_graph_bucket_dedup(
+                            dedup,quantum,defer_device=device,group_plan=graph_plan)
                         graph_actions = (None if graph_dedup is not None
                                          and graph_dedup.get("trajectory_action_tensors") is not None
                                          else args[4])
@@ -12140,7 +12141,71 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None, defer_devi
     return {"full": scope}
 
 
-def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None):
+def _poca_graph_bucket_reuse(dedup, quantum, group_plan):
+    """Retain exact team/pair reuse as replay-owned tensor indices.
+
+    Repeat a real representative in unused capacity; no logical row
+    references it. Use coarse buckets and keep only substantial savings
+    after padding. No model state or differentiable tensors are copied.
+    """
+    import numpy as np
+    from mlagents.torch_utils import torch
+
+    batch = dedup["current_inverse"].numel()
+    result = {}
+
+    def bucket(count, total):
+        # At most two profitable layouts per already admitted graph shape.
+        # Derive capacity from static batch/group buckets, never the exact
+        # number of representatives in this particular shuffled batch.
+        for fraction in (2,3):
+            capacity = min(total, ((total*fraction+4*quantum-1)//(4*quantum))*quantum)
+            if count<=capacity:
+                return capacity
+        return total
+
+    def repeat_rows(values, capacity):
+        padded = np.empty((capacity,*values.shape[1:]),dtype=np.int64)
+        padded[:len(values)] = values
+        padded[len(values):] = values[0]
+        return torch.from_numpy(padded)
+
+    teams = dedup.get("team_rows")
+    if teams is not None:
+        representatives,inverse,members = teams
+        capacity = bucket(len(representatives),batch)
+        if len(representatives) and capacity*4<=batch*3:
+            result["graph_team_rows"] = {
+                "selected":repeat_rows(representatives,capacity),
+                "inverse":torch.from_numpy(inverse),
+                "members":repeat_rows(members+1,capacity),
+            }
+
+    pairs = dedup.get("group_action_rows")
+    packed = dedup.get("trajectory_action_tensors")
+    if (pairs is not None and packed and len(packed)==2
+            and all(t is not None and t.ndim==3 for t in packed)):
+        source,observations,inverse,destinations = pairs
+        width = packed[0].shape[0]
+        if width and all(t is not None and t.ndim==3 and t.shape[:2]==(width,batch)
+                         for t in packed):
+            total = (sum(entry["bucket"] for entry in group_plan["positions"])
+                     if group_plan is not None else batch*width)
+            capacity = bucket(len(source),total)
+            if len(source) and capacity*4<=len(destinations)*3:
+                # Source is row-major; the original action table is
+                # position-major. Restore absent positions to exact zero.
+                restore = np.zeros(batch*width,dtype=np.int64)
+                restore[destinations] = inverse+1
+                result["graph_action_rows"] = {
+                    "actions":repeat_rows(source%width*batch+source//width,capacity),
+                    "observations":repeat_rows(observations,capacity),
+                    "restore":torch.from_numpy(restore),
+                }
+    return result
+
+
+def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None, group_plan=None):
     """Pad unique critic observations without adding any logical PPO rows."""
     from mlagents.torch_utils import torch
     if dedup is None:
@@ -12161,6 +12226,7 @@ def _poca_graph_bucket_dedup(dedup, quantum, *, defer_device=None):
     }
     if dedup.get("trajectory_action_tensors"):
         result["trajectory_action_tensors"] = dedup["trajectory_action_tensors"]
+    result.update(_poca_graph_bucket_reuse(dedup,quantum,group_plan))
     return result
 
 
@@ -12630,7 +12696,8 @@ def _poca_full_cuda_graph_update(
         "coefficients": _poca_graph_coefficients(current_obs[0], decay_eps, decay_bet),
         "group_plan": group_plan,
         "packed_plan": packed,
-        "dedup_plan": _poca_graph_bucket_dedup(dedup, quantum,defer_device=device),
+        "dedup_plan": _poca_place_graph_inputs(
+            _poca_graph_bucket_dedup(dedup,quantum,defer_device=device,group_plan=group_plan),device),
     }
     live_tensors = []
     signature = (
@@ -12809,17 +12876,17 @@ def _poca_full_cuda_graph_update(
             static["loss_masks"], static["coefficients"],
             static["dimension_mask"], static["sample_weights"],
         )
+        entropy_mean,entropy_stats = _poca_entropy_statistics(
+            entropy,static["loss_masks"],include_objective=True)
         loss = (
             policy_loss
             + 0.5 * (value_loss + 0.5 * baseline_loss)
-            - static["coefficients"][3]
-            * ModelUtils.masked_mean(entropy[:, 0], static["loss_masks"])
+            - static["coefficients"][3] * entropy_mean
         )
         if backward is None:
             loss.backward()
         else:
             backward(loss)
-        entropy_stats = _poca_entropy_statistics(entropy, static["loss_masks"])
         return policy_loss, value_loss, baseline_loss, *entropy_stats
 
     from bees_mlagents_structured_policy import (
@@ -13593,8 +13660,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # conditioned baseline is not. Apply the same admission contract
         # whether representatives are gathered before or after expansion.
         def reusable_team_rows(reference, width):
-            if (graph_plan is not None or dedup_plan is None or obs
-                    or valid_rows is None or len(obs_only)!=len(valid_rows)+1
+            if (dedup_plan is None or obs
+                    or len(obs_only)!=groupmate_count+1
                     or type(self) is not MultiAgentNetworkBody or self.use_lstm
                     or reference.device.type!="cuda" or reference.dtype!=torch.float32
                     or torch.onnx.is_in_onnx_export()):
@@ -13610,7 +13677,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     and attention.attention.embedding_size==reference.shape[-1]
                     and all(type(layer) is torch.nn.Linear and layer.bias is not None
                             for layer in (attention.fc_q,attention.fc_k,attention.fc_v))):
-                return dedup_plan.get("team_rows")
+                return dedup_plan.get("graph_team_rows" if graph_plan is not None else "team_rows")
             return None
 
         team_selection = None
@@ -13656,6 +13723,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if graph_plan is not None:
                 if mappings[0].numel() != batch_size:
                     return None
+                teams = reusable_team_rows(projected,len(member_rows))
+                if teams is not None:
+                    # Keep the representative team layout in graph-owned
+                    # tensors. Padding references a real team but receives
+                    # no loss gradient when the full batch is restored.
+                    padded = torch.cat((projected.new_zeros((1,projected.shape[-1])),projected),dim=0)
+                    members = teams["members"]
+                    team_selection = (teams,teams["selected"],teams["inverse"])
+                    return padded.index_select(0,members.reshape(-1)).reshape(
+                        members.shape[0],members.shape[1],projected.shape[-1])
                 outputs = [projected.index_select(0, mappings[0])]
                 for entry in graph_plan["positions"][:len(member_rows)-1]:
                     part = projected.index_select(0, entry["dedup_indices"]) * entry["mask"]
@@ -13716,13 +13793,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             obs_attn_mask = (shared_mask[:, len(obs_only):] if shared_mask is not None
                              else self._get_masks_from_nans(obs))
             pair_inverse = pair_destinations = None
+            graph_pairs = (dedup_plan.get("graph_action_rows")
+                           if graph_plan is not None and dedup_plan is not None
+                           and len(obs)==groupmate_count else None)
             pair_plan = (dedup_plan.get("group_action_rows")
                          if graph_plan is None and dedup_plan is not None
                          and len(obs)==len(valid_rows)
                          and tuple(self.action_spec.discrete_branches)==BEES_DISCRETE_BRANCHES
                          else None)
             unique = None
-            if pair_plan is not None:
+            if pair_plan is not None or graph_pairs is not None:
                 from mlagents.trainers.torch_entities.attention import EntityEmbedding
                 from mlagents.trainers.torch_entities.layers import LinearEncoder
                 encoder = self.obs_action_encoder
@@ -13749,7 +13829,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     and original[1].shape[-1]==len(BEES_DISCRETE_BRANCHES)):
                 direct_actions = original
             action_indices = None
-            if unique is not None:
+            graph_restore = None
+            if graph_pairs is not None and unique is not None and direct_actions is not None:
+                action_indices = graph_pairs["actions"]
+                member_indices = None
+                graph_restore = graph_pairs["restore"]
+                encoded_tensor = unique.index_select(0,graph_pairs["observations"]).unsqueeze(1)
+            elif pair_plan is not None and unique is not None:
                 import numpy as np
                 source,observations,inverse,destinations = pair_plan
                 if direct_actions is not None:
@@ -13824,7 +13910,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             self_attn_masks.append(obs_attn_mask)
             projected = project_members(self.obs_action_encoder,f_inp,
                                         None if pair_inverse is not None else member_indices,len(obs))
-            if pair_inverse is not None:
+            if graph_restore is not None:
+                # Every real pair is projected once. Restore each logical
+                # baseline member by gather, preserving summed gradients.
+                rows = projected.squeeze(1)
+                padded = torch.cat((rows.new_zeros((1,rows.shape[-1])),rows),dim=0)
+                projected = padded.index_select(0,graph_restore).reshape(
+                    batch_size,len(obs),rows.shape[-1])
+            elif pair_inverse is not None:
                 rows = projected.squeeze(1).index_select(0,pair_inverse)
                 projected = rows.new_zeros((batch_size*len(obs),rows.shape[-1])).index_copy(
                     0,pair_destinations,rows).reshape(batch_size,len(obs),rows.shape[-1])
@@ -13880,10 +13973,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         attention_batch_size = batch_size
         if team_selection is not None:
             team_rows,selected,team_inverse = team_selection
-            attention_batch_size = len(team_rows[0])
+            attention_batch_size = selected.numel()
         else:
             team_rows = reusable_team_rows(encoded_entity,encoded_entity.shape[1])
-            if team_rows is not None:
+            if graph_plan is not None and team_rows is not None:
+                selected,team_inverse = team_rows["selected"],team_rows["inverse"]
+                attention_batch_size = selected.numel()
+                encoded_entity = encoded_entity.index_select(0,selected)
+            elif team_rows is not None:
                 representatives,inverse,_ = team_rows
                 import numpy as np
                 index = transfer_tensor(torch.from_numpy(
@@ -13894,9 +13991,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 encoded_entity = encoded_entity.index_select(0,selected)
         if team_rows is not None:
             combined_mask = combined_mask.index_select(0,selected)
-            from bees_hub_live_metrics import record_critic_reuse
-            record_critic_reuse("team_value",batch_size-attention_batch_size,
-                                training=torch.is_grad_enabled())
+            if graph_plan is None:
+                from bees_hub_live_metrics import record_critic_reuse
+                record_critic_reuse("team_value",batch_size-attention_batch_size,
+                                    training=torch.is_grad_enabled())
 
         # The vendor ResidualSelfAttention computes Q/K/V for every padded group slot,
         # even though padded keys are forced to -1e6 and padded queries are discarded
