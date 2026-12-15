@@ -8,6 +8,7 @@ architecture is involved. The completion receipt is written last.
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -226,9 +227,11 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         source_scene_digests.append(physical_hashes[physical_path])
     source_scene_digest = file_sha256(source_scene)
     source_run_digest = file_sha256(source_run)
-    trainer_config_digest = file_sha256(trainer_config)
+    from native_poca_round import read_native_trainer_document, NativePocaPolicy, NativePocaSettings
+
+    trainer_config_bytes, document = read_native_trainer_document(trainer_config)
+    trainer_config_digest = hashlib.sha256(trainer_config_bytes).hexdigest()
     import torch
-    import yaml
     from bees_native_actor import NativeBeesActor
     from bees_native_policy_contract import (
         NativeBeesBehaviorSpec, configure_native_device, native_checkpoint_state,
@@ -236,9 +239,6 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     from bees_native_poca_optimizer import NativePocaOptimizer
 
     configure_native_device("cpu")
-    document = yaml.safe_load(trainer_config.read_text(encoding="utf-8"))
-    from native_poca_round import NativePocaPolicy, NativePocaSettings
-
     native_settings = NativePocaSettings.from_document(document)
     network = native_settings.network_settings
 
@@ -249,9 +249,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     np.random.seed(seed)
     torch.manual_seed(seed)
     output.mkdir(parents=True)
-    shutil.copyfile(trainer_config, output / "trainer-config.yaml")
-    if file_sha256(output / "trainer-config.yaml") != trainer_config_digest:
-        raise ValueError("trainer settings changed while initializing the native model")
+    (output / "trainer-config.yaml").write_bytes(trainer_config_bytes)
 
     # Copy every authored physical World into the same immutable
     # bootstrap. Original ship IDs, objectives, maps, reinforcement gates
@@ -383,6 +381,8 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         raise RuntimeError("native model bootstrap failed to load every configured slot")
     checkpoint_hash = file_sha256(checkpoint)
     source_hash = file_sha256(output / "trainer-config.yaml")
+    if source_hash != trainer_config_digest:
+        raise ValueError("native bootstrap trainer configuration changed before publication")
     result = {
         "schema_version": 1,
         "kind": "native_bees_policy_bootstrap",

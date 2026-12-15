@@ -4,6 +4,43 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from math import isfinite
 
+MAX_NATIVE_TRAINER_CONFIG_BYTES = 16 << 20
+
+
+def read_native_trainer_document(path):
+    from pathlib import Path
+    from native_training_artifacts import read_bounded_snapshot
+
+    raw = read_bounded_snapshot(Path(path).resolve(strict=True), MAX_NATIVE_TRAINER_CONFIG_BYTES)
+    return raw, parse_native_trainer_document(raw)
+
+
+def parse_native_trainer_document(raw):
+    """Load a safe YAML mapping without silently overriding duplicate keys."""
+    import yaml
+
+    class UniqueTrainerLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = set()
+            for key_node, _ in node.value:
+                # YAML merges may be overridden explicitly. Check authored
+                # keys before SafeLoader expands the merge mapping.
+                key = ("<<" if key_node.tag == "tag:yaml.org,2002:merge"
+                       else self.construct_object(key_node, deep=deep))
+                try:
+                    duplicate = key in seen
+                    seen.add(key)
+                except TypeError as error:
+                    raise ValueError("native trainer YAML contains an unhashable key") from error
+                if duplicate:
+                    raise ValueError(f"native trainer YAML contains duplicate key: {key!r}")
+            return super().construct_mapping(node, deep=deep)
+
+    document = yaml.load(raw.decode("utf-8"), Loader=UniqueTrainerLoader)
+    if not isinstance(document, dict):
+        raise ValueError("native trainer YAML must contain a mapping")
+    return document
+
 
 @dataclass(frozen=True)
 class NativePocaHyperparameters:

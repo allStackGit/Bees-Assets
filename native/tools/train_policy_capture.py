@@ -35,7 +35,7 @@ from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
 from native_training_artifacts import (
     DigestWriter, sync_directory, read_pinned_rollout_list, publish_new_file, learner_runtime_sha256,
-    publish_verified_snapshot, load_unique_json, open_regular_artifact,
+    publish_verified_snapshot, load_unique_json, open_regular_artifact, read_bounded_snapshot,
 )
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
@@ -69,11 +69,7 @@ def native_journal_records(stream):
 
 def read_learner_document(path):
     """Read bounded configuration bytes once for parsing and identity."""
-    with Path(path).open("rb") as stream:
-        content = stream.read(MAX_LEARNER_DOCUMENT_BYTES + 1)
-    if not content or len(content) > MAX_LEARNER_DOCUMENT_BYTES:
-        raise ValueError(f"native learner document is empty or oversized: {path}")
-    return content
+    return read_bounded_snapshot(Path(path).resolve(strict=True), MAX_LEARNER_DOCUMENT_BYTES)
 _TORCH_THREAD_COUNT = None
 _TORCH_THREAD_CONFIGURATION_SET = False
 
@@ -2727,7 +2723,6 @@ def main(argv=None):
         else default_native_torch_threads(args.learner_gpus)
     )
     configure_native_learner_threads(torch, effective_torch_threads)
-    import yaml
     from bees_native_poca_update import native_poca_update_policy
     from bees_native_actor import NativeBeesActor
     from bees_native_policy_contract import NativeBeesBehaviorSpec, native_checkpoint_state
@@ -2736,6 +2731,7 @@ def main(argv=None):
         NativePocaPolicy,
         NativePocaRound,
         NativePocaSettings,
+        parse_native_trainer_document,
     )
 
     try:
@@ -2813,7 +2809,7 @@ def main(argv=None):
 
         trainer_config_bytes = read_learner_document(args.config)
         trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
-        trainer_document = yaml.safe_load(trainer_config_bytes.decode("utf-8"))
+        trainer_document = parse_native_trainer_document(trainer_config_bytes)
         try:
             native_settings = NativePocaSettings.from_document(trainer_document)
         except (TypeError, ValueError) as error:
