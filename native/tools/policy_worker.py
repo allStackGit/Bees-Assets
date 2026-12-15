@@ -458,19 +458,32 @@ class MlagentsPolicy:
 
     def predict(self, observations, allowed, capture_behavior=True,
                 behavior_output=None, behavior_indices=slice(None)):
+        pending = self.enqueue(observations, allowed, capture_behavior)
+        return self.finish(pending, capture_behavior, behavior_output, behavior_indices)
+
+    def enqueue(self, observations, allowed, capture_behavior):
+        """Queue one forward while retaining its host inputs until readback."""
         torch = self.torch
         observations, allowed = self.input_staging.prepare(observations, allowed)
+        host_inputs = self.input_staging._host_inputs
         with torch.inference_mode():
             if not capture_behavior:
                 applied = self.actor.get_applied_action([observations], masks=allowed)
-                continuous, discrete, _, _ = native_action_outputs_to_numpy(torch, applied)
-                self.input_staging.release_host_inputs()
-                return continuous, discrete
+                return applied, None, None, host_inputs
             action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
+            return stats["env_action"], action.continuous_tensor, stats["log_probs"].flatten(), host_inputs
+
+    def finish(self, pending, capture_behavior, behavior_output=None,
+               behavior_indices=slice(None)):
+        torch = self.torch
+        applied, sampled, probabilities, host_inputs = pending
+        with torch.inference_mode():
             continuous, discrete, sampled_continuous, log_probs = native_action_outputs_to_numpy(
-                torch, stats["env_action"], action.continuous_tensor, stats["log_probs"].flatten(),
+                torch, applied, sampled, probabilities,
             )
-            self.input_staging.release_host_inputs()
+        self.input_staging.release_host_inputs()
+        if not capture_behavior:
+            return continuous, discrete
         if behavior_output is not None:
             sampled_continuous = np.asarray(sampled_continuous, dtype="<f4")
             if (sampled_continuous.shape != (len(observations), CONTINUOUS) or
@@ -876,8 +889,39 @@ def collect_predictions(
                     rows * (CONTINUOUS * 2 + DISCRETE) * 4
                 )
 
-    for model, model_slots in groups.values():
-        if len(groups) == 1:
+    # On distinct accelerators, submit every native forward before waiting
+    # for any readback. Each request retains its own host input storage.
+    # Detailed evaluation timings keep the synchronous path.
+    deferred = {}
+    if (forward_timings is None and len(groups) > 1 and
+            all(isinstance(model, MlagentsPolicy) and model.device.type == "cuda"
+                for model, _ in groups.values()) and
+            len({model.device for model, _ in groups.values()}) > 1):
+        for identity, (model, model_slots) in groups.items():
+            matching = (slots == model_slots[0] if len(model_slots) == 1
+                        else np.isin(slots, model_slots))
+            indices = np.flatnonzero(matching)
+            first, last = int(indices[0]), int(indices[-1])
+            if last - first + 1 == len(indices):
+                indices = slice(first, last + 1)
+                sub_obs, sub_mask = observations[indices], allowed[indices]
+                count = last - first + 1
+            else:
+                # The shared gather workspace cannot be overwritten while
+                # an earlier device still reads it. Each queued route owns
+                # its gathered rows until its readback completes.
+                sub_obs, sub_mask = observations[indices], allowed[indices]
+                count = len(indices)
+            deferred[identity] = (
+                indices, count, model.enqueue(sub_obs, sub_mask, capture_behavior),
+            )
+            del sub_obs, sub_mask
+
+    for identity, (model, model_slots) in groups.items():
+        queued = deferred.pop(identity, None)
+        if queued is not None:
+            indices, count, pending = queued
+        elif len(groups) == 1:
             # All rows use the same loaded checkpoint. Keep their actual
             # source order and borrow the entire contiguous observation
             # matrix rather than constructing per-slot gathered copies.
@@ -902,7 +946,14 @@ def collect_predictions(
         # Only fixed evaluation requests full latency coverage. Ordinary
         # gameplay and training do not time every individual model call.
         started = perf_counter_ns() if forward_timings is not None else None
-        if isinstance(model, MlagentsPolicy):
+        if queued is not None:
+            prediction = model.finish(
+                pending, capture_behavior,
+                behavior_output=behavior if capture_behavior else None,
+                behavior_indices=indices,
+            )
+            del pending
+        elif isinstance(model, MlagentsPolicy):
             prediction = model.predict(
                 sub_obs,
                 sub_mask,
@@ -972,7 +1023,8 @@ def collect_predictions(
         discrete[indices] = np.asarray(out_disc, dtype=np.uint8)
         # The backend has completed readback. Do not retain the previous
         # gathered views while the next model grows the shared workspace.
-        del sub_obs, sub_mask
+        if queued is None:
+            del sub_obs, sub_mask
     if np.any(discrete[:, :5] > 1) or np.any(discrete[:, 5] > 4):
         raise ValueError("out-of-range discrete branch")
     if rows <= 3:
