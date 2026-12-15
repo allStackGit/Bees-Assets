@@ -374,13 +374,21 @@ class NativePocaPreallocatedField:
 
         # `order` is a permutation of whole sequences. Rotate each cycle
         # in place instead of copying every active row into a second
-        # capacity-sized array on each PPO shuffle.
+        # capacity-sized array on each PPO shuffle. Reuse one sequence-sized
+        # scratch allocation across all nontrivial permutation cycles.
         visited = bytearray(len(order))
+        scratch = None
         for start_sequence in range(len(order)):
             if visited[start_sequence]:
                 continue
             start = start_sequence * sequence_length
-            scratch = self._rows[start:start + sequence_length].copy()
+            if int(order[start_sequence]) == start_sequence:
+                visited[start_sequence] = 1
+                continue
+            if scratch is None:
+                scratch = self._rows[start:start + sequence_length].copy()
+            else:
+                scratch[:] = self._rows[start:start + sequence_length]
             destination_sequence = start_sequence
             while True:
                 source_sequence = int(order[destination_sequence])
