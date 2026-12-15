@@ -414,7 +414,7 @@ def completed_uploaded_bundle(inbox, job, orders):
         # Bind the authenticated archive to the learner's accepted result,
         # not just to its collection_id. A restarted collector must never
         # substitute another receipt for the samples already delivered.
-        "bundle_sha256": file_sha256(receipt),
+        "bundle_sha256": verified["sha256"],
         "receipt": str(receipt),
     }
 

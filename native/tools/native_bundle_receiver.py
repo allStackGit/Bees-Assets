@@ -657,7 +657,15 @@ class BundleReceiver:
             ]
             if len(jobs) != 1:
                 raise LookupError("collector has no active issued work order")
-            return completed_uploaded_bundle(self.inbox, jobs[0], orders)
+            job = jobs[0]
+        # Verification can stream multiple large capture files. Keep other
+        # collectors moving while it runs, then ensure the order is still
+        # active before acknowledging it.
+        receipt = completed_uploaded_bundle(self.inbox, job, orders)
+        with self.lock:
+            if self.active_orders is not orders:
+                raise LookupError("collector work order changed during verification")
+        return receipt
 
     def claim(self, collector_id):
         with self.lock:
@@ -995,12 +1003,20 @@ def _receiver_handler(owner):
                     # resending a suffix; discard them for a fresh upload.
                     owner.discard_upload(collector_id)
                     raise ValueError("collector archive checksum mismatch")
-                import_bundle_archive(
+                imported = import_bundle_archive(
                     staged["path"], job, orders, owner.inbox,
                     archive_sha256=digest, archive_bytes=total,
                 )
                 result = {
-                    **completed_uploaded_bundle(owner.inbox, job, orders),
+                    # Import verified the receipt and hashed every artifact
+                    # while writing the private staging directory. The
+                    # published acknowledgement binds this exact archive.
+                    "kind": "native_bundle_received",
+                    "collector_id": collector_id,
+                    "archive_sha256": digest,
+                    "archive_bytes": total,
+                    "bundle_sha256": imported["receipt_sha256"],
+                    "receipt": imported["bundle"],
                     "receive_and_verify_wall_seconds": time.perf_counter() - started,
                     "resumed_prefix_bytes": offset,
                 }
