@@ -123,7 +123,7 @@ class NativeHubCollectionBarrier:
         metric["sum"] += value
         metric["peak"] = max(metric["peak"], value)
 
-    def _observe_resources(self, collector, job, snapshot):
+    def _observe_resources(self, collector, job, machines, leases):
         """Sample fresh Hub-owned process counters and physical-host devices.
 
         A replacement job receives its own summary; observations never span
@@ -136,8 +136,7 @@ class NativeHubCollectionBarrier:
                 live.get("dispatch_id") != job.get("dispatch_id")):
             return
         machine_id = job.get("assigned_machine_id")
-        machine = next((item for item in snapshot.get("machines", [])
-                        if item.get("id") == machine_id), None)
+        machine = machines.get(machine_id)
         if not isinstance(machine, dict) or machine.get("status") != "connected":
             return
         observation_at = live.get("at")
@@ -189,7 +188,7 @@ class NativeHubCollectionBarrier:
         # Only devices physically bound to this exact Hub lease are sampled.
         # GPU busy and VRAM occupancy describe the WHOLE device, including
         # other processes; they do not measure this job's GPU consumption.
-        lease = next((item for item in snapshot.get("reservations", [])
+        lease = next((item for item in leases.get(job.get("lease_id"), ())
                       if item.get("id") == job.get("lease_id") and
                          item.get("job_id") == job["id"] and
                          item.get("machine_id") == machine_id and
@@ -272,6 +271,24 @@ class NativeHubCollectionBarrier:
         self.last_reported_unavailable = False
         indexed = {job.get("id"): job for job in snapshot["jobs"]
                    if isinstance(job, dict) and isinstance(job.get("id"), str)}
+        # A Hub snapshot includes historical jobs and leases. Index it once
+        # per observation so every collector and replacement does not scan
+        # the complete registry again.
+        successors_by_job = defaultdict(list)
+        for candidate in indexed.values():
+            predecessor = candidate.get("collector_replacement_of_job_id")
+            if isinstance(predecessor, str) and candidate.get("status") != "cancelled":
+                successors_by_job[predecessor].append(candidate)
+        reservations = snapshot.get("reservations")
+        leases = defaultdict(list)
+        if isinstance(reservations, list):
+            for lease in reservations:
+                if isinstance(lease, dict) and isinstance(lease.get("id"), str):
+                    leases[lease["id"]].append(lease)
+        machines = {}
+        for machine in snapshot.get("machines") or []:
+            if isinstance(machine, dict) and isinstance(machine.get("id"), str):
+                machines.setdefault(machine["id"], machine)
         for collector in missing:
             job_id, machine, collection_id = self.members[collector]
             job = indexed.get(job_id)
@@ -298,11 +315,7 @@ class NativeHubCollectionBarrier:
             current = job
             visited = {job_id}
             for _ in range(16):
-                successors = [
-                    candidate for candidate in indexed.values()
-                    if candidate.get("collector_replacement_of_job_id") ==
-                        current.get("id") and candidate.get("status") != "cancelled"
-                ]
+                successors = successors_by_job.get(current["id"], ())
                 if len(successors) > 1:
                     raise ValueError(
                         f"multiple native replacement owners claim collector {collector}"
@@ -338,13 +351,10 @@ class NativeHubCollectionBarrier:
                     raise ValueError(
                         f"Hub replacement for {collector} changed its original physical training contract"
                     )
-                previous_lease = snapshot.get("reservations") or []
-                if not isinstance(previous_lease, list) or not any(
-                    isinstance(lease, dict) and
-                    lease.get("id") == current.get("lease_id") and
+                if not any(
                     lease.get("job_id") == current.get("id") and
                     lease.get("status") == "released"
-                    for lease in previous_lease
+                    for lease in leases.get(current.get("lease_id"), ())
                 ):
                     raise ValueError(
                         f"Hub replacement for {collector} lacks released predecessor capacity"
@@ -357,21 +367,19 @@ class NativeHubCollectionBarrier:
                 )
             status = current.get("status")
             if current.get("assigned_machine_id") is not None and (
-                    not isinstance(snapshot.get("reservations"), list) or
-                    not any(isinstance(lease, dict) and
-                        lease.get("id") == current.get("lease_id") and
+                    not any(
                         lease.get("job_id") == current.get("id") and
                         lease.get("machine_id") == machine and
                         lease.get("project_id") == "bees_native_collect" and
                         lease.get("issued_by") == "experiment-hub" and
                         lease.get("status") in ("offered", "acknowledged")
-                        for lease in snapshot["reservations"])):
+                        for lease in leases.get(current.get("lease_id"), ()))):
                 raise ValueError(
                     f"collector {collector} lost its original-machine Hub lease"
                 )
             # Use only the authenticated Hub's fresh native-owner telemetry,
             # after its replacement lineage and lease identity are checked.
-            self._observe_resources(collector, current, snapshot)
+            self._observe_resources(collector, current, machines, leases)
             # A failed predecessor may await explicit operator approval.
             # Never restart it or accept it as data; simply retain the
             # existing bounded collection barrier until a newly leased
