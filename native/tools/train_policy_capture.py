@@ -520,41 +520,134 @@ class _StoredGroupRewards:
 
 
 class TerminalStore:
-    """Keep finalized journal records on disk with a bounded read cache.
+    """Spool finalized records and bound both payload and identity caches.
 
-    Records are serialized only after parsing and authenticating the source
-    JSON. The private temporary file is never accepted as an input artifact.
-    The two views share records and retain only their identity indexes.
+    The private temporary files contain only records parsed from the
+    authenticated journal. The ordered identity index spills to SQLite
+    when it outgrows its small in-memory representation.
     """
+    _identity = struct.Struct(">QQ")
+    _memory_index_limit = 65536
+
     def __init__(self):
         self._file = None
-        self._index = {}
-        self._selected = {}
+        self._db = None
+        self._locations = {}
+        self._location_cache = OrderedDict()
+        self._count = self._selected_count = self._ordinal = 0
         self._cache = OrderedDict()
         self._cache_bytes = 0
-        self.all = _TerminalView(self, self._index)
-        self.selected = _TerminalView(self, self._selected)
+        self.all = _TerminalView(self, False)
+        self.selected = _TerminalView(self, True)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
-        if self._file is not None:
-            self._file.close()
-        self._cache.clear()
+        try:
+            if self._db is not None:
+                self._db.close()
+        finally:
+            if self._file is not None:
+                self._file.close()
+            self._cache.clear()
+
+    def _spill_index(self):
+        import sqlite3
+
+        # Preparation and ordered consumption may occur on different
+        # threads, but ownership is handed off and never concurrent.
+        db = sqlite3.connect("", check_same_thread=False)
+        self._db = db
+        db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute("PRAGMA cache_size=-4096")
+        db.execute("PRAGMA mmap_size=0")
+        db.execute("CREATE TABLE terminals (ordinal INTEGER PRIMARY KEY, "
+                   "identity BLOB UNIQUE NOT NULL, offset INTEGER NOT NULL, "
+                   "size INTEGER NOT NULL, selected INTEGER NOT NULL)")
+        db.executemany(
+            "INSERT INTO terminals VALUES (?, ?, ?, ?, ?)",
+            ((ordinal, self._identity.pack(*key), offset, size, selected)
+             for key, (ordinal, offset, size, selected) in self._locations.items()),
+        )
+        db.commit()
+        self._locations.clear()
+
+    def location(self, key, selected=False):
+        if self._db is None:
+            record = self._locations.get(key)
+            return (record[1:3] if record is not None and
+                    (not selected or record[3]) else None)
+        record = self._location_cache.get(key)
+        if record is None:
+            record = self._db.execute(
+                "SELECT offset, size, selected FROM terminals WHERE identity=?",
+                (self._identity.pack(*key),),
+            ).fetchone()
+            if record is None:
+                return None
+            self._location_cache[key] = record
+            if len(self._location_cache) > 8192:
+                self._location_cache.popitem(last=False)
+        else:
+            self._location_cache.move_to_end(key)
+        return record[:2] if not selected or record[2] else None
 
     def add(self, key, row, selected, state):
-        if key in self._index:
+        if self.location(key) is not None:
             raise ValueError("duplicate episode terminal")
         if self._file is None:
             self._file = tempfile.TemporaryFile()
         raw = pickle.dumps((row, state), protocol=5)
         self._file.seek(0, os.SEEK_END)
-        location = self._file.tell(), len(raw)
+        offset, size = self._file.tell(), len(raw)
         self._file.write(raw)
-        self._index[key] = location
+        if self._db is None and self._count >= self._memory_index_limit:
+            self._spill_index()
+        if self._db is None:
+            self._locations[key] = self._ordinal, offset, size, int(selected)
+        else:
+            self._db.execute("INSERT INTO terminals VALUES (?, ?, ?, ?, ?)",
+                             (self._ordinal, self._identity.pack(*key), offset, size, int(selected)))
+            if self._ordinal % 8192 == 0:
+                self._db.commit()
+        self._ordinal += 1
+        self._count += 1
+        self._selected_count += int(selected)
+
+    def keys(self, selected):
+        if self._db is None:
+            return (key for key, record in self._locations.items() if not selected or record[3])
+        query = "SELECT identity FROM terminals"
         if selected:
-            self._selected[key] = location
+            query += " WHERE selected=1"
+        query += " ORDER BY ordinal"
+        return (self._identity.unpack(row[0]) for row in self._db.execute(query))
+
+    def remove(self, key, selected):
+        location = self.location(key, selected)
+        if location is None:
+            return None
+        was_selected = self.location(key, True) is not None
+        if self._db is None:
+            if selected:
+                ordinal, offset, size, _ = self._locations[key]
+                self._locations[key] = ordinal, offset, size, 0
+            else:
+                del self._locations[key]
+        else:
+            statement = ("UPDATE terminals SET selected=0 WHERE identity=?" if selected
+                         else "DELETE FROM terminals WHERE identity=?")
+            self._db.execute(statement, (self._identity.pack(*key),))
+            self._location_cache.pop(key, None)
+            if not selected and self._count % 8192 == 0:
+                self._db.commit()
+        if was_selected:
+            self._selected_count -= 1
+        if not selected:
+            self._count -= 1
+        return location
 
     def read(self, key, location):
         cached = self._cache.get(key)
@@ -567,7 +660,6 @@ class TerminalStore:
         if len(raw) != size:
             raise ValueError("truncated native terminal spool")
         row = pickle.loads(raw)
-        # Large individual records are read on demand without pinning them.
         if size <= 16 * 1024 * 1024:
             while self._cache and (len(self._cache) >= 128 or
                                    self._cache_bytes + size > 16 * 1024 * 1024):
@@ -584,28 +676,31 @@ class TerminalStore:
 
 
 class _TerminalView(Mapping):
-    def __init__(self, store, index):
+    def __init__(self, store, selected):
         self.store = store
-        self.index = index
+        self.selected = selected
 
     def __getitem__(self, key):
-        return self.store.read(key, self.index[key])[0]
+        location = self.store.location(key, self.selected)
+        if location is None:
+            raise KeyError(key)
+        return self.store.read(key, location)[0]
 
     def __contains__(self, key):
-        return key in self.index
+        return self.store.location(key, self.selected) is not None
 
     def __iter__(self):
-        return iter(self.index)
+        return self.store.keys(self.selected)
 
     def __len__(self):
-        return len(self.index)
+        return self.store._selected_count if self.selected else self.store._count
 
     def pop(self, key, default=None):
-        location = self.index.pop(key, None)
+        location = self.store.remove(key, self.selected)
         if location is None:
             return default
         row = self.store.read(key, location)[0]
-        if self.index is self.store._index:
+        if not self.selected:
             self.store.release(key)
         return row
 
@@ -618,16 +713,16 @@ class _TerminalStateView:
         self.empty_factory = empty_factory
 
     def __getitem__(self, key):
-        location = self.store._selected.get(key)
+        location = self.store.location(key, True)
         if location is None:
             return self.empty_factory()
         return self.store.read(key, location)[1][self.field]
 
     def get(self, key, default=None):
-        return self[key] if key in self.store._selected else default
+        return self[key] if self.store.location(key, True) is not None else default
 
     def pop(self, key, default=None):
-        if key not in self.store._selected:
+        if self.store.location(key, True) is None:
             return default
         # The terminal is released immediately after its rollout. Avoid
         # rewriting the immutable spool merely to drop one field.
@@ -862,6 +957,7 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
     journal_id = None
     run_id = None
     world_sequences = {}
+    world_finals = {}
     with (journal.open("rb") if isinstance(journal, Path)
           else nullcontext(journal)) as stream:
         for sequence, line in enumerate(native_journal_records(stream)):
@@ -888,6 +984,8 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
             if previous is not None and revision < previous[0]:
                 raise ValueError("invalid or retired world episode in reward journal")
             same_episode = previous is not None and revision == previous[0]
+            if not same_episode:
+                world_finals.pop(world, None)
             expected = previous[1] if same_episode else 0
             tick = row["tick"]
             if (type(row["event_sequence"]) is not int or row["event_sequence"] != expected or
@@ -899,17 +997,18 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
             # The source Level writes EpisodeFinal after all combat and
             # group rewards. Only the immediate command-credit settlement
             # batch may follow, exactly one event later at the same tick.
-            final = all_terminals.get(key)
+            # Journal revisions are monotonic per world. A small live-world
+            # summary avoids an on-disk terminal lookup for every event.
+            final = world_finals.get(world)
             if row["kind"] == "command_outcomes_ready":
-                if (final is None or row["event_sequence"] != final["event_sequence"] + 1 or
-                        tick != final["tick"]):
+                if (final is None or row["event_sequence"] != final[0] + 1 or
+                        tick != final[1]):
                     raise ValueError("outcome batch is detached from the episode terminal")
             elif final is not None:
                 raise ValueError("notification follows the completed episode terminal")
             if row["kind"] == "episode_final":
                 context = row["evaluation_context"]
-                if key in all_terminals:
-                    raise ValueError("duplicate episode terminal")
+                world_finals[world] = row["event_sequence"], tick
                 # Admissions precede the terminal, so its cohort can be
                 # authenticated and finalized before the record is spooled.
                 _validate_terminal_admissions(key, row, admissions, retirements, rebindings)
