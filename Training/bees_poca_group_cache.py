@@ -68,6 +68,7 @@ def _build_poca_group_obs_cache(
 
     import numpy as np
     import torch
+    import hashlib
     from bees_native_poca_buffer import (
         NativePocaBuffer, NativePocaObservationPrefix,
     )
@@ -182,20 +183,41 @@ def _build_poca_group_obs_cache(
             # retaining a tuple and six Python integers per candidate row.
             return bits[key_positions].tobytes()
 
-        def add_candidate(candidates, key, value):
+        def full_key(bits):
+            return hashlib.blake2b(np.ascontiguousarray(bits), digest_size=16).digest()
+
+        def add_candidate(candidates, key, value, resolve):
             existing = candidates.get(key)
             if existing is None:
                 candidates[key] = value
             elif isinstance(existing, int):
                 candidates[key] = [existing, value]
+            elif isinstance(existing, dict):
+                existing.setdefault(full_key(resolve(value)), []).append(value)
             else:
                 existing.append(value)
+                if len(existing) >= 8:
+                    # Small headers often repeat across a whole episode.
+                    # Index crowded buckets by the complete row to avoid
+                    # quadratic scans. Full equality is still checked below.
+                    hashed = {}
+                    for candidate in existing:
+                        hashed.setdefault(full_key(resolve(candidate)), []).append(candidate)
+                    candidates[key] = hashed
+
+        def candidate_bucket(candidates, key, bits):
+            existing = candidates.get(key)
+            if isinstance(existing, dict):
+                return existing.get(full_key(bits), ())
+            if isinstance(existing, int):
+                return (existing,)
+            return existing or ()
 
         focal_candidates = {}
         for row_index, row in enumerate(focal):
             bits = row.view(np.uint32)
             key = candidate_key(bits)
-            add_candidate(focal_candidates, key, row_index)
+            add_candidate(focal_candidates, key, row_index, lambda index: focal[index].view(np.uint32))
 
         unique_candidates = {}
         focal_to_unique = {}
@@ -212,6 +234,9 @@ def _build_poca_group_obs_cache(
                 dtype=np.float32,
             )
 
+        def unique_bits(index):
+            return source_row(unique_sources[index]).view(np.uint32)
+
         def intern_focal_index(focal_index, key):
             nonlocal unique_count
             unique_index = focal_to_unique.get(focal_index)
@@ -220,7 +245,7 @@ def _build_poca_group_obs_cache(
                 unique_count += 1
                 unique_index = unique_count - 1
                 focal_to_unique[focal_index] = unique_index
-                add_candidate(unique_candidates, key, unique_index)
+                add_candidate(unique_candidates, key, unique_index, unique_bits)
             return unique_index
 
         def intern_group_row(row, source):
@@ -250,47 +275,20 @@ def _build_poca_group_obs_cache(
             bits = row.view(np.uint32)
             key = candidate_key(bits)
 
-            focal_matches = focal_candidates.get(key)
-            if isinstance(focal_matches, int):
-                focal_index = focal_matches
-                candidate = focal[focal_index]
-                if np.array_equal(
-                    bits,
-                    candidate.view(np.uint32),
-                ):
+            for focal_index in candidate_bucket(focal_candidates, key, bits):
+                if np.array_equal(bits, focal[focal_index].view(np.uint32)):
                     return intern_focal_index(focal_index, key)
-            elif focal_matches is not None:
-                for focal_index in focal_matches:
-                    candidate = focal[focal_index]
-                    if np.array_equal(
-                        bits,
-                        candidate.view(np.uint32),
-                    ):
-                        return intern_focal_index(focal_index, key)
 
-            unique_matches = unique_candidates.get(key)
-            if isinstance(unique_matches, int):
-                candidate = np.asarray(
-                    source_row(unique_sources[unique_matches]),
-                    dtype=np.float32,
-                )
-                if np.array_equal(bits, candidate.view(np.uint32)):
-                    return unique_matches
-            elif unique_matches is not None:
-                for unique_index in unique_matches:
-                    candidate = np.asarray(
-                        source_row(unique_sources[unique_index]),
-                        dtype=np.float32,
-                    )
-                    if np.array_equal(bits, candidate.view(np.uint32)):
-                        return unique_index
+            for unique_index in candidate_bucket(unique_candidates, key, bits):
+                if np.array_equal(bits, unique_bits(unique_index)):
+                    return unique_index
 
             unique_index = unique_count
             unique_sources[unique_count] = (
                 int(source[1]) * max_groupmates + int(source[2])
             )
             unique_count += 1
-            add_candidate(unique_candidates, key, unique_index)
+            add_candidate(unique_candidates, key, unique_index, unique_bits)
             return unique_index
 
         for position in range(max_groupmates):
