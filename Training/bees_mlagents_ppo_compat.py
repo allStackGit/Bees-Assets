@@ -6535,16 +6535,19 @@ def _poca_take_observation_storage(optimizer,pool,device,*,rows=None,blocks=None
     if optimizer is None or not sys.platform.startswith("linux"):
         return None,0
     idle = optimizer.__dict__.setdefault("_bees_idle_observation_storage",{})
-    spare = idle.get(device.index,{})
+    # An active primary partial shard and its lookahead can contend for
+    # idle storage. Remove ownership atomically before selecting any tensor.
+    spare = idle.pop(device.index,{})
     selected,credit = pool.reusable_storage(spare,device,rows=rows,blocks=blocks)
     if room is not None:
-        # Releasing nonmatching backing also restores allocator headroom.
-        # Leave it untouched if this layout will fall back to a smaller shard.
+        # Releasing nonmatching backing restores allocator headroom.
+        # Return an unused candidate without overwriting a newer retirement.
         released = sum(t.numel()*t.element_size() for name,t in spare.items()
                        if name not in selected)
         if required>room+credit+released:
+            if spare:
+                idle.setdefault(device.index,spare)
             return None,0
-    idle.pop(device.index,None)
     return selected,credit
 
 
@@ -7115,7 +7118,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # If there is no admitted lookahead, refill the completed backing
     # directly. A resident lookahead already owns the other primary slot.
     storage, credit = None, 0
-    if preloaded is None and shared_pool:
+    if preloaded is None and shared_pool and cache["current_obs"][0].device!=device:
         storage, credit = _poca_take_observation_storage(
             optimizer,cache["current_obs"][0],device)
     fixed_credit = 0
