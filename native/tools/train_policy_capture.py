@@ -4,6 +4,8 @@ import argparse
 from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
 from itertools import chain, pairwise
 import json
@@ -1715,7 +1717,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
 
 
 def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
-                    expected_sha=None, partitions=None):
+                    expected_sha=None, partitions=None, verifier=None):
     from native_distributed_collection import load_unique_json
 
     receipt_path = receipt_path.resolve(strict=True)
@@ -1767,6 +1769,7 @@ def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
                 if start < prior_end and prior_start < start + count:
                     raise ValueError("overlapping native rollout partitions from the same source run")
             partitions[source].append((start, start + count))
+    pending = deque()
     for entry in captures:
         files = []
         for key in ("policy_capture", "notifications"):
@@ -1774,10 +1777,31 @@ def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
             relative = Path(record["path"])
             artifact = (root / relative).resolve(strict=True)
             if (relative.is_absolute() or not artifact.is_relative_to(root) or
-                    not artifact.is_file() or file_sha256(artifact) != record["sha256"]):
+                    not artifact.is_file()):
                 raise ValueError(f"native rollout bundle has invalid {key} artifact")
-            files.append(artifact)
-        yield tuple(files)
+            files.append((key, artifact, record["sha256"]))
+        if verifier is None:
+            for key, artifact, digest in files:
+                if file_sha256(artifact) != digest:
+                    raise ValueError(f"native rollout bundle has invalid {key} artifact")
+            yield tuple(artifact for _, artifact, _ in files)
+        else:
+            # Keep at most four artifact pairs in flight. Results are
+            # consumed in receipt order even when disk reads finish out of order.
+            pending.append([(key, artifact, digest, verifier.submit(file_sha256, artifact))
+                            for key, artifact, digest in files])
+            if len(pending) < 4:
+                continue
+            yield _verified_capture_pair(pending.popleft())
+    while pending:
+        yield _verified_capture_pair(pending.popleft())
+
+
+def _verified_capture_pair(files):
+    for key, _, digest, future in files:
+        if future.result() != digest:
+            raise ValueError(f"native rollout bundle has invalid {key} artifact")
+    return tuple(artifact for _, artifact, _, _ in files)
 
 
 def synchronized_native_model_digest(modules, torch):
@@ -2048,14 +2072,16 @@ def main(argv=None):
     if device.type == "cuda":
         torch.cuda.manual_seed_all(learner_seed)
     partitions = defaultdict(list)
-    for receipt, digest in bundles:
-        inputs.extend(
-            (capture, journal, primary_path)
-            for capture, journal in bundle_captures(
-                receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
-                partitions=partitions,
+    with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
+          if learner_workers == 1 else nullcontext(None)) as verifier:
+        for receipt, digest in bundles:
+            inputs.extend(
+                (capture, journal, primary_path)
+                for capture, journal in bundle_captures(
+                    receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
+                    partitions=partitions, verifier=verifier,
+                )
             )
-        )
     # Trainer workspaces are machine-local, including on non-publishing
     # nodes. Only global rank zero owns the durable checkpoint/manifest.
     if local_rank == 0:
@@ -2411,11 +2437,14 @@ def main(argv=None):
     # Bundle receipts pin the artifact digests, not only their own JSON.
     # Files may change while an update runs on a different worker; refuse
     # to publish learned weights if any input no longer matches its pin.
-    for receipt, digest in bundles:
-        for _ in bundle_captures(
-            receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
-        ):
-            pass
+    with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
+          if learner_workers == 1 else nullcontext(None)) as verifier:
+        for receipt, digest in bundles:
+            for _ in bundle_captures(
+                receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
+                verifier=verifier,
+            ):
+                pass
     modules = trainer.checkpoint_modules()
     next_model_consensus_sha = None
     if learner_workers > 1:
