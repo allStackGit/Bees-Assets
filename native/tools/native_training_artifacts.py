@@ -106,13 +106,14 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def native_file_digests(paths, *, normalize_source=False):
+def native_file_digests(paths, *, normalize_source=False, normalize_python=False):
     """Hash independent files with bounded I/O concurrency."""
     from concurrent.futures import ThreadPoolExecutor
 
     paths = tuple(dict.fromkeys(paths))
     def digest(path):
-        if normalize_source and path.suffix in (".rs", ".toml", ".lock", ".json"):
+        if ((normalize_source and path.suffix in (".rs", ".toml", ".lock", ".json")) or
+                (normalize_python and path.suffix == ".py")):
             return normalized_python_source_sha256(path)
         return file_sha256(path)
 
@@ -449,7 +450,9 @@ def learner_runtime_sha256(*, root: Path | None = None) -> str:
     """Fingerprint the native learner and its shared training implementation."""
     if root is None:
         root = Path(__file__).resolve().parents[2]
-    entries = [(name, normalized_python_source_sha256(root / name)) for name in NATIVE_LEARNER_SOURCES]
+    paths = [root / name for name in NATIVE_LEARNER_SOURCES]
+    digests = native_file_digests(paths, normalize_python=True)
+    entries = [(name, digests[path]) for name, path in zip(NATIVE_LEARNER_SOURCES, paths)]
     return hashlib.sha256(json.dumps(
         entries, separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")).hexdigest()
@@ -484,7 +487,9 @@ def policy_runtime_sha256(*, root: Path | None = None) -> str:
     inventory_path = root / "native" / "tools" / "policy_runtime_sources.json"
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     sources = sorted(set(inventory["worker"] + inventory["mlagents"]))
-    entries = [(name, normalized_python_source_sha256(root / name)) for name in sources]
+    paths = [root / name for name in sources]
+    digests = native_file_digests(paths, normalize_python=True)
+    entries = [(name, digests[path]) for name, path in zip(sources, paths)]
     return hashlib.sha256(json.dumps(
         entries, separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")).hexdigest()
