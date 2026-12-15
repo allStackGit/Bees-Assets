@@ -1727,6 +1727,14 @@ fn select_battle_inner(
         })?;
     window.set_target_fps(30);
     let mut pixels = vec![0; WIDTH * HEIGHT];
+    let search_input = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    if library_mode {
+        window.set_input_callback(Box::new(super::multiplayer_menu::TypedText(
+            std::rc::Rc::clone(&search_input),
+        )));
+    }
+    let mut search = String::new();
+    let mut search_time: Option<Instant> = None;
     let titles = rows.iter().map(|row| {
         let available = 560_usize.saturating_sub(text::width(row.status, 1));
         format!("{}{}", text::fit(row.title, available), row.status)
@@ -2964,6 +2972,30 @@ fn select_battle_inner(
             continue;
         }
         navigate_rows(&window, selected, &mut first, titles.len());
+        if library_mode {
+            if search_time.is_some_and(|time| time.elapsed().as_secs_f32() > 1.5) {
+                search.clear();
+                search_time = None;
+            }
+            let input = std::mem::take(&mut *search_input.borrow_mut());
+            let backspace = window.is_key_pressed(Key::Backspace, KeyRepeat::Yes);
+            if backspace || !input.is_empty() {
+                if backspace { search.pop(); }
+                for character in input.chars() {
+                    if search.len() + character.len_utf8() <= 128 { search.push(character); }
+                }
+                search_time = Some(Instant::now());
+                if !search.is_empty() {
+                    let query = search.to_lowercase();
+                    if let Some(index) = (*selected..rows.len()).chain(0..*selected)
+                        .find(|&index| rows[index].title.to_lowercase().contains(&query))
+                    {
+                        *selected = index;
+                        first = (index / PAGE_SIZE) * PAGE_SIZE;
+                    }
+                }
+            }
+        }
         let practice_available = practice_missions.get(*selected) == Some(&true);
         if practice_available && window.is_key_pressed(Key::F3, KeyRepeat::No) {
             return Ok(Some(NativeBattleMenuAction::Practice(*selected)));
@@ -3012,12 +3044,15 @@ fn select_battle_inner(
                 OPEN_SHIPYARD.draw(&mut pixels, pointer, true);
             }
         }
-        let subtitle = match library_title {
+        let search_label = (!search.is_empty()).then(|| format!("Search: {search}"));
+        let subtitle = if let Some(label) = search_label.as_deref() {
+            text::fit(label, WIDTH - 60)
+        } else { match library_title {
             Some("Bees Native") => "Campaigns and quick battles",
             Some(_) => "",
             None if practice_available => "F3: practice with squads from the selected mission",
             None => "Choose a battle to play",
-        };
+        }};
         text::draw_centered(&mut pixels, WIDTH, 78, subtitle, 1, MUTED);
         if let Some(career) = &career_stats {
             let known_mining = career.total_mined_tsv.map_or(
@@ -3052,7 +3087,7 @@ fn select_battle_inner(
             text::draw_centered(&mut pixels, WIDTH, 417, &page, 1, MUTED);
         }
         text::draw_centered(&mut pixels, WIDTH, 441,
-            if library_mode { "Enter open   Wheel / arrows / PageUp / PageDown browse   Esc exit" }
+            if library_mode { "Type to search   Enter open   Arrows / wheel browse   Esc exit" }
             else { "Enter play  T transfer  N new  D delete  P tactics  R name  F2 codex  F fleet  S squads" },
             1, MUTED);
         if launch_failed {
