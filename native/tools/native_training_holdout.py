@@ -92,7 +92,7 @@ def write_native_holdout(output: Path, training_run: dict,
     fixed_training_seed_points = sorted(training_episode_seed_points)
     max_world = max(row["world_id"] for row in sources)
     max_level = max(row["level_id"] for row in sources)
-    if (len({row["level_id"] for row in sources}) != count or
+    if (len({row["level_id"] for row in sources}) != len(sources) or
             max_world >= U64 - (worlds - count) or
             max_level >= (1 << 63) - (worlds - count)):
         raise ValueError("native holdout World/Level identity allocation is exhausted")
