@@ -106,16 +106,21 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def native_file_digests(paths):
-    """Hash independent source files with bounded I/O concurrency."""
+def native_file_digests(paths, *, normalize_source=False):
+    """Hash independent files with bounded I/O concurrency."""
     from concurrent.futures import ThreadPoolExecutor
 
     paths = tuple(dict.fromkeys(paths))
+    def digest(path):
+        if normalize_source and path.suffix in (".rs", ".toml", ".lock", ".json"):
+            return normalized_python_source_sha256(path)
+        return file_sha256(path)
+
     if len(paths) < 2:
-        return {path: file_sha256(path) for path in paths}
+        return {path: digest(path) for path in paths}
     with ThreadPoolExecutor(max_workers=min(4, len(paths)),
                             thread_name_prefix="bees-source-hash") as workers:
-        return dict(zip(paths, workers.map(file_sha256, paths)))
+        return dict(zip(paths, workers.map(digest, paths)))
 
 
 def publish_verified_snapshot(source: Path, destination: Path, expected: str) -> bool:
@@ -524,14 +529,12 @@ def native_source_runtime_sha256(*, root: Path | None = None) -> str:
         "native-two-player.run.json", "native-two-player.scene.json",
         "native-skirmish.scene.json", "native-queen.scene.json",
     ))
-    entries = []
-    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
+    paths = sorted(paths, key=lambda item: item.relative_to(root).as_posix())
+    for path in paths:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"native runtime source is not a regular file: {path}")
-        digest = (normalized_python_source_sha256(path)
-                  if path.suffix in (".rs", ".toml", ".lock", ".json")
-                  else file_sha256(path))
-        entries.append((path.relative_to(root).as_posix(), digest))
+    digests = native_file_digests(paths, normalize_source=True)
+    entries = [(path.relative_to(root).as_posix(), digests[path]) for path in paths]
     return hashlib.sha256(json.dumps(
         entries, separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")).hexdigest()
