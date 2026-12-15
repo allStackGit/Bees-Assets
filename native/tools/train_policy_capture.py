@@ -2884,9 +2884,8 @@ def main(argv=None):
     resource_metrics = resources.summary()
     # Report actual accelerated optimizer dispatch, not physical GPU
     # utilization or the mere availability of PyTorch's fast paths.
-    from bees_mlagents_ppo_compat import (
-        poca_completed_gpu_execution_metrics, poca_learner_optimization_options,
-    )
+    from bees_poca_profiling import poca_completed_gpu_execution_metrics
+    from bees_poca_runtime_state import poca_learner_optimization_options
     graph_counts = poca_completed_gpu_execution_metrics()
     optimizer_minibatch_execution = {
         name: graph_counts.get(name)

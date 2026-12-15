@@ -1,5 +1,11 @@
 """Native MA-POCA optimizer state and checkpoint contract."""
 
+import time
+
+from bees_poca_runtime_state import (
+    _POCA_TIMING_STATE, _poca_record_timing, poca_learner_optimization_options,
+)
+
 
 def native_poca_detached_numpy_fields(*fields):
     """Transfer trajectory estimates once per device and dtype."""
@@ -1416,3 +1422,238 @@ class NativePocaOptimizer:
         from bees_native_poca_update import masked_poca_update
 
         return masked_poca_update(self, batch, num_sequences, collect_stats=collect_stats)
+
+
+def _poca_prepare_cuda_capturable_adam(optimizer) -> bool:
+    """Keep CUDA Adam step state on-device without resetting optimizer history."""
+
+    import torch
+
+    if not isinstance(optimizer, torch.optim.Adam) or not optimizer.param_groups:
+        return False
+
+    parameters = [
+        parameter
+        for group in optimizer.param_groups
+        for parameter in group["params"]
+    ]
+    # Frozen ML-Agents export metadata can live on CPU in the same group as
+    # the model weights. Adam ignores parameters without gradients, so only
+    # parameters that could be stepped constrain CUDA graph eligibility.
+    graph_parameters = [
+        parameter for parameter in parameters
+        if parameter.requires_grad or parameter.grad is not None
+    ]
+    if not graph_parameters:
+        return False
+    if not torch.cuda.is_available() or any(
+        parameter.device.type != "cuda" for parameter in graph_parameters
+    ):
+        # A CUDA checkpoint can retain capturable=True in Adam's param groups.
+        # CPU Adam cannot use that mode; keep its moments and step counters intact.
+        for group in optimizer.param_groups:
+            group["capturable"] = False
+            for parameter in group["params"]:
+                state = optimizer.state.get(parameter)
+                if state and torch.is_tensor(state.get("step")):
+                    step = state["step"]
+                    if step.device != parameter.device:
+                        state["step"] = step.to(device=parameter.device)
+        optimizer.defaults["capturable"] = False
+        optimizer._bees_capturable_adam_prepared = False
+        return False
+
+    # PyTorch 2.1.1's foreach Adam reads each CUDA step tensor back to the host
+    # twice per parameter when capturable=False. Keeping the step state on CUDA
+    # removes those per-parameter synchronization points while leaving Adam's
+    # moments, step counts, and parameter-group hyperparameters unchanged.
+    for group in optimizer.param_groups:
+        group["capturable"] = True
+    optimizer.defaults["capturable"] = True
+
+    if getattr(optimizer, "_bees_capturable_adam_prepared", False):
+        return True
+
+    for parameter in graph_parameters:
+        parameter_state = optimizer.state.get(parameter)
+        if not parameter_state:
+            continue
+        step = parameter_state.get("step")
+        if step is None:
+            continue
+        if torch.is_tensor(step):
+            if step.device != parameter.device:
+                parameter_state["step"] = step.to(device=parameter.device)
+        else:
+            parameter_state["step"] = torch.tensor(
+                float(step),
+                dtype=torch.float,
+                device=parameter.device,
+            )
+
+    optimizer._bees_capturable_adam_prepared = True
+    return True
+
+
+def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
+    """Execute Adam eagerly or replay a captured CUDA optimizer step."""
+
+    opts = poca_learner_optimization_options()
+    import torch
+
+    parameters = [
+        parameter
+        for group in optimizer.param_groups
+        for parameter in group["params"]
+    ]
+    trainable = [parameter for parameter in parameters if parameter.requires_grad]
+    if (
+        not trainable
+        or not torch.cuda.is_available()
+        or any(parameter.device.type != "cuda" for parameter in trainable)
+        or any(
+            not parameter.requires_grad and parameter.grad is not None
+            for parameter in parameters
+        )
+    ):
+        _poca_prepare_cuda_capturable_adam(optimizer)
+        optimizer.step()
+        return
+
+    if getattr(optimizer, "_bees_full_cuda_graph_managed", False):
+        _poca_prepare_cuda_capturable_adam(optimizer)
+        optimizer.step()
+        return
+    if not opts.cuda_graphs:
+        _poca_prepare_cuda_capturable_adam(optimizer)
+        optimizer.step()
+        return
+
+    import torch
+
+    if not torch.cuda.is_available():
+        optimizer.step()
+        return
+
+    state = getattr(optimizer, "_bees_cuda_graph_state", None)
+    if state is None:
+        state = {
+            "prepared": False,
+            "graph": None,
+            "signature": None,
+            "learning_rates": None,
+            "captures": 0,
+            "replays": 0,
+            "warmups": 0,
+            "grad_buffers": None,
+        }
+        optimizer._bees_cuda_graph_state = state
+
+    def active_parameters():
+        return [
+            parameter
+            for parameter in parameters
+            if parameter.requires_grad and parameter.grad is not None
+        ]
+
+    def eager_step_and_invalidate() -> None:
+        _poca_prepare_cuda_capturable_adam(optimizer)
+        optimizer.step()
+        state["graph"] = None
+        state["signature"] = None
+        state["learning_rates"] = None
+        state["grad_buffers"] = None
+
+    def migrate_step_state() -> None:
+        _poca_prepare_cuda_capturable_adam(optimizer)
+
+    parameters = active_parameters()
+    if not graph_eligible or not parameters:
+        eager_step_and_invalidate()
+        _POCA_TIMING_STATE.graph_skips = int(
+            getattr(_POCA_TIMING_STATE, "graph_skips", 0)
+        ) + 1
+        return
+
+    needs_state = any(not optimizer.state.get(parameter) for parameter in parameters)
+    if not state["prepared"] or needs_state:
+        # Let eager Adam initialize moments only for parameters that were
+        # active in this minibatch; leave unused parameters without state.
+        eager_step_and_invalidate()
+        migrate_step_state()
+        state["prepared"] = True
+        state["warmups"] += 1
+        _POCA_TIMING_STATE.graph_warmups = int(
+            getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
+        ) + 1
+        return
+
+    migrate_step_state()
+    signature = tuple(
+        (
+            id(parameter),
+            int(parameter.data_ptr()),
+            tuple(parameter.shape),
+            str(parameter.dtype),
+        )
+        for parameter in parameters
+    )
+    learning_rates = tuple(
+        float(group["lr"])
+        for group in optimizer.param_groups
+    )
+
+    if (
+        state["graph"] is not None
+        and state["signature"] == signature
+        and state["learning_rates"] == learning_rates
+    ):
+        replay_started = time.perf_counter()
+        # New autograd gradients are copied to graph-owned buffers only for
+        # the active subset; every other parameter retains grad=None.
+        with torch.no_grad():
+            for parameter, buffer in zip(parameters, state["grad_buffers"]):
+                buffer.copy_(parameter.grad)
+                parameter.grad = buffer
+        state["graph"].replay()
+        state["replays"] += 1
+        _POCA_TIMING_STATE.graph_replays = int(
+            getattr(_POCA_TIMING_STATE, "graph_replays", 0)
+        ) + 1
+        _POCA_TIMING_STATE.graph_adam_replays = int(
+            getattr(_POCA_TIMING_STATE, "graph_adam_replays", 0)
+        ) + 1
+        _poca_record_timing(
+            "cuda_graph_replay_submit",
+            time.perf_counter() - replay_started,
+        )
+        return
+
+    # Capture one real step with stable gradient inputs. Eager backward
+    # uses fresh gradients each minibatch, preserving missing-gradient semantics.
+    # If capture fails, propagate the error rather than double-stepping.
+    capture_started = time.perf_counter()
+    grad_buffers = [torch.empty_like(parameter.grad) for parameter in parameters]
+    with torch.no_grad():
+        for parameter, buffer in zip(parameters, grad_buffers):
+            buffer.copy_(parameter.grad)
+            parameter.grad = buffer
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        optimizer.step()
+    state["graph"] = graph
+    state["signature"] = signature
+    state["learning_rates"] = learning_rates
+    state["grad_buffers"] = grad_buffers
+    state["captures"] += 1
+    _POCA_TIMING_STATE.graph_captures = int(
+        getattr(_POCA_TIMING_STATE, "graph_captures", 0)
+    ) + 1
+    _POCA_TIMING_STATE.graph_adam_captures = int(
+        getattr(_POCA_TIMING_STATE, "graph_adam_captures", 0)
+    ) + 1
+    _poca_record_timing(
+        "cuda_graph_capture",
+        time.perf_counter() - capture_started,
+    )

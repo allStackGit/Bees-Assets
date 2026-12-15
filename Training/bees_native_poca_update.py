@@ -8,56 +8,54 @@ import time
 
 import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import (
-    native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices,
-    _poca_communication_activity, _POCA_ASYNC_UPDATE_STATE,
+    native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices, _POCA_TIMING_STATE,
+    _poca_communication_activity, _poca_record_timing, _POCA_ASYNC_UPDATE_STATE,
     poca_learner_optimization_options,
 )
 from bees_native_poca_optimizer import (
     NativePocaOptimizer, native_poca_normalize_buffer_advantages,
+    native_poca_average_gradients, native_poca_distributed_context,
+    native_poca_global_loss_scales, _poca_optimizer_step,
 )
 from bees_poca_group_cache import _PocaPackedGroupObs
 from bees_poca_minibatch import _PocaMinibatchPrefetcher
 from bees_learner_stall_diagnostics import learner_stage
-from bees_mlagents_ppo_compat import (
-    BEES_OBSERVATION_SIZE,
-    _POCA_GROUP_BATCH_STATE,
+from bees_poca_profiling import (
     _POCA_NSIGHT_STATE,
-    _POCA_TIMING_STATE,
-    _POCA_UPDATE_CACHE_STATE,
-    _POLICY_DIMENSION_MASK_STATE,
-    _PocaCpuMinibatchPreparer,
     _PocaUpdateHardwareProfiler,
-    _bees_movement_activity,
-    _build_bees_policy_dimension_mask,
-    _build_poca_update_tensor_cache,
     _finish_poca_one_update_profile,
-    _native_poca_average_gradients,
-    _native_poca_distributed_context,
-    _native_poca_global_loss_scales,
     _poca_average_timing,
-    _poca_cuda_graph_minibatch_eligible,
     _poca_cuda_timing_begin,
     _poca_cuda_timing_end,
     _poca_cuda_unattributed_distribution,
     _poca_flush_cuda_timings,
-    _poca_full_cuda_graph_update,
-    _poca_groupmate_counts,
-    _poca_inverse_group_size_weights,
     _poca_nsight_begin,
     _poca_nsight_claim_minibatch,
     _poca_nsight_end,
-    _poca_optimizer_step,
-    _poca_parallel_forward,
-    _poca_record_timing,
     _poca_record_variability_history,
+    _poca_timing_distribution,
+    _record_poca_update_busy_seconds,
+    _start_poca_one_update_profile,
+)
+from bees_mlagents_ppo_compat import (
+    BEES_OBSERVATION_SIZE,
+    _POCA_GROUP_BATCH_STATE,
+    _POCA_UPDATE_CACHE_STATE,
+    _POLICY_DIMENSION_MASK_STATE,
+    _PocaCpuMinibatchPreparer,
+    _bees_movement_activity,
+    _build_bees_policy_dimension_mask,
+    _build_poca_update_tensor_cache,
+    _poca_cuda_graph_minibatch_eligible,
+    _poca_full_cuda_graph_update,
+    _poca_groupmate_counts,
+    _poca_inverse_group_size_weights,
+    _poca_parallel_forward,
     _poca_release_cached_update_buffer_fields,
     _poca_release_full_cuda_graph,
-    _poca_timing_distribution,
     _poca_update_workload_profile,
     _promote_poca_update_tensor_cache,
-    _record_poca_update_busy_seconds,
     _select_poca_update_tensor_cache,
-    _start_poca_one_update_profile,
     _structured_training_slot_limits,
 )
 
@@ -173,7 +171,7 @@ def native_poca_update_policy(self):
         - self.hyperparameters.batch_size % self.policy.sequence_length
     )
     batch_size = max(batch_size, self.policy.sequence_length)
-    native_rank, native_workers = _native_poca_distributed_context()
+    native_rank, native_workers = native_poca_distributed_context()
     if (batch_size % native_workers != 0 or
             batch_size // native_workers < self.policy.sequence_length):
         raise ValueError(
@@ -1025,8 +1023,6 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
 
         from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
         from bees_native_poca_optimizer import (
-            native_poca_average_gradients,
-            native_poca_global_loss_scales,
             native_poca_policy_loss,
             native_poca_tensor,
             native_poca_value_loss,
@@ -1256,7 +1252,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
     )
 
     if (
-        _native_poca_distributed_context()[1] == 1
+        native_poca_distributed_context()[1] == 1
         and not getattr(self, "_bees_factorized_poca", False)
         and cached is not None
         and not memories
@@ -1357,7 +1353,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
         log_probs = log_probs.flatten()
 
     started = time.perf_counter()
-    distributed_update = _native_poca_distributed_context()[1] > 1
+    distributed_update = native_poca_distributed_context()[1] > 1
     if distributed_update:
         _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
     baseline_loss = value_loss(
@@ -1437,8 +1433,6 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
         denominators.extend([policy_denominator, entropy_denominator])
         factors = (
             native_poca_global_loss_scales(self, denominators)
-            if native_buffer else
-            _native_poca_global_loss_scales(self, denominators)
         )
         baseline_loss = baseline_loss * factors[0]
         value_loss_value = value_loss_value * factors[1]
@@ -1452,7 +1446,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
     _poca_record_timing("losses", time.perf_counter() - started)
 
     graph_eligible = bool(
-        _native_poca_distributed_context()[1] == 1
+        native_poca_distributed_context()[1] == 1
         and not getattr(self, "_bees_factorized_poca", False)
         and _poca_cuda_graph_minibatch_eligible(cached)
     )
@@ -1486,10 +1480,7 @@ def profiled_poca_update(self, batch, num_sequences, *, collect_stats=True):
     # Synchronous data-parallel MA-POCA: the shared actor and critic
     # backpropagate on each GPU's exclusive minibatch shard, then every
     # rank receives the same mean gradient before advancing Adam.
-    if native_buffer:
-        native_poca_average_gradients(self)
-    else:
-        _native_poca_average_gradients(self)
+    native_poca_average_gradients(self)
 
     started = time.perf_counter()
     cuda_timing = _poca_cuda_timing_begin("optimizer_step")

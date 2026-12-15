@@ -1512,6 +1512,7 @@ def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
             "Training/bees_native_poca_buffer.py",
             "Training/bees_native_poca_optimizer.py",
             "Training/bees_native_poca_update.py",
+            "Training/bees_poca_profiling.py",
             "Training/bees_poca_runtime_state.py",
             "Training/bees_poca_group_cache.py",
             "Training/bees_learner_stall_diagnostics.py",
