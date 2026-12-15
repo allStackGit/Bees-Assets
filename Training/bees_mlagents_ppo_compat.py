@@ -3163,7 +3163,7 @@ def _evaluate_poca_trajectory_batch(
                 current_observations_cpu, normalized_device_inputs = (
                     _poca_normalize_trajectory_for_value(
                         trainer, prepared_current_parts, prepared_current_limits,
-                        current_observations_cpu, prepared_value_input))
+                        current_observations_cpu, prepared_value_input,compact_source))
             from mlagents.torch_utils import default_device
             direct_group_arrays = prepared_group_actions if current_counts.any() else None
             groupmate_actions = ([] if not current_counts.any() else
@@ -4208,7 +4208,7 @@ def _poca_merge_focal_moments(parts, *, source=None):
     return np.stack((mean,m2))
 
 
-def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
+def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None, compact_source=None):
     """Update every stock normalizer channel using bounded device-local tiles.
 
     The compact source is exact, including negative zero and NaNs. Preserve
@@ -4242,7 +4242,7 @@ def _poca_normalize_staged_focal(parts, vectors, *, prepared_moments=None):
     # Compute in float64 on the CPU to avoid cancellation in the merge;
     # the resulting normalizer buffers retain their original float32 ABI.
     moments = (prepared_moments if prepared_moments is not None else
-               _poca_merge_focal_moments(parts))
+               _poca_merge_focal_moments(parts,source=compact_source))
     if moments is not None:
         device_moments = {}
         with torch.no_grad():
@@ -4342,7 +4342,8 @@ def _poca_shared_duel_value(critic, group_obs, group_actions, value_memories=Non
 
 
 def _poca_normalize_trajectory_for_value(trainer, parts, prepared_current_limits,
-                                         current_observations_cpu, prepared_value_input):
+                                         current_observations_cpu, prepared_value_input,
+                                         compact_source=None):
     """Apply the existing normalization under the caller's critic GPU lease."""
     normalization_inputs = {}
     if trainer.is_training:
@@ -4359,7 +4360,8 @@ def _poca_normalize_trajectory_for_value(trainer, parts, prepared_current_limits
             normalized = _poca_normalize_staged_focal(
                 parts,(actor_vector,critic_vector),
                 prepared_moments=(None if prepared_value_input is None else
-                                  prepared_value_input.get("moments")))
+                                  prepared_value_input.get("moments")),
+                compact_source=compact_source)
         if not normalized:
             if current_observations_cpu is None:
                 with learner_stage("trajectory.observations.copy"):
@@ -6078,7 +6080,7 @@ def _prepare_poca_observation_union(chunks):
 
 
 def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, build_lookup=False):
-    """Overlap the largest immutable transfer with the preceding update.
+    """Overlap immutable observations, actions and masks with the preceding update.
 
     The CPU cache remains authoritative until exact FIFO admission. Only
     one preview exists; no extra execution lane or model access is needed.
@@ -6096,14 +6098,20 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
             or not isinstance(groups,_PocaPackedGroupObs) or groups.focal_ids is None
             or not all(p is None or p.values is pool for field in groups.fields for p in field)):
         return
+    # These inputs are fixed by FIFO admission. Scalar targets and
+    # normalization weights remain on the host until the final critic pass.
+    fixed = {key:cache[key] for key in (
+        "continuous_actions","discrete_actions","action_masks","loss_masks",
+        "old_log_probs","dimension_mask","group_continuous","group_discrete")
+        if key in cache}
+    fixed_bytes = _poca_tensor_cache_nbytes(fixed)
     with torch.cuda.device(device):
         free,total = torch.cuda.mem_get_info(device)
         reserve,comparable = _poca_workspace_reserve(
             workspace,_poca_workspace_shape(cache,batch_size),total)
-        # Count actual driver-free bytes only. Reserve room for both the
-        # current optimizer's remaining peak and the upcoming optimizer.
-        # Never trim the allocator or block the active update to admit this.
-        if not comparable or pool.device_bytes+2*reserve>free:
+        # Count actual driver-free bytes only. Keep the existing conservative
+        # workspace reserve, including the fixed input transfer.
+        if not comparable or pool.device_bytes+fixed_bytes+2*reserve>free:
             return
         started = time.perf_counter()
         stream = getattr(_POCA_PREPARATION_LOCAL,"observation_preload_stream",None)
@@ -6113,6 +6121,7 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device)
+                resident_fixed = _poca_move_cache_tensors(fixed,device)
                 if (build_lookup and type(resident) is CompactObservationPool
                         and cache.get("_dual_focal_presence") is not None
                         and _poca_dual_options_compatible()):
@@ -6122,9 +6131,9 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
         except torch.cuda.OutOfMemoryError:
             stream.synchronize()
             return
-        cache["_preloaded_observation_pool"] = resident
+        cache["_preloaded_observation_pool"] = (resident,resident_fixed,fixed_bytes)
         print("[Bees PPO observation preload] "
-              f"bytes={resident.device_bytes} seconds={time.perf_counter()-started:.6f}",
+              f"bytes={resident.device_bytes+fixed_bytes} seconds={time.perf_counter()-started:.6f}",
               flush=True)
 
 
@@ -6403,7 +6412,11 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # These spans already reside on the critic's GPU. Do not count them
     # as bytes requiring admission or retain them after a CPU fallback.
     critic_spans = cache.pop("_critic_value_spans",None)
-    preloaded = cache.pop("_preloaded_observation_pool",None)
+    preload = cache.pop("_preloaded_observation_pool",None)
+    preloaded,preloaded_fixed,preloaded_fixed_bytes = (
+        preload if preload is not None else (None,{},0))
+    # Drop the tuple reference too, so rejected previews can free storage.
+    del preload
     cache_bytes = _poca_tensor_cache_nbytes(cache)
     device = default_device()
     group_cache = cache.get("groupmate_obs")
@@ -6460,10 +6473,11 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     if (preloaded is not None and shared_pool and preloaded.device==device
             and preloaded.shape==cache["current_obs"][0].shape
             and not _POCA_OPTIMIZATIONS.cuda_graphs
-            and cache_bytes-preloaded.device_bytes+reserve_bytes<=free_bytes):
-        preloaded_bytes = preloaded.device_bytes
+            and cache_bytes-preloaded.device_bytes-preloaded_fixed_bytes+reserve_bytes<=free_bytes):
+        preloaded_bytes = preloaded.device_bytes+preloaded_fixed_bytes
     else:
         preloaded = None
+        preloaded_fixed = {}
     needed_bytes = max(0,cache_bytes-preloaded_bytes)
     requested = needed_bytes + (group_cache_bytes if group_candidate else 0)
     # Eager Linux allocations can reuse this process's cached blocks,
@@ -6540,7 +6554,12 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                        getattr(preloaded,"_resident_feature_lookup",None)):
             if tensor is not None:
                 tensor.record_stream(consumer)
+        def record_resident(value):
+            if value.device.type=="cuda":
+                value.record_stream(consumer)
+            return value
         source = dict(cache)
+        source.update(_poca_transform_selected_minibatch(preloaded_fixed,record_resident))
         source["current_obs"] = [preloaded]
     try:
         promoted = _poca_promote_cache(source, device,critic_spans=critic_spans)
@@ -6549,6 +6568,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
             raise
         source = cache
         preloaded = None
+        preloaded_fixed = {}
         torch.cuda.empty_cache()
         print(
             "[Bees PPO timing] GPU tensor cache promotion skipped after CUDA OOM; "
@@ -6560,7 +6580,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     promoted["storage"] = "cuda"
     result["storage"] = "cuda"
     result["copy_seconds"] = time.perf_counter() - started
-    result["preloaded_observation_bytes"] = preloaded_bytes
+    result["preloaded_observation_bytes"] = (preloaded.device_bytes if preloaded is not None else 0)
+    result["preloaded_fixed_bytes"] = (preloaded_fixed_bytes if preloaded is not None else 0)
 
     # The original GTX 1660/WDDM behavior remains the fallback. On a
     # Linux GPU with measured workspace headroom, keep the deduplicated
@@ -10035,15 +10056,16 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             rows //= 2
         if not rows:
             return None
-        source = {
-            "current_obs": observations_cpu,
-            "groupmate_obs": packed_groups if packed_groups is not None else _PocaRaggedGroupObs(
-                tuple(buffer[GroupObsUtil.get_name_at(i)] for i in range(len(observations_cpu)))),
-            "groupmate_counts": counts,
-        }
         if compact_source is not None:
             source = compact_source
-        elif (primary_observations is not None
+        else:
+            source = {
+                "current_obs": observations_cpu,
+                "groupmate_obs": packed_groups if packed_groups is not None else _PocaRaggedGroupObs(
+                    tuple(buffer[GroupObsUtil.get_name_at(i)] for i in range(len(observations_cpu)))),
+                "groupmate_counts": counts,
+            }
+        if (compact_source is None and primary_observations is not None
                 and primary_observations.device == torch.device("cuda", 0)
                 and primary_observations.dtype == observations_cpu[0].dtype
                 and primary_observations.shape == observations_cpu[0].shape
