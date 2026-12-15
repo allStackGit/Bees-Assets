@@ -2410,6 +2410,7 @@ def main(argv=None):
     from bees_poca_runtime_state import POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
     from native_poca_trajectory import (
         NativeEpisodeIdentityIndex,
+            chunked_native_trajectory_events,
         prepare_native_poca_trajectory_batch,
         process_prepared_native_poca_trajectory_batch,
         prefetched_native_rollouts,
@@ -2535,10 +2536,11 @@ def main(argv=None):
                     capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
                     stats=reader_stats, capture_digest=digests[0], journal_digest=digests[1],
                 )
-                # Decode and reconstruct one event ahead. The learner thread
-                # owns episode admission, batching and optimizer state.
-                with prefetched_native_rollouts(trajectory_events(source), reader_timing) as events:
-                    for episode_key, trajectory in events:
+                # Decode and reconstruct one bounded chunk ahead. Grouping
+                # handoffs avoids a thread wakeup for every short trajectory.
+                chunks = chunked_native_trajectory_events(trajectory_events(source))
+                with prefetched_native_rollouts(chunks, reader_timing) as prepared_chunks:
+                    for episode_key, trajectory in chain.from_iterable(prepared_chunks):
                         ingest_started = time.perf_counter()
                         ingest_cpu_started = time.thread_time()
                         if episode_key is not None:

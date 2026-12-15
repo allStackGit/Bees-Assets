@@ -86,7 +86,7 @@ class NativeEpisodeIdentityIndex:
 
 @contextmanager
 def prefetched_native_rollouts(source, timing):
-    """Read one rollout ahead while keeping source ownership on the reader thread."""
+    """Read one item ahead while keeping source ownership on the reader thread."""
     from queue import SimpleQueue
     from threading import Event, Semaphore, Thread
     import time
@@ -146,6 +146,32 @@ def prefetched_native_rollouts(source, timing):
         stopped.set()
         available.release()
         worker.join()
+
+
+def chunked_native_trajectory_events(events, *, max_events=32, max_experiences=256):
+    """Group reader handoffs without retaining an unbounded number of rows."""
+    if max_events < 1 or max_experiences < 1:
+        raise ValueError("native trajectory handoff bounds must be positive")
+    iterator = iter(events)
+    chunk = []
+    experiences = 0
+    try:
+        for event in iterator:
+            count = 0 if event[1] is None else event[1].step_count
+            if chunk and experiences + count > max_experiences:
+                yield chunk
+                chunk, experiences = [], 0
+            chunk.append(event)
+            experiences += count
+            if len(chunk) >= max_events or experiences >= max_experiences:
+                yield chunk
+                chunk, experiences = [], 0
+        if chunk:
+            yield chunk
+    finally:
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
 
 
 def _default_action_mask(shape):
