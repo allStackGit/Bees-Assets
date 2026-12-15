@@ -2362,18 +2362,48 @@ def _complete_poca_trajectory(
         return
 
     import numpy as np
-    from mlagents_envs.side_channel.stats_side_channel import (
-        StatsAggregationMethod,
-    )
-    from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
     from bees_native_poca_optimizer import (
         native_poca_lambda_return,
         native_poca_lambda_return_inplace,
     )
-    from bees_native_poca_buffer import NativePocaBuffer
+    from bees_native_poca_buffer import (
+        NativePocaBuffer,
+        NativePocaFieldKey,
+        NativePocaRewardKeyPrefix,
+    )
     from bees_native_poca_optimizer import NativePocaExtrinsicRewardProvider
 
     native_buffer = isinstance(agent_buffer_trajectory, NativePocaBuffer)
+    if native_buffer:
+        value_estimates_key = lambda name: (
+            NativePocaRewardKeyPrefix.VALUE_ESTIMATES, name,
+        )
+        baseline_estimates_key = lambda name: (
+            NativePocaRewardKeyPrefix.BASELINES, name,
+        )
+        rewards_key = lambda name: (
+            NativePocaRewardKeyPrefix.REWARDS, name,
+        )
+        returns_key = lambda name: (
+            NativePocaRewardKeyPrefix.RETURNS, name,
+        )
+        advantage_key = lambda name: (
+            NativePocaRewardKeyPrefix.ADVANTAGE, name,
+        )
+        environment_rewards_key = NativePocaFieldKey.ENVIRONMENT_REWARDS
+        group_reward_key = NativePocaFieldKey.GROUP_REWARD
+        advantages_key = NativePocaFieldKey.ADVANTAGES
+    else:
+        from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
+
+        value_estimates_key = RewardSignalUtil.value_estimates_key
+        baseline_estimates_key = RewardSignalUtil.baseline_estimates_key
+        rewards_key = RewardSignalUtil.rewards_key
+        returns_key = RewardSignalUtil.returns_key
+        advantage_key = RewardSignalUtil.advantage_key
+        environment_rewards_key = BufferKey.ENVIRONMENT_REWARDS
+        group_reward_key = BufferKey.GROUP_REWARD
+        advantages_key = BufferKey.ADVANTAGES
 
     agent_id = trajectory.agent_id
     reward_signals = getattr(trainer, "reward_signals", None)
@@ -2384,12 +2414,10 @@ def _complete_poca_trajectory(
         lambd = trainer.hyperparameters.lambd
 
     for name, values in value_estimates.items():
-        agent_buffer_trajectory[
-            RewardSignalUtil.value_estimates_key(name)
-        ].extend(values)
-        agent_buffer_trajectory[
-            RewardSignalUtil.baseline_estimates_key(name)
-        ].extend(baseline_estimates[name])
+        agent_buffer_trajectory[value_estimates_key(name)].extend(values)
+        agent_buffer_trajectory[baseline_estimates_key(name)].extend(
+            baseline_estimates[name]
+        )
         _add_optional_poca_stat(
             trainer,
             "_stats_reporter",
@@ -2406,16 +2434,14 @@ def _complete_poca_trajectory(
         )
 
     trainer.collected_rewards["environment"][agent_id] += np.sum(
-        agent_buffer_trajectory[BufferKey.ENVIRONMENT_REWARDS]
+        agent_buffer_trajectory[environment_rewards_key]
     )
     trainer.collected_group_rewards[agent_id] += np.sum(
-        agent_buffer_trajectory[BufferKey.GROUP_REWARD]
+        agent_buffer_trajectory[group_reward_key]
     )
 
     for name, reward_signal in reward_signals.items():
-        rewards_field = agent_buffer_trajectory[
-            RewardSignalUtil.rewards_key(name)
-        ]
+        rewards_field = agent_buffer_trajectory[rewards_key(name)]
         if (
             native_buffer
             and isinstance(reward_signal, NativePocaExtrinsicRewardProvider)
@@ -2439,13 +2465,11 @@ def _complete_poca_trajectory(
     advantage_count = 0
     for name in reward_signals:
         local_rewards = np.asarray(
-            agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)],
+            agent_buffer_trajectory[rewards_key(name)],
             dtype=np.float32,
         )
         baseline_estimate = np.asarray(
-            agent_buffer_trajectory[
-                RewardSignalUtil.baseline_estimates_key(name)
-            ],
+            agent_buffer_trajectory[baseline_estimates_key(name)],
             dtype=np.float32,
         )
         value_rows = value_estimates[name]
@@ -2460,9 +2484,7 @@ def _complete_poca_trajectory(
             v_estimates = value_rows
         else:
             v_estimates = np.asarray(
-                agent_buffer_trajectory[
-                    RewardSignalUtil.value_estimates_key(name)
-                ],
+                agent_buffer_trajectory[value_estimates_key(name)],
                 dtype=np.float32,
             )
 
@@ -2487,10 +2509,10 @@ def _complete_poca_trajectory(
             np.asarray(lambd_returns)
             - np.asarray(baseline_estimate)
         )
-        agent_buffer_trajectory[RewardSignalUtil.returns_key(name)].set(
+        agent_buffer_trajectory[returns_key(name)].set(
             lambd_returns
         )
-        agent_buffer_trajectory[RewardSignalUtil.advantage_key(name)].set(
+        agent_buffer_trajectory[advantage_key(name)].set(
             local_advantage
         )
         if global_advantages is None:
@@ -2513,7 +2535,7 @@ def _complete_poca_trajectory(
         np.float32(advantage_count),
         out=global_advantages,
     )
-    agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
+    agent_buffer_trajectory[advantages_key].set(global_advantages)
     append_native_buffer = getattr(trainer, "append_trajectory_buffer", None)
     if append_native_buffer is None:
         trainer._append_to_update_buffer(agent_buffer_trajectory)
