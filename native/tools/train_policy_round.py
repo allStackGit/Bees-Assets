@@ -20,7 +20,7 @@ import socket
 import subprocess
 import sys
 import threading
-from tempfile import TemporaryDirectory, NamedTemporaryFile
+from tempfile import TemporaryDirectory, NamedTemporaryFile, TemporaryFile
 import time
 import traceback
 import uuid
@@ -48,7 +48,7 @@ from native_distributed_collection import (
 )
 from transfer_policy_bundle import artifact_paths, verify_bundle_files
 from native_windows_rollout_job import (
-    bind_linux_session_parent, owned_process_signals, start_windows_owned_process,
+    bind_linux_session_parent, owned_process_signals, run_owned_native_process, start_windows_owned_process,
     stop_unassigned_windows_process,
 )
 from native_gpu_allocation import (
@@ -848,6 +848,33 @@ def verified_gpu_forwards(log_path):
     return evidence
 
 
+def build_native_rollout_binary():
+    """Build once and use Cargo's actual artifact path for every rollout."""
+    project = Path(__file__).resolve().parents[1] / "Cargo.toml"
+    build_args = native_cargo_release_args(project.parents[1])
+    if "--locked" not in build_args:
+        build_args = ["--locked", *build_args]
+    command = [
+        "cargo", "build", "--release", *build_args,
+        "--message-format=json-render-diagnostics", "--manifest-path", str(project),
+        "-p", "bees-host", "--example", "policy_rollout",
+    ]
+    artifacts = set()
+    with TemporaryFile(mode="w+", encoding="utf-8") as output:
+        run_owned_native_process(command, stdout=output)
+        output.seek(0)
+        for line in output:
+            message = json.loads(line)
+            if (message.get("reason") == "compiler-artifact" and
+                    message.get("target", {}).get("name") == "policy_rollout" and
+                    "example" in message["target"].get("kind", []) and
+                    message.get("executable")):
+                artifacts.add(Path(message["executable"]).resolve(strict=True))
+    if len(artifacts) != 1:
+        raise ValueError("Cargo did not produce one native policy rollout executable")
+    return artifacts.pop()
+
+
 def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
                           gpu_ids=None, gpu_mask=None, leased_gpu_inference=False,
                           leased_gpu_count=1, resume=False):
@@ -869,7 +896,10 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
     gpu_proofs = {}
     gpu_requested = gpu_ids is not None or leased_gpu_inference
     settled = set()
-    resources = RolloutProcessSampler(simulator_via_cargo=command[0] == "cargo")
+    if command is None and (not resume or any(
+            not Path(shard["rollout_summary"]).is_file() for shard, _ in shards)):
+        command = [str(build_native_rollout_binary())]
+    resources = RolloutProcessSampler(simulator_via_cargo=False)
     with ExitStack() as files:
         try:
             for index, (shard, config_path) in enumerate(shards):
@@ -893,7 +923,7 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
                 worker_environment = rollout_worker_environment(
                     gpu_ids, gpu_mask, index, leased_gpu_inference, leased_gpu_count,
                 )
-                if sys.platform == "linux" and command[0] != "cargo":
+                if sys.platform == "linux":
                     # The compiled rollout can retire if this supervisor is
                     # killed before it can clean up its owned process groups.
                     worker_environment["BEES_NATIVE_ROLLOUT_PARENT_PID"] = str(os.getpid())
@@ -1994,12 +2024,7 @@ def main() -> None:
         binary = args.rollout_binary.resolve(strict=True)
         command = [str(binary)]
     else:
-        project = Path(__file__).resolve().parents[1] / "Cargo.toml"
-        command = [
-            "cargo", "run", "--release", *native_cargo_release_args(project.parents[1]),
-            "--manifest-path", str(project),
-            "-p", "bees-host", "--example", "policy_rollout", "--",
-        ]
+        command = None
 
     config = source_config(run_path, manifest, output)
     # Check the actual bytes selected by the resident policy worker, not
