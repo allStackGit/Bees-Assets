@@ -6641,17 +6641,19 @@ def install_inactive_continuous_action_masking(
 ) -> Optional[Callable]:
     """Install Bees policy kernels and optional legacy trainer integration."""
 
-    from mlagents.trainers.buffer import BufferKey
-    from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
-    from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
     from mlagents.trainers.torch_entities.networks import Critic
     from mlagents.trainers.torch_entities.decoders import ValueHeads
     from mlagents.trainers.torch_entities.utils import ModelUtils
     if trainer_hooks:
+        from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
+        from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
         from mlagents.trainers.poca.trainer import POCATrainer
         from mlagents.trainers.torch_entities.components.bc.module import BCModule
+    else:
+        TorchPOCAOptimizer = None
+        TorchPPOOptimizer = None
 
     global _ORIGINAL_ACTION_MODEL_FORWARD
     global _ORIGINAL_ACTION_MODEL_EVALUATE
@@ -6681,12 +6683,12 @@ def install_inactive_continuous_action_masking(
 
     original_forward = ActionModel.forward
     original_evaluate = ActionModel.evaluate
-    original_ppo_update = TorchPPOOptimizer.update
-    original_poca_update = TorchPOCAOptimizer.update
-    original_poca_trajectory_values = (
-        TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates
-    )
     if trainer_hooks:
+        original_ppo_update = TorchPPOOptimizer.update
+        original_poca_update = TorchPOCAOptimizer.update
+        original_poca_trajectory_values = (
+            TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates
+        )
         original_poca_update_policy = POCATrainer._update_policy
         original_poca_advance = POCATrainer.advance
         original_poca_save_model = POCATrainer.save_model
@@ -6694,6 +6696,9 @@ def install_inactive_continuous_action_masking(
         original_poca_update_end_episode_stats = POCATrainer._update_end_episode_stats
         original_poca_process_trajectory = POCATrainer._process_trajectory
     else:
+        original_ppo_update = None
+        original_poca_update = None
+        original_poca_trajectory_values = None
         original_poca_update_policy = None
         original_poca_advance = None
         original_poca_save_model = None
@@ -8680,6 +8685,8 @@ def install_inactive_continuous_action_masking(
             action_mask_key = NativePocaFieldKey.ACTION_MASK
             discrete_action_key = NativePocaFieldKey.DISCRETE_ACTION
         else:
+            from mlagents.trainers.buffer import BufferKey
+
             action_mask_key = BufferKey.ACTION_MASK
             discrete_action_key = BufferKey.DISCRETE_ACTION
         action_masks = ModelUtils.list_to_tensor(batch[action_mask_key])
@@ -8928,7 +8935,7 @@ def install_inactive_continuous_action_masking(
             returns_prefix = NativePocaRewardKeyPrefix.RETURNS
             baselines_prefix = NativePocaRewardKeyPrefix.BASELINES
         else:
-            from mlagents.trainers.buffer import RewardSignalUtil
+            from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
 
             from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
 
@@ -9512,12 +9519,12 @@ def install_inactive_continuous_action_masking(
 
     ActionModel.forward = masked_forward
     ActionModel.evaluate = masked_evaluate
-    TorchPPOOptimizer.update = masked_ppo_update
-    TorchPOCAOptimizer.update = masked_poca_update
-    TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
-        compact_poca_trajectory_values
-    )
     if trainer_hooks:
+        TorchPPOOptimizer.update = masked_ppo_update
+        TorchPOCAOptimizer.update = masked_poca_update
+        TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
+            compact_poca_trajectory_values
+        )
         POCATrainer._update_policy = weighted_poca_update_policy
     _NATIVE_POCA_UPDATE_POLICY = weighted_poca_update_policy
 
@@ -9589,22 +9596,23 @@ def restore_inactive_continuous_action_masking() -> None:
     if _ORIGINAL_ACTION_MODEL_FORWARD is None:
         return
 
-    from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
-    from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
     from mlagents.trainers.torch_entities.utils import ModelUtils
     if _TRAINER_HOOKS_INSTALLED:
+        from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
+        from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
         from mlagents.trainers.poca.trainer import POCATrainer
         from mlagents.trainers.torch_entities.components.bc.module import BCModule
 
     ActionModel.forward = _ORIGINAL_ACTION_MODEL_FORWARD
     ActionModel.evaluate = _ORIGINAL_ACTION_MODEL_EVALUATE
-    TorchPPOOptimizer.update = _ORIGINAL_PPO_UPDATE
-    TorchPOCAOptimizer.update = _ORIGINAL_POCA_UPDATE
-    TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
-        _ORIGINAL_POCA_TRAJECTORY_VALUES
-    )
+    if _TRAINER_HOOKS_INSTALLED:
+        TorchPPOOptimizer.update = _ORIGINAL_PPO_UPDATE
+        TorchPOCAOptimizer.update = _ORIGINAL_POCA_UPDATE
+        TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
+            _ORIGINAL_POCA_TRAJECTORY_VALUES
+        )
     _NATIVE_POCA_UPDATE_POLICY = None
     _NATIVE_POCA_OPTIMIZER_TYPE = None
     if _TRAINER_HOOKS_INSTALLED:
