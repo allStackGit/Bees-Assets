@@ -207,6 +207,26 @@ def _capture_episode_row_groups(columns, *, grouped_first=False):
         yield (int(world[row]), int(episode[row])), indices
 
 
+def _capture_group_members(members):
+    """Keep normal uint64 agent IDs compact and searchable in batches."""
+    if all(type(agent) is int and 0 <= agent < 1 << 64 for agent in members):
+        return np.sort(np.asarray(members, dtype=np.uint64))
+    return frozenset(members)
+
+
+def _capture_group_members_valid(members, agents):
+    agents = agents[agents != 0]
+    if not len(agents):
+        return True
+    if isinstance(members, frozenset):
+        return all(int(agent) in members for agent in np.unique(agents))
+    if not len(members):
+        return False
+    positions = np.searchsorted(members, agents)
+    return bool(np.all(positions < len(members)) and
+                np.all(members[positions] == agents))
+
+
 def _validate_finite_observations(rows):
     """Check capture observations in bounded vectorized blocks."""
     observations = rows["observations"]
@@ -1013,7 +1033,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 members_by_team = decision_members_by_episode.get(key)
                 if members_by_team is None:
                     members_by_team = {
-                        side: frozenset(members)
+                        side: _capture_group_members(members)
                         for side, members in context["group_agents_by_team"].items()
                     }
                     decision_members_by_episode[key] = members_by_team
@@ -1027,8 +1047,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     if np.any(slots[team_rows] != context["model_slots_by_team"][team_key]):
                         raise ValueError("decision disagrees with its authored episode")
                     members = members_by_team[team_key]
-                    if any(int(agent) not in members for agent in np.unique(agents[team_rows])
-                           if agent != 0):
+                    if not _capture_group_members_valid(members, agents[team_rows]):
                         raise ValueError("decision references an unregistered MA-POCO group agent")
                 grouped = agents != 0
                 if stats is not None:
