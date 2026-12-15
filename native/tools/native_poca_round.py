@@ -494,10 +494,11 @@ class NativePocaRound:
     def update_buffer_capacity(self):
         # PPO collection stops after the threshold is crossed, so the last
         # accepted trajectory may take the buffer up to one horizon beyond
-        # buffer_size. Recurrent rows can add at most one partial sequence.
+        # buffer_size. Recurrent padding is applied per trajectory; in the
+        # worst case each accepted one-step trajectory takes a full sequence.
         capacity = self.hyperparameters.buffer_size + self.trajectory_chunk_size
         if self.sequence_length is not None:
-            capacity += self.sequence_length - 1
+            capacity *= self.sequence_length
         return capacity
 
     def complete_episode(self, agent_id):
