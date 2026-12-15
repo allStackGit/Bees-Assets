@@ -2751,14 +2751,30 @@ class _PocaPackedGroupObs:
 class _PocaPreparedGroupPosition:
     """Compact selected group rows plus their destination minibatch rows."""
 
-    __slots__ = ("valid_rows", "values", "source_values", "source_ids")
+    __slots__ = ("valid_rows", "_values", "source_values", "source_ids")
 
     def __init__(self, valid_rows, values, source_values=None, source_ids=None) -> None:
         self.valid_rows = valid_rows
-        self.values = values
+        self._values = values
         # Retain the packed pool while its row identities are in use.
         self.source_values = source_values
         self.source_ids = source_ids
+
+    @property
+    def values(self):
+        if self._values is None:
+            import torch
+
+            indices = torch.as_tensor(self.source_ids, dtype=torch.long)
+            values = torch.empty(
+                (len(indices), *self.source_values.shape[1:]),
+                dtype=self.source_values.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            torch.index_select(self.source_values, 0, indices, out=values)
+            self._values = values
+        return self._values
 
 
 class _PocaPreparedGroupObs:
@@ -4106,6 +4122,7 @@ def _poca_prepare_compact_group_obs(
     groupmate_counts,
     *,
     factorized: bool = False,
+    defer_packed_values: bool = False,
 ):
     """Select only real group rows on CPU; leave minibatch padding for CUDA."""
 
@@ -4152,12 +4169,18 @@ def _poca_prepare_compact_group_obs(
                     copy=False,
                 )
                 source_values = packed_position.values
-                selected_indices = torch.as_tensor(
-                    selected_ids,
-                    dtype=torch.long,
-                    device=source_values.device,
-                )
-                if source_values.device.type == "cpu":
+                if source_values.device.type != "cpu":
+                    raise RuntimeError(
+                        "POCA CPU group preparation received a non-CPU packed cache."
+                    )
+                if defer_packed_values:
+                    if selected_ids.size and (
+                        selected_ids.min() < 0 or selected_ids.max() >= source_values.shape[0]
+                    ):
+                        raise RuntimeError("POCA packed group lookup is out of range.")
+                    values = None
+                else:
+                    selected_indices = torch.as_tensor(selected_ids, dtype=torch.long)
                     values = torch.empty(
                         (len(selected_ids), *source_values.shape[1:]),
                         dtype=source_values.dtype,
@@ -4166,12 +4189,6 @@ def _poca_prepare_compact_group_obs(
                     )
                     torch.index_select(
                         source_values, 0, selected_indices, out=values,
-                    )
-                else:
-                    values = source_values.index_select(0, selected_indices)
-                if values.device.type != "cpu":
-                    raise RuntimeError(
-                        "POCA CPU group preparation received a non-CPU packed cache."
                     )
             else:
                 compact = np.stack(
@@ -4398,6 +4415,7 @@ def _poca_select_group_prepare_source(source, indices):
             factorized=bool(
                 source.get("factorized_group_obs", False)
             ),
+            defer_packed_values=not source.get("factorized_group_obs", False),
         ),
         "groupmate_counts": counts,
     }
@@ -4757,38 +4775,46 @@ def _poca_build_observation_dedup_plan(cached):
                     torch.empty((0,), dtype=torch.long)
                 )
                 continue
-            values = prepared_position.values
-            if (
-                values.device.type != "cpu"
-                or values.ndim != 2
-                or int(values.shape[1]) != BEES_OBSERVATION_SIZE
-            ):
-                return None
-            member_rows = np.asarray(
-                values.detach().numpy(),
-                dtype=np.float32,
-            )
-            compact_inverse = np.empty(
-                (member_rows.shape[0],),
-                dtype=np.int64,
-            )
             source_values = prepared_position.source_values
             source_ids = prepared_position.source_ids
             if source_values is not None and source_ids is not None:
+                if (
+                    source_values.device.type != "cpu"
+                    or source_values.ndim != 2
+                    or int(source_values.shape[1]) != BEES_OBSERVATION_SIZE
+                ):
+                    return None
                 # Packed pool IDs were assigned only after exact float-bit
-                # equality. Intern each pool row once across all positions.
-                pool_ids = packed_row_ids.setdefault(id(source_values), {})
+                # equality. Read the pool directly without gathering a full
+                # observation for every occurrence in the minibatch.
+                pool = packed_row_ids.get(id(source_values))
+                if pool is None:
+                    pool = (np.asarray(source_values.detach().numpy(), dtype=np.float32), {})
+                    packed_row_ids[id(source_values)] = pool
+                pool_rows, pool_ids = pool
+                compact_inverse = np.empty(len(source_ids), dtype=np.int64)
                 for compact_index, source_id in enumerate(source_ids):
                     source_id = int(source_id)
                     unique_index = pool_ids.get(source_id)
                     if unique_index is None:
-                        unique_index = intern(member_rows[compact_index])
+                        unique_index = intern(pool_rows[source_id])
                         pool_ids[source_id] = unique_index
                     compact_inverse[compact_index] = unique_index
+                member_count = len(source_ids)
             else:
+                values = prepared_position.values
+                if (
+                    values.device.type != "cpu"
+                    or values.ndim != 2
+                    or int(values.shape[1]) != BEES_OBSERVATION_SIZE
+                ):
+                    return None
+                member_rows = np.asarray(values.detach().numpy(), dtype=np.float32)
+                compact_inverse = np.empty(member_rows.shape[0], dtype=np.int64)
                 for compact_index, row in enumerate(member_rows):
                     compact_inverse[compact_index] = intern(row)
-            input_rows += int(member_rows.shape[0])
+                member_count = member_rows.shape[0]
+            input_rows += int(member_count)
             group_inverse.append(torch.from_numpy(compact_inverse))
     else:
         for position, member in enumerate(cached.get("groupmate_obs", ())):
@@ -4903,9 +4929,8 @@ def _poca_pin_selected_minibatch(cached):
         cached.get("prepared_groupmate_obs"),
         cached.get("observation_dedup"),
     ):
-        # Only the unique observations are consumed by the critic. Keep the
-        # redundant prepared values on ordinary CPU memory instead of pinning
-        # another full-width copy for every queued minibatch.
+        # The unique observations own the values. Leave prepared rows deferred
+        # or unpinned when only their validity information is needed.
         selected = {
             key: value
             for key, value in cached.items()
