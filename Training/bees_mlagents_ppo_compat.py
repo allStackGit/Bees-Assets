@@ -2294,11 +2294,16 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
 
                 observation_field = ObsUtil.from_buffer(merged, 1)[0]
             stage_observations = getattr(trainer, "stage_observations", None)
-            staged = (
-                stage_observations(trajectories, buffers)
-                if isinstance(merged, NativePocaBuffer) and stage_observations is not None
-                else None
-            )
+            staged = None
+            if isinstance(merged, NativePocaBuffer):
+                if stage_observations is not None:
+                    staged = stage_observations(trajectories, buffers)
+                else:
+                    update_buffer = getattr(trainer, "update_buffer", None)
+                    if (isinstance(update_buffer, NativePocaBuffer) and
+                        trainer.should_still_train and not trainer.policy.use_recurrent and
+                        trainer.get_step + merged_experiences <= trainer.get_max_steps):
+                        staged = update_buffer.stage_observations(buffers)
             if staged is None:
                 current_observations_cpu = _poca_bounded_observation_tensor(
                     observation_field,

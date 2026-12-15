@@ -1561,14 +1561,17 @@ class NativePocaBuffer(MutableMapping):
         for key in keys:
             if (key == (NativePocaObservationPrefix.OBSERVATION, 0) and
                     self._staged_observation_segments):
-                source, count = self._staged_observation_segments[0]
-                if source is not source_buffer[key]:
-                    raise ValueError("native POCA staged observations are out of order")
-                target = self._fields[key]
-                target._length += count
-                self._staged_observation_segments.popleft()
+                self._commit_staged_observations(source_buffer[key])
                 continue
             self._append_field_segment(key, source_buffer[key])
+
+    def _commit_staged_observations(self, field):
+        source, count = self._staged_observation_segments[0]
+        if source is not field or len(field) != count:
+            raise ValueError("native POCA staged observations are out of order")
+        key = (NativePocaObservationPrefix.OBSERVATION, 0)
+        self._fields[key]._length += count
+        self._staged_observation_segments.popleft()
 
     def stage_observations(self, buffers):
         """Copy a batch straight into unused update storage for critic inference.
@@ -1635,6 +1638,12 @@ class NativePocaBuffer(MutableMapping):
                 # Preserve the installed ML-Agents buffer's validation error.
                 field.get_batch(batch_size=count, training_length=sequence)
             selected = count * sequence
+            if (key == (NativePocaObservationPrefix.OBSERVATION, 0) and
+                    self._staged_observation_segments):
+                if sequence != 1 or selected != length:
+                    raise ValueError("staged POCA observations require a full sequence")
+                self._commit_staged_observations(field)
+                continue
             if selected <= 0:
                 continue
             if selected > length:
