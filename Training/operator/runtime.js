@@ -91,7 +91,7 @@ function pruneLearnerPythonRuntimes(extraExecutables = [], keepNewest = 3) {
 
 function ensureLearnerPython(config, requirementsRoot = '') {
     const root = requirementsRoot ? path.resolve(requirementsRoot) : path.join(paths.assetsRoot, 'Training');
-    const learnerRequirements = path.join(root, 'bees_learner_requirements.txt');
+    const learnerRequirements = path.join(root, 'bees_native_learner_requirements.txt');
     const remoteRequirements = path.join(root, 'bees_remote_requirements.txt');
     if (!exists(learnerRequirements)) {
         throw new Error('Learner Python requirements are missing: ' + learnerRequirements);
@@ -122,7 +122,7 @@ function ensureLearnerPython(config, requirementsRoot = '') {
 
     const stampPath = path.join(venvRoot, 'bees-requirements.sha256');
     const currentStamp = exists(stampPath) ? readText(stampPath).trim() : '';
-    const preflight = 'import sys, mlagents, torch, numpy, onnxruntime, psutil; raise SystemExit(0 if sys.version_info[:2] == (3,10) else 1)';
+    const preflight = 'import sys, torch, numpy, yaml, onnxruntime, psutil; raise SystemExit(0 if sys.version_info[:2] == (3,10) else 1)';
     let importsOk = currentStamp === requirementsHash && testPythonCode(venvPython, preflight);
 
     if (!importsOk) {

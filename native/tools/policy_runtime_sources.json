@@ -6,18 +6,8 @@
     "native/tools/native_training_artifacts.py"
   ],
   "mlagents": [
-    "Training/bees_mlagents_ppo_compat.py",
     "Training/bees_native_actor.py",
-    "Training/bees_native_critic.py",
     "Training/bees_native_policy_contract.py",
-    "Training/bees_native_structure.py",
-    "Training/bees_native_poca_buffer.py",
-    "Training/bees_native_poca_optimizer.py",
-    "Training/bees_native_poca_update.py",
-    "Training/bees_mlagents_structured_policy.py",
-    "Training/bees_mlagents_factorized_poca.py",
-    "Training/bees_learner_stall_diagnostics.py",
-    "Training/bees_log_categories.py",
-    "Training/bees_process_safety.py"
+    "Training/bees_native_structure.py"
   ]
 }

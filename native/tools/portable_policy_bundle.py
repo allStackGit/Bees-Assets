@@ -36,8 +36,9 @@ def source_policy_runtime(run_path: Path, run: dict, runtime_files: dict,
     """Pin the real native inference code, not a mutable external checkout.
 
     The worker imports its native GPU allocation and artifact helpers and,
-    only for ML-Agents checkpoints, the shared Training actor modules.
-    Python/Torch/ML-Agents are installed platform dependencies; we never
+    for checkpoints using the historical ML-Agents backend label, the
+    shared native Training actor modules. Python and Torch are installed
+    platform dependencies; we never
     copy a machine-specific virtual environment or executable.
     """
     worker = existing_artifact(run_path, run.get("policy_worker"))

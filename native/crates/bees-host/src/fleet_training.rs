@@ -1041,7 +1041,7 @@ pub(super) fn training_available() -> bool {
 fn preflight_training_python(python: &std::ffi::OsStr) -> Result<(), Box<dyn Error>> {
     const CHECK: &str = concat!(
         "import importlib.util, sys\n",
-        "required = ('numpy', 'torch', 'mlagents', 'mlagents_envs', 'onnxruntime', 'psutil')\n",
+        "required = ('numpy', 'torch', 'yaml', 'onnxruntime', 'psutil')\n",
         "missing = [name for name in required if importlib.util.find_spec(name) is None]\n",
         "if missing:\n",
         " print('Missing MA-POCA packages: ' + ', '.join(missing))\n",
@@ -1056,7 +1056,7 @@ fn preflight_training_python(python: &std::ffi::OsStr) -> Result<(), Box<dyn Err
             String::from_utf8_lossy(&result.stderr).trim().to_owned()
         } else { message };
         return Err(invalid(format!(
-            "native fleet training needs its MA-POCA Python packages; install Training/bees_learner_requirements.txt or configure BEES_NATIVE_PYTHON{}",
+            "native fleet training needs its MA-POCA Python packages; install Training/bees_native_learner_requirements.txt or configure BEES_NATIVE_PYTHON{}",
             if detail.is_empty() { String::new() } else { format!(" ({detail})") },
         )).into());
     }

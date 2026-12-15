@@ -220,7 +220,7 @@ class NativeBeesActionModel(nn.Module):
 
     @staticmethod
     def _masked_logits(logits, allow_mask):
-        return logits * allow_mask - 1.0e8 * (-allow_mask + 1.0)
+        return logits * allow_mask - 1.0e8 * (-1.0 * allow_mask + 1.0)
 
     def _get_dists(self, inputs: torch.Tensor, masks: torch.Tensor):
         global_encoding = inputs[:, :FACTION_TRUNK_SIZE]
