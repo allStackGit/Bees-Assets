@@ -263,6 +263,7 @@ def native_poca_policy_loss(
     sample_weights=None,
 ):
     """Apply Bees' clipped policy loss, including inactive action dimensions."""
+    import math
     import torch
 
     dimension_masked = (dimension_mask is not None and
@@ -276,7 +277,12 @@ def native_poca_policy_loss(
     # Mask before exp: an inactive log ratio can overflow or be undefined,
     # and multiplying its loss by zero afterward still produces NaN gradients.
     log_ratio = torch.where(active, log_probs - old_log_probs, 0.0)
-    ratio = torch.exp(log_ratio)
+    # Positive advantages already saturate at the upper PPO clip. Avoid
+    # exponentiating that region, where overflow can poison the backward pass
+    # even though the clipped objective itself is finite.
+    saturated = (advantages.unsqueeze(-1) >= 0) & (log_ratio > math.log1p(epsilon))
+    safe_log_ratio = torch.where(saturated, 0.0, log_ratio)
+    ratio = torch.where(saturated, 1.0 + epsilon, torch.exp(safe_log_ratio))
     if dimension_masked:
         advantage = advantages.unsqueeze(-1)
         unclipped = ratio * advantage
