@@ -2066,25 +2066,7 @@ def synchronized_native_model_digest(modules, torch):
         tagged_header(tag, len(value))
         digest.update(value)
 
-    def tensor_blocks(value, max_elements):
-        """Yield bounded blocks in logical row-major order, including strided tensors."""
-        if not value.numel():
-            return
-        if value.is_contiguous():
-            flat = value.view(-1)
-            for start in range(0, flat.numel(), max_elements):
-                yield flat[start:start + max_elements]
-        elif value.numel() <= max_elements:
-            yield value.contiguous().view(-1)
-        else:
-            row_elements = value.numel() // value.shape[0]
-            if row_elements > max_elements:
-                for index in range(value.shape[0]):
-                    yield from tensor_blocks(value[index], max_elements)
-            else:
-                rows = max(1, max_elements // row_elements)
-                for start in range(0, value.shape[0], rows):
-                    yield value[start:start + rows].contiguous().view(-1)
+    from bees_native_poca_optimizer import native_checkpoint_tensor_blocks
 
     def feed(value):
         if isinstance(value, torch.Tensor):
@@ -2096,7 +2078,7 @@ def synchronized_native_model_digest(modules, torch):
             # Bound both device compaction and host staging. The single
             # length prefix and logical byte order match the full encoding.
             chunk_elements = max(1, (8 * 1024 * 1024) // item_size)
-            for block in tensor_blocks(value, chunk_elements):
+            for block in native_checkpoint_tensor_blocks(value, chunk_elements):
                 cpu = block.to(device="cpu")
                 if (cpu.is_floating_point() or cpu.is_complex()) and not bool(
                     torch.isfinite(cpu).all().item()

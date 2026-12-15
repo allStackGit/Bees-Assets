@@ -993,8 +993,31 @@ class NativePocaDecayedValue:
         raise ValueError(f"unsupported native POCA schedule: {self.schedule}")
 
 
+def native_checkpoint_tensor_blocks(value, max_elements):
+    """Yield bounded contiguous blocks in logical row-major order."""
+    if max_elements < 1:
+        raise ValueError("checkpoint block size must be positive")
+    if not value.numel():
+        return
+    if value.is_contiguous():
+        flat = value.view(-1)
+        for start in range(0, flat.numel(), max_elements):
+            yield flat[start:start + max_elements]
+    elif value.numel() <= max_elements:
+        yield value.contiguous().view(-1)
+    else:
+        row_elements = value.numel() // value.shape[0]
+        if row_elements > max_elements:
+            for index in range(value.shape[0]):
+                yield from native_checkpoint_tensor_blocks(value[index], max_elements)
+        else:
+            rows = max(1, max_elements // row_elements)
+            for start in range(0, value.shape[0], rows):
+                yield value[start:start + rows].contiguous().view(-1)
+
+
 def native_checkpoint_is_finite(state, torch):
-    """Check numeric checkpoint state with one host synchronization per device."""
+    """Check bounded tensor blocks with one host synchronization per device."""
     import math
 
     checks = {}
@@ -1002,9 +1025,14 @@ def native_checkpoint_is_finite(state, torch):
     def visit(value):
         if isinstance(value, torch.Tensor):
             if value.is_floating_point() or value.is_complex():
-                checks.setdefault(value.device, []).append(
-                    torch.isfinite(value.detach()).all()
-                )
+                value = value.detach()
+                limit = max(1, (8 * 1024 * 1024) // value.element_size())
+                for block in native_checkpoint_tensor_blocks(value, limit):
+                    finite = torch.isfinite(block).all()
+                    previous = checks.get(value.device)
+                    checks[value.device] = (
+                        finite if previous is None else torch.logical_and(previous, finite)
+                    )
         elif isinstance(value, dict):
             for item in value.values():
                 if not visit(item):
@@ -1019,7 +1047,7 @@ def native_checkpoint_is_finite(state, torch):
 
     if not visit(state):
         return False
-    return all(bool(torch.stack(flags).all().item()) for flags in checks.values())
+    return all(bool(flag.item()) for flag in checks.values())
 
 
 class NativePocaOptimizer:
