@@ -6538,25 +6538,116 @@ def _poca_take_observation_storage(optimizer, pool, device):
     return pool.reusable_storage(spare, device)
 
 
-def _poca_retire_observation_storage(optimizer, pool, device_index, reserve):
-    """Retain capacity, not observations, after the existing device barrier."""
+_POCA_STATIC_COLUMNS = (
+    "continuous_actions","discrete_actions","action_masks","loss_masks",
+    "old_log_probs","dimension_mask","group_continuous","group_discrete",
+    "compact_group_actions",
+)
+_POCA_FIXED_COLUMNS = _POCA_STATIC_COLUMNS + (
+    "advantages","returns","old_values","old_baselines","movement_activity","sample_weights",
+)
+
+
+def _poca_fixed_columns(cache, *, static=False):
+    return {key:cache[key] for key in (_POCA_STATIC_COLUMNS if static else _POCA_FIXED_COLUMNS)
+            if key in cache}
+
+
+def _poca_fixed_source(cache):
+    return {**_poca_fixed_columns(cache), **{
+        key:cache[key] for key in ("groupmate_counts","faction_values","slot_limits","row_work")
+        if key in cache}}
+
+
+def _poca_fixed_tensor_leaves(value, path=()):
+    from mlagents.torch_utils import torch
+    if isinstance(value,torch.Tensor):
+        yield path,value
+    elif isinstance(value,dict):
+        for key,child in value.items():
+            yield from _poca_fixed_tensor_leaves(child,path+(key,))
+    elif isinstance(value,(tuple,list)):
+        for key,child in enumerate(value):
+            yield from _poca_fixed_tensor_leaves(child,path+(key,))
+
+
+def _poca_take_fixed_storage(optimizer, columns, device):
+    """Claim matching flat backing allocations for the immutable columns."""
+    if optimizer is None or not sys.platform.startswith("linux"):
+        return None,0
+    idle = optimizer.__dict__.setdefault("_bees_idle_fixed_storage",{}).get(device.index,{})
+    storage,credit = {},0
+    for path,value in _poca_fixed_tensor_leaves(columns):
+        backing = idle.pop(path,None)
+        size = value.numel()
+        if (backing is not None and backing.device==device and backing.dtype==value.dtype
+                and size<=backing.numel()<=max(size,size*5//4)):
+            storage[path] = backing
+            credit += size*value.element_size()
+    return storage,credit
+
+
+def _poca_copy_fixed_tensor(value, device, storage, path, *, non_blocking=False):
+    from bees_poca_compact_observations import _resident_buffer
+    if value.device==device:
+        return value
+    asynchronous = non_blocking and value.device.type=="cpu" and value.is_pinned()
+    if storage is None:
+        return transfer_tensor(value,device,non_blocking=asynchronous)
+    target = _resident_buffer(storage,path,(value.numel(),),value.dtype,device).view(value.shape)
+    copy_tensor(target,value,non_blocking=asynchronous)
+    return target
+
+
+def _poca_move_fixed_columns(value,device,storage,*,non_blocking=False,path=()):
+    from mlagents.torch_utils import torch
+    if isinstance(value,torch.Tensor):
+        return _poca_copy_fixed_tensor(value,device,storage,path,non_blocking=non_blocking)
+    def move(key,child):
+        return _poca_move_fixed_columns(child,device,storage,non_blocking=non_blocking,
+                                        path=path+(key,))
+    if isinstance(value,dict):
+        return {key:move(key,child) for key,child in value.items()}
+    if isinstance(value,list):
+        return [move(key,child) for key,child in enumerate(value)]
+    if isinstance(value,tuple):
+        return tuple(move(key,child) for key,child in enumerate(value))
+    return value
+
+
+def _poca_discard_idle_storage(optimizer,index):
+    if optimizer is not None:
+        getattr(optimizer,"_bees_idle_observation_storage",{}).pop(index,None)
+        getattr(optimizer,"_bees_idle_fixed_storage",{}).pop(index,None)
+
+
+def _poca_retire_device_storage(optimizer,pool,fixed_storage,index,reserve):
+    """Retain capacity, not metadata, only after the existing device barrier."""
     from mlagents.torch_utils import torch
     from bees_poca_compact_observations import CompactObservationPool
-    if not sys.platform.startswith("linux") or type(pool) is not CompactObservationPool:
+    if not sys.platform.startswith("linux"):
         return
-    if pool.device.type != "cuda" or pool.device.index != device_index:
+    free,_ = torch.cuda.mem_get_info(index)
+    if free<reserve:
+        _poca_discard_idle_storage(optimizer,index)
         return
-    # Never keep an idle allocation at the expense of inference/workspace.
-    free, _ = torch.cuda.mem_get_info(device_index)
-    if free < reserve:
-        return
-    idle = optimizer.__dict__.setdefault("_bees_idle_observation_storage", {})
-    idle[device_index] = pool.completed_resident_storage()
+    observations = optimizer.__dict__.setdefault("_bees_idle_observation_storage",{})
+    fixed = optimizer.__dict__.setdefault("_bees_idle_fixed_storage",{})
+    if (type(pool) is CompactObservationPool and pool.device.type=="cuda"
+            and pool.device.index==index):
+        observations[index] = pool.completed_resident_storage()
+    else:
+        observations.pop(index,None)
+    if fixed_storage:
+        fixed[index] = fixed_storage
+    else:
+        fixed.pop(index,None)
 
 
-def _poca_discard_observation_storage(optimizer, index):
-    if optimizer is not None:
-        getattr(optimizer, "_bees_idle_observation_storage", {}).pop(index, None)
+def _poca_drop_secondary_residency(cache):
+    observations = cache.pop("_dual_observation_shards",None)
+    fixed = cache.pop("_dual_fixed_cache",None)
+    return observations is not None or fixed is not None
 
 
 def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_size, *, build_lookup=False,
@@ -6587,20 +6678,17 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
         return
     # These inputs are fixed by FIFO admission. Scalar targets and
     # normalization weights remain on the host until the final critic pass.
-    fixed = {key:cache[key] for key in (
-        "continuous_actions","discrete_actions","action_masks","loss_masks",
-        "old_log_probs","dimension_mask","group_continuous","group_discrete",
-        "compact_group_actions")
-        if key in cache}
+    fixed = _poca_fixed_columns(cache,static=True)
     fixed_bytes = _poca_tensor_cache_nbytes(fixed)
     with torch.cuda.device(device):
         storage, credit = _poca_take_observation_storage(optimizer,pool,device)
+        fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,fixed,device)
         free,total = torch.cuda.mem_get_info(device)
         reserve,comparable = _poca_workspace_reserve(
             workspace,_poca_workspace_shape(cache,batch_size),total)
         # Reused bytes are already allocated; all new bytes must fit the
         # same physical headroom and conservative workspace reserve.
-        if not comparable or pool.device_bytes-credit+fixed_bytes+2*reserve>free:
+        if not comparable or pool.device_bytes-credit+fixed_bytes-fixed_credit+2*reserve>free:
             return
         with gate["lock"]:
             if not gate["open"] or gate["started"]:
@@ -6619,7 +6707,7 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device,storage=storage)
-                resident_fixed = _poca_move_cache_tensors(fixed,device,non_blocking=True)
+                resident_fixed = _poca_move_fixed_columns(fixed,device,fixed_storage,non_blocking=True)
                 if (build_lookup and type(resident) is CompactObservationPool
                         and cache.get("_dual_focal_presence") is not None
                         and _poca_dual_options_compatible()):
@@ -6629,9 +6717,10 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
         except torch.cuda.OutOfMemoryError:
             stream.synchronize()
             return
-        cache["_preloaded_static_inputs"] = (resident,resident_fixed,fixed_bytes)
+        cache["_preloaded_static_inputs"] = (resident,resident_fixed,fixed_bytes,fixed_storage)
         print("[Bees PPO observation preload] "
-              f"bytes={resident.device_bytes+fixed_bytes} seconds={time.perf_counter()-started:.6f}",
+              f"bytes={resident.device_bytes+fixed_bytes} reused_bytes={credit+fixed_credit} "
+              f"seconds={time.perf_counter()-started:.6f}",
               flush=True)
 
 
@@ -6743,14 +6832,14 @@ def _poca_tensor_cache_nbytes(value) -> int:
     return int(visit(value))
 
 
-def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
+def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None,storage=None):
     """Install one resident scalar backing from CPU targets and retained critic results."""
     from mlagents.torch_utils import torch
 
     admitted = source.get("_admitted_scalar_pack")
     if admitted is not None and not critic_spans:
         host,names = admitted
-        packed = transfer_tensor(host,device,non_blocking=host.is_pinned())
+        packed = _poca_copy_fixed_tensor(host,device,storage,("_scalar_pack",),non_blocking=True)
         rows = {}
         for index,(parent,key) in enumerate(names):
             owner = promoted if parent is None else promoted[parent]
@@ -6794,7 +6883,9 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
     for index,(_,_,value) in enumerate(cpu_fields):
         host[index].copy_(value)
     if resident:
-        packed = torch.empty((len(fields),count),dtype=torch.float32,device=device)
+        from bees_poca_compact_observations import _resident_buffer
+        packed = _resident_buffer(storage,("_scalar_pack",),(len(fields)*count,),
+                                  torch.float32,device).view(len(fields),count)
         if cpu_fields:
             copy_tensor(packed[:len(cpu_fields)],host,non_blocking=True)
         for index,(parent,_,_) in enumerate(resident,len(cpu_fields)):
@@ -6807,7 +6898,7 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
             else:
                 torch.cat(values,out=packed[index])
     else:
-        packed = transfer_tensor(host,device,non_blocking=True)
+        packed = _poca_copy_fixed_tensor(host,device,storage,("_scalar_pack",),non_blocking=True)
     rows = {}
     for index,(parent,key,_) in enumerate(fields):
         owner = promoted if parent is None else promoted[parent]
@@ -6817,7 +6908,7 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
     return packed
 
 
-def _poca_promote_cache(cache,device,*,critic_spans=None):
+def _poca_promote_cache(cache,device,*,critic_spans=None,fixed_storage=None):
     """Transfer immutable fixed targets once and retain cache field views."""
     from mlagents.torch_utils import torch
 
@@ -6828,25 +6919,36 @@ def _poca_promote_cache(cache,device,*,critic_spans=None):
     for key in ("returns","old_values","old_baselines"):
         if key in source:
             source[key] = dict(source[key])
+    def move_source(value):
+        if fixed_storage is None:
+            return _poca_move_cache_tensors(value,device)
+        static = _poca_fixed_columns(value,static=True)
+        moved = _poca_move_cache_tensors(
+            {key:child for key,child in value.items() if key not in static},device)
+        moved.update(_poca_move_fixed_columns(static,device,fixed_storage))
+        moved["_bees_fixed_storage"] = fixed_storage
+        return moved
+
     packed_fields = {}
     try:
         packed_fields = {key:{} for key in ("returns","old_values","old_baselines")}
         packed = _poca_promote_fixed_scalar_pack(cache,packed_fields,device,
-                                                critic_spans=critic_spans)
+                                                critic_spans=critic_spans,storage=fixed_storage)
     except torch.cuda.OutOfMemoryError:
         packed = None
     if packed is None:
+        if fixed_storage is not None:
+            fixed_storage.pop(("_scalar_pack",),None)
         # Drop only the redundant pack descriptor; the authoritative
         # scalar tensor views still own the underlying CPU storage.
-        return _poca_move_cache_tensors(
-            {key:value for key,value in cache.items() if key!="_admitted_scalar_pack"},device)
+        return move_source({key:value for key,value in cache.items() if key!="_admitted_scalar_pack"})
     for key in ("advantages","movement_activity","sample_weights"):
         if key in packed_fields:
             source.pop(key,None)
     for parent in ("returns","old_values","old_baselines"):
         for key in packed_fields[parent]:
             source[parent].pop(key,None)
-    promoted = _poca_move_cache_tensors(source,device)
+    promoted = move_source(source)
     for key,value in packed_fields.items():
         if key in ("returns","old_values","old_baselines"):
             promoted.setdefault(key,{}).update(value)
@@ -6942,8 +7044,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     preload = cache.pop("_preloaded_static_inputs",None)
     cache.pop("_bees_critic_consumer_stream",None)
     cache.pop("_bees_prefix_offsets",None)
-    preloaded,preloaded_fixed,preloaded_fixed_bytes = (
-        preload if preload is not None else (None,{},0))
+    preloaded,preloaded_fixed,preloaded_fixed_bytes,fixed_storage = (
+        preload if preload is not None else (None,{},0,None))
     # Drop the tuple reference too, so rejected previews can free storage.
     del preload
     cache_bytes = _poca_tensor_cache_nbytes(cache)
@@ -7006,13 +7108,25 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     else:
         preloaded = None
         preloaded_fixed = {}
+        fixed_storage = None
     # If there is no admitted lookahead, refill the completed backing
     # directly. A resident lookahead already owns the other primary slot.
     storage, credit = None, 0
     if preloaded is None and shared_pool:
         storage, credit = _poca_take_observation_storage(
             optimizer,cache["current_obs"][0],device)
-    needed_bytes = max(0,cache_bytes-preloaded_bytes-credit)
+    fixed_credit = 0
+    if shared_pool:
+        candidates = _poca_fixed_columns(cache,static=True) if preloaded is None else {}
+        admitted = cache.get("_admitted_scalar_pack")
+        if admitted is not None and not critic_spans:
+            candidates["_scalar_pack"] = admitted[0]
+        claimed,fixed_credit = _poca_take_fixed_storage(optimizer,candidates,device)
+        if fixed_storage is None:
+            fixed_storage = claimed
+        elif claimed:
+            fixed_storage.update(claimed)
+    needed_bytes = max(0,cache_bytes-preloaded_bytes-credit-fixed_credit)
     requested = needed_bytes + (group_cache_bytes if group_candidate else 0)
     # Eager Linux allocations can reuse this process's cached blocks,
     # just as the primary lookahead does. Do not repeatedly release the
@@ -7048,8 +7162,9 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         result["fixed_cache_reason"] = "ragged-group-reserve"
         return cache, result
 
+    cpu_fixed = _poca_fixed_source(cache) if retain_cpu_source else None
     if needed_bytes > max(0, int(admission_free) - int(reserve_bytes)):
-        storage = None
+        storage = fixed_storage = None
         # A wide compact pool need not force the small action, return and
         # mask tensors back through PCIe every epoch. Preserve the immutable
         # CPU observation pool and its group aliases; promote only fixed
@@ -7072,6 +7187,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 else:
                     cache.pop("_admitted_scalar_pack",None)
                     cache.update(resident)
+                    if cpu_fixed is not None:
+                        cache["_cpu_fixed_source"] = cpu_fixed
                     cache["storage"] = "cuda"
                     result.update(storage="cuda", bytes=fixed_bytes,
                                   copy_seconds=time.perf_counter()-started,
@@ -7100,14 +7217,15 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         if preloaded is None and storage is not None and shared_pool:
             source = dict(cache)
             source["current_obs"] = [cache["current_obs"][0].to(device,storage=storage)]
-        promoted = _poca_promote_cache(source, device,critic_spans=critic_spans)
+        promoted = _poca_promote_cache(source,device,critic_spans=critic_spans,
+                                        fixed_storage=fixed_storage)
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
             raise
         source = cache
         preloaded = None
         preloaded_fixed = {}
-        storage = None
+        storage = fixed_storage = None
         torch.cuda.empty_cache()
         print(
             "[Bees PPO timing] GPU tensor cache promotion skipped after CUDA OOM; "
@@ -7172,6 +7290,9 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 cache.get("factorized_group_obs", False)
             ),
         }
+    if cpu_fixed is not None:
+        promoted["_cpu_fixed_source"] = cpu_fixed
+    result["reused_bytes"] = credit+fixed_credit
     result.setdefault("group_promotion_reason", "cpu-resident")
     # The outer CPU preparation phase still references this dictionary.
     # Replace its contents so unneeded fixed CPU tensors are not retained
@@ -7403,6 +7524,27 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
                torch.cuda.mem_get_info(1)[0] + torch.cuda.memory_reserved(1)
                - torch.cuda.memory_allocated(1)
                - getattr(optimizer, "_bees_secondary_inference_reserve", 0)) - reserve
+    # Static and finalized loss columns are immutable for this update.
+    # Upload them directly from their authoritative CPU copies once,
+    # rather than copying every secondary minibatch back from GPU 0.
+    fixed_source = cache.get("_cpu_fixed_source")
+    if fixed_source is None:
+        fixed_source = _poca_fixed_source(cache)
+    fixed = _poca_fixed_columns(fixed_source)
+    if (fixed and all(t.device.type=="cpu" for _,t in _poca_fixed_tensor_leaves(fixed))):
+        fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,fixed,secondary)
+        fixed_bytes = _poca_tensor_cache_nbytes(fixed)
+        if fixed_bytes-fixed_credit<=room:
+            try:
+                resident_fixed = _poca_move_fixed_columns(fixed,secondary,fixed_storage)
+            except torch.cuda.OutOfMemoryError:
+                fixed_storage = None
+            else:
+                cache["_dual_fixed_cache"] = {
+                    **{key:value for key,value in fixed_source.items() if key not in fixed},
+                    **resident_fixed,"_bees_fixed_storage":fixed_storage}
+                room -= fixed_bytes-fixed_credit
+        fixed_storage = None
     source = cache.get("_cpu_group_source", cache)
     group = source.get("groupmate_obs")
     focal = source["current_obs"]
@@ -10159,6 +10301,13 @@ def _poca_dual_device_forward(
         # Explicit device context also covers vendor operations that allocate
         # implicit tensors. All per-minibatch metadata must refer to this shard.
         with torch.cuda.device(device), torch.device(device):
+            local_fixed = None
+            if secondary_shard and actions is not None and forward_source is not None:
+                resident_fixed = forward_source[0].get("_dual_fixed_cache")
+                if resident_fixed is not None:
+                    local_fixed = _select_poca_update_tensor_cache(
+                        resident_fixed,forward_source[1][start:end],device_override=device,
+                        non_blocking=True,defer_observations=True)
             _POCA_GROUP_BATCH_STATE.valid_rows = (
                 _poca_groupmate_valid_row_indices(cached["groupmate_counts"][start:end])
                 if forward_source is not None else
@@ -10167,6 +10316,8 @@ def _poca_dual_device_forward(
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             _POCA_GROUP_BATCH_STATE.freeze_max_agents = True
             _POLICY_DIMENSION_MASK_STATE.mask = (
+                local_fixed["dimension_mask"] if local_fixed is not None
+                and local_fixed["dimension_mask"] is not None else
                 None if dimension_mask is None else move(dimension_mask))
             faction = set_training_faction_rows(_poca_shard_faction_rows(faction_rows, start, end))
             packed = set_training_packed_entity_plan(None)
@@ -10194,20 +10345,25 @@ def _poca_dual_device_forward(
                         fixed,forward_source[1][start:end],len(groups),device)
                     if dedup is not None:
                         dedup["trajectory_action_tensors"] = packed_actions
+                elif local_fixed is not None:
+                    selected_actions = local_fixed["groupmate_actions"][:len(groups)]
                 else:
                     selected_actions = (_poca_group_actions_from_arrays(
                         group_action_arrays,device=device,start=start,stop=end,maximum=len(groups))
                         if group_action_arrays is not None else
                         None if groupmate_actions is None else
                         [move_action(a) for a in groupmate_actions[:len(groups)]])
-                args = (focal, None if actions is None else move_action(actions),
-                        None if act_masks is None else move(act_masks), groups,
-                        selected_actions, actor_plan)
+                args = (focal,
+                        local_fixed["actions"] if local_fixed is not None else
+                        None if actions is None else move_action(actions),
+                        local_fixed["action_masks"] if local_fixed is not None else
+                        None if act_masks is None else move(act_masks),groups,
+                        selected_actions,actor_plan)
                 if sample_timing:
                     event_start = torch.cuda.Event(enable_timing=True)
                     event_end = torch.cuda.Event(enable_timing=True)
                     event_start.record()
-                targets = None if shard_loss is None else shard_targets(start, end, device)
+                targets = None if shard_loss is None else shard_targets(start,end,device,local_fixed)
 
                 def forward(args):
                     if secondary_shard:
@@ -10558,7 +10714,7 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     if allocated+request_bytes > budget or free < inference_reserve:
         # Idle observation storage is optional. Release it before reducing
         # useful compute or asking inference to surrender any headroom.
-        _poca_discard_observation_storage(optimizer,1)
+        _poca_discard_idle_storage(optimizer,1)
         allocated = torch.cuda.memory_allocated(1)
     if allocated+request_bytes > budget:
         # If a previously borrowed allocator cache is holding back inference,
@@ -14020,7 +14176,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and preload[0].device==device
                 and preload[0]._device_offsets is not None
                 and preload[0]._device_positions is not None):
-            pool,fixed,_ = preload
+            pool,fixed,_,_ = preload
         else:
             # The complete CPU union is equally authoritative. Gather only
             # the current critic's selected compact rows, not a second union.
@@ -15642,7 +15798,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             exchange.invalidate()
         workspace_shape = _poca_workspace_shape(tensor_cache, batch_size)
         if not requested_secondary_share:
-            _poca_discard_observation_storage(self.optimizer,1)
+            _poca_discard_idle_storage(self.optimizer,1)
         _poca_update_graph_lifetime(self.optimizer, workspace_shape, requested_secondary_share)
         promotion_started = time.perf_counter()
         with learner_stage("ppo.device_cache_promotion"):
@@ -15913,7 +16069,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         hardware_started = time.perf_counter() if diagnostics_enabled else 0.0
         hardware_summary = {}
         loop_completed = False
-        retired_shards = None
+        retired_shards = retired_fixed = None
         try:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
                 from bees_runtime_capacity import PocaExecutor
@@ -16228,8 +16384,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if prefetcher is not None:
                 prefetcher.close()
             if tensor_cache is not None:
-                retired_shards = tensor_cache.pop("_dual_observation_shards", None)
-                tensor_cache.pop("_dual_residency_attempted", None)
+                retired_shards = tensor_cache.pop("_dual_observation_shards",None)
+                retired_fixed = tensor_cache.pop("_dual_fixed_cache",None)
+                tensor_cache.pop("_dual_residency_attempted",None)
             # Successful captures may survive this frozen buffer. A failed
             # update must not leave a partially executed graph for reuse.
             if not loop_completed:
@@ -16256,22 +16413,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # each secondary lease has synchronized before being returned.
         # Retire only successfully consumed buffers; stale previews and
         # OOM paths never publish writable storage for the next update.
-        if loop_completed and tensor_cache is not None:
-            from bees_poca_compact_observations import CompactObservationPool
+        if loop_completed and tensor_cache is not None and default_device().type=="cuda":
             primary_pool = tensor_cache["current_obs"][0]
-            if (type(primary_pool) is CompactObservationPool
-                    and primary_pool.device.type == "cuda"):
-                _, total = torch.cuda.mem_get_info(primary_pool.device)
-                reserve, _ = _poca_workspace_reserve(
-                    getattr(self.optimizer,"_bees_workspace",None),workspace_shape,total)
-                _poca_retire_observation_storage(
-                    self.optimizer,primary_pool,primary_pool.device.index,reserve)
-            if retired_shards and 1 in retired_shards and requested_secondary_share:
-                secondary_pool = retired_shards[1]["source"]["current_obs"][0]
-                _poca_retire_observation_storage(
-                    self.optimizer,secondary_pool,1,
-                    getattr(self.optimizer,"_bees_secondary_inference_reserve",0))
-        retired_shards = None
+            _poca_retire_device_storage(
+                self.optimizer,primary_pool,tensor_cache.pop("_bees_fixed_storage",None),
+                torch.cuda.current_device(),device_cache["reserve"])
+            if requested_secondary_share:
+                secondary_pool = (retired_shards[1]["source"]["current_obs"][0]
+                                  if retired_shards and 1 in retired_shards else None)
+                _poca_retire_device_storage(
+                    self.optimizer,secondary_pool,
+                    None if retired_fixed is None else retired_fixed.get("_bees_fixed_storage"),
+                    1,getattr(self.optimizer,"_bees_secondary_inference_reserve",0))
+        retired_shards = retired_fixed = None
         # Keep graph lifetime management at the existing completion boundary.
         _poca_update_graph_lifetime(
             self.optimizer, workspace_shape, requested_secondary_share, finished=True)
@@ -17205,13 +17359,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 graph_coefficients = (_poca_graph_coefficients(old_log_probs, decay_eps, decay_bet)
                                       if _POCA_OPTIMIZATIONS.cuda_graphs else None)
 
-                def shard_targets(start, end, device):
+                def shard_targets(start,end,device,local=None):
                     from bees_poca_device_exchange import transfer_readonly_tensors
-                    groups = (returns,old_values,old_baseline_values)
-                    values = [sample_weights[start:end],mean_mass,policy_mass,
-                              loss_masks[start:end],advantages[start:end],
-                              old_log_probs[start:end]]
-                    values.extend(value[start:end] for group in groups for value in group.values())
+                    if local is None:
+                        groups = (returns,old_values,old_baseline_values)
+                        values = [sample_weights[start:end],mean_mass,policy_mass,
+                                  loss_masks[start:end],advantages[start:end],old_log_probs[start:end]]
+                        values.extend(value[start:end] for group in groups for value in group.values())
+                    else:
+                        groups = (local["returns"],local["old_values"],local["old_baselines"])
+                        weights = local["sample_weights"]
+                        values = [sample_weights[start:end] if weights is None else weights,
+                                  mean_mass,policy_mass,local["loss_masks"],local["advantages"],
+                                  local["old_log_probs"]]
+                        values.extend(value for group in groups for value in group.values())
                     if graph_coefficients is not None:
                         values.append(graph_coefficients)
                     moved = iter(transfer_readonly_tensors(values,device))
@@ -17291,7 +17452,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # on both devices before attempting the full-size fallback.
                 cache = _POCA_UPDATE_CACHE_STATE.cache
                 if cache is not None:
-                    cache.pop("_dual_observation_shards", None)
+                    _poca_drop_secondary_residency(cache)
                 _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
                 lookahead = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
                 if lookahead is not None:
@@ -17590,7 +17751,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             with torch.cuda.device(1):
                                 torch.cuda.empty_cache()
                             continue
-                        if cache.pop("_dual_observation_shards", None) is not None:
+                        if _poca_drop_secondary_residency(cache):
                             indices, rows = original_indices, requested_rows
                             continue
                         rows //= 2
@@ -17632,7 +17793,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         # A resident pool must never prevent training from
                         # obtaining its measured workspace on the second GPU.
                         # Drop it for the rest of this frozen update.
-                        cache.pop("_dual_observation_shards", None)
+                        _poca_drop_secondary_residency(cache)
                         _POCA_UPDATE_CACHE_STATE.indices = original_indices
                         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
         # A primary-only minibatch cannot use a retained second-device lease.
