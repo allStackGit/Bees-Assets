@@ -1816,17 +1816,27 @@ def synchronized_native_model_digest(modules, torch):
     """
     digest = hashlib.sha256()
 
-    def tagged(tag, value=b""):
+    def tagged_header(tag, length):
         digest.update(tag)
-        digest.update(len(value).to_bytes(8, "little"))
+        digest.update(length.to_bytes(8, "little"))
+
+    def tagged(tag, value=b""):
+        tagged_header(tag, len(value))
         digest.update(value)
 
     def feed(value):
         if isinstance(value, torch.Tensor):
             tagged(b"T", str(value.dtype).encode())
             tagged(b"S", repr(tuple(value.shape)).encode())
-            cpu = value.detach().to(device="cpu").contiguous().reshape(-1)
-            tagged(b"V", cpu.view(torch.uint8).numpy().tobytes())
+            flat = value.detach().contiguous().reshape(-1)
+            item_size = flat.element_size()
+            tagged_header(b"V", flat.numel() * item_size)
+            # Bound host staging even for large GPU tensors. The single
+            # length prefix and byte order match the full tensor encoding.
+            chunk_elements = max(1, (8 * 1024 * 1024) // item_size)
+            for start in range(0, flat.numel(), chunk_elements):
+                cpu = flat[start:start + chunk_elements].to(device="cpu")
+                digest.update(memoryview(cpu.view(torch.uint8).numpy()))
         elif isinstance(value, dict):
             tagged(b"D", str(len(value)).encode())
             for key in sorted(value, key=lambda k: (type(k).__name__, repr(k))):
