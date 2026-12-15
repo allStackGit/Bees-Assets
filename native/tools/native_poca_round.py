@@ -106,11 +106,21 @@ class NativePocaSettings:
         if not isinstance(document, dict):
             raise ValueError("native learner configuration must be a mapping")
         behaviors = document.get("behaviors")
-        if not isinstance(behaviors, dict):
-            raise ValueError("native learner configuration has no behavior mapping")
+        if not isinstance(behaviors, dict) or set(behaviors) != {"BeesRL1v1"}:
+            raise ValueError("native learner requires exactly the BeesRL1v1 behavior")
         behavior = behaviors.get("BeesRL1v1")
         if not isinstance(behavior, dict) or behavior.get("trainer_type", "ppo") != "poca":
             raise ValueError("native learner requires a POCA behavior configuration")
+        # Checkpoint cadence, self-play and reporting are owned by the native
+        # session controller. Keep the source fields readable while rejecting
+        # unknown settings that would otherwise be silently ignored.
+        behavior_keys = {
+            "trainer_type", "init_path", "behavioral_cloning", "network_settings",
+            "hyperparameters", "reward_signals", "max_steps", "time_horizon",
+            "keep_checkpoints", "checkpoint_interval", "summary_freq", "threaded", "self_play",
+        }
+        if set(behavior).difference(behavior_keys):
+            raise ValueError("native POCA configuration contains unsupported behavior settings")
         if behavior.get("init_path") is not None or behavior.get("behavioral_cloning") is not None:
             raise ValueError("native learner does not accept trainer-side initialization or cloning")
 
