@@ -785,8 +785,98 @@ def native_poca_lambda_return_inplace(
     return value_estimates
 
 
+def native_poca_batched_lambda_returns(rewards, values, lengths, bootstrap, gamma, lambd):
+    """Compute independent float32 return recurrences across trajectory rows."""
+    import numpy as np
+
+    lengths = np.asarray(lengths, dtype=np.int64)
+    if lengths.ndim != 1 or not lengths.size or np.any(lengths <= 0):
+        raise ValueError("native POCA return batches require nonempty trajectories")
+    starts = np.cumsum(lengths, dtype=np.int64) - lengths
+    ends = starts + lengths - 1
+    if (rewards.dtype != np.float32 or values.dtype != np.float32 or
+            bootstrap.dtype != np.float32 or rewards.shape != values.shape or
+            rewards.shape != (int(lengths.sum()),) or bootstrap.shape != lengths.shape):
+        raise ValueError("native POCA return batch has invalid scalar rows")
+    returns = np.empty_like(values)
+    returns[ends] = rewards[ends] + gamma * bootstrap
+    # NumPy versions differ in scalar promotion. Match the scalar recurrence's
+    # intermediate types before assigning each result back to float32.
+    carry = gamma * lambd
+    prediction = (1 - lambd) * gamma
+    carry_dtype = np.asarray(carry * np.float32(1)).dtype
+    prediction_dtype = np.asarray(prediction * np.float32(1)).dtype
+    for step in range(int(lengths.max()) - 2, -1, -1):
+        rows = starts[lengths > step + 1] + step
+        following = rows + 1
+        first = returns[following].astype(carry_dtype, copy=False) * carry
+        last = values[following].astype(prediction_dtype, copy=False) * prediction
+        returns[rows] = first + rewards[rows] + last
+    return returns
+
+
+def native_poca_prepare_return_batch(trainer, trajectories, buffers, values, baselines, next_values):
+    """Prepare native rewards and batched returns before ordered bookkeeping."""
+    import numpy as np
+    from bees_native_poca_buffer import NativePocaRewardKeyPrefix as RewardPrefix
+
+    if len(buffers) < 8 or any(buffer.num_experiences <= 0 for buffer in buffers):
+        return None
+    signals = trainer.reward_signals
+    validate_native_poca_reward_signals(signals)
+    lengths = [buffer.num_experiences for buffer in buffers]
+    if len(trajectories) != len(buffers):
+        raise ValueError("native POCA trajectory and buffer counts differ")
+    if any(set(rows) != set(signals) for rows in (values, baselines, next_values)):
+        raise ValueError("native POCA batched critic signals do not match")
+    for name in signals:
+        prediction = np.asarray(values[name])
+        baseline = np.asarray(baselines[name])
+        bootstrap = np.asarray(next_values[name])
+        # Leave unusual representations to the per-trajectory path. Check all
+        # signals before writing any reward fields.
+        if (prediction.dtype != np.float32 or baseline.dtype != np.float32 or
+                bootstrap.dtype != np.float32 or prediction.shape != (sum(lengths),) or
+                baseline.shape != prediction.shape or bootstrap.shape != (len(buffers),)):
+            return None
+        if not all(np.isfinite(rows).all() for rows in (prediction, baseline, bootstrap)):
+            raise ValueError(f"native POCA batched critic values are non-finite for {name!r}")
+    for index, buffer in enumerate(buffers):
+        validate_native_poca_trajectory_rewards(buffer, lengths[index])
+    prepared = [{} for _ in buffers]
+    for name, signal in signals.items():
+        prediction = np.asarray(values[name])
+        bootstrap = np.asarray(next_values[name])
+        bootstrap = bootstrap.reshape(-1).copy()
+        if not signal.ignore_done:
+            for index, trajectory in enumerate(trajectories):
+                if (trajectory.all_group_dones_reached and trajectory.done_reached and
+                        not trajectory.interrupted):
+                    bootstrap[index] = 0
+        reward_rows = []
+        totals = []
+        for buffer in buffers:
+            field = buffer[(RewardPrefix.REWARDS, name)]
+            totals.append(signal.evaluate_into(buffer, field))
+            reward_rows.append(native_poca_array(field, dtype=np.float32))
+        rewards = np.concatenate(reward_rows)
+        if not np.isfinite(rewards).all() or not np.isfinite(totals).all():
+            raise ValueError(f"native POCA fused rewards overflowed for {name!r}")
+        returns = native_poca_batched_lambda_returns(
+            rewards, prediction, lengths, bootstrap, signal.gamma, trainer.lambd,
+        )
+        if not np.isfinite(returns).all():
+            raise ValueError(f"native POCA returns overflowed for {name!r}")
+        offset = 0
+        for index, length in enumerate(lengths):
+            prepared[index][name] = totals[index], returns[offset:offset + length]
+            offset += length
+    return prepared
+
+
 def native_poca_complete_trajectory(
     trainer, trajectory, buffer, value_estimates, baseline_estimates, value_next,
+    prepared_returns=None,
 ):
     """Complete one native POCA trajectory and append it to native update storage."""
     import numpy as np
@@ -848,7 +938,8 @@ def native_poca_complete_trajectory(
 
     for name, reward_signal in reward_signals.items():
         rewards = buffer[(RewardPrefix.REWARDS, name)]
-        reward_total = reward_signal.evaluate_into(buffer, rewards)
+        reward_total = (reward_signal.evaluate_into(buffer, rewards)
+                        if prepared_returns is None else prepared_returns[name][0])
 
         local_rewards = float32_field_view(rewards)
         if local_rewards is None:
@@ -870,7 +961,12 @@ def native_poca_complete_trajectory(
                 "must be distinct fields"
             )
         values_view = float32_field_view(values_field)
-        if values_view is None:
+        if prepared_returns is not None:
+            returns = prepared_returns[name][1]
+            if returns.shape != (buffer.num_experiences,) or not np.isfinite(returns).all():
+                raise ValueError(f"native POCA prepared returns are invalid for {name!r}")
+            returns_field.set(returns)
+        elif values_view is None:
             # Materializing the list-backed rollout field already gives
             # returns an independent writable array; reuse that allocation.
             returns = np.asarray(values_field, dtype=np.float32)

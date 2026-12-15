@@ -536,7 +536,7 @@ class NativePocaRound:
 
     def complete_trajectory(
         self, trajectory, trajectory_buffer, value_estimates,
-        baseline_estimates, value_next,
+        baseline_estimates, value_next, prepared_returns=None,
     ):
         """Complete rewards and append the trajectory through the shared native path."""
         from bees_native_poca_optimizer import native_poca_complete_trajectory
@@ -548,6 +548,14 @@ class NativePocaRound:
             value_estimates,
             baseline_estimates,
             value_next,
+            prepared_returns,
+        )
+
+    def prepare_return_batch(self, trajectories, buffers, values, baselines, next_values):
+        from bees_native_poca_optimizer import native_poca_prepare_return_batch
+
+        return native_poca_prepare_return_batch(
+            self, trajectories, buffers, values, baselines, next_values,
         )
 
     def update(self):

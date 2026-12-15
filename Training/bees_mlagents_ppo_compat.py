@@ -2099,18 +2099,22 @@ def _complete_poca_trajectory(
     value_estimates,
     baseline_estimates,
     value_next,
+    prepared_returns=None,
 ):
     """Finish stock ML-Agents 1.1.0 POCA bookkeeping after batched value inference."""
 
     native_complete = getattr(trainer, "complete_trajectory", None)
     if native_complete is not None:
-        native_complete(
-            trajectory,
-            agent_buffer_trajectory,
-            value_estimates,
-            baseline_estimates,
-            value_next,
-        )
+        if prepared_returns is None:
+            native_complete(
+                trajectory, agent_buffer_trajectory, value_estimates,
+                baseline_estimates, value_next,
+            )
+        else:
+            native_complete(
+                trajectory, agent_buffer_trajectory, value_estimates,
+                baseline_estimates, value_next, prepared_returns=prepared_returns,
+            )
         return
 
     from bees_native_poca_buffer import NativePocaBuffer
@@ -2356,6 +2360,9 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
 
     complete_started = time.perf_counter()
     with learner_stage("trajectory.complete_bookkeeping"):
+        prepare_returns = getattr(trainer, "prepare_return_batch", None)
+        prepared = (prepare_returns(trajectories, buffers, values, baselines, next_values)
+                    if prepare_returns is not None else None)
         offset = 0
         for trajectory_index, (trajectory, buffer) in enumerate(
             zip(trajectories, buffers)
@@ -2399,6 +2406,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 trajectory_values,
                 trajectory_baselines,
                 trajectory_next,
+                prepared_returns=None if prepared is None else prepared[trajectory_index],
             )
             # The completed AgentBuffer now owns the rollout fields needed
             # by PPO. Release step wrappers, teammate status objects and
