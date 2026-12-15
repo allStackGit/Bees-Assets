@@ -6204,6 +6204,14 @@ class _PocaStagedActionStorage:
         self.group_bases = {}
         self.group_valid = None
 
+    def reset(self):
+        """Reuse the completed update's pinned columns for a new FIFO buffer."""
+        self.cursor = 0
+        self.group_rows = 1
+        self.group_bases.clear()
+        if self.group_valid is not None:
+            self.group_valid.fill(False)
+
     def reserve_group(self, rows, width):
         """Bound group storage independently; retain already published rows."""
         import numpy as np
@@ -15304,6 +15312,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if (available is None or capacity*row_bytes>256*1024**2
                 or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+1024**3):
             trainer._bees_staged_action_storage = None
+            trainer._bees_idle_action_storage = None
             return None
         storage = getattr(trainer,"_bees_staged_action_storage",None)
         limit = getattr(trainer,"_bees_staged_action_limit",target)
@@ -15314,12 +15323,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 reservations.append(None)
                 continue
             if storage is None or storage.cursor+rows>storage.capacity:
-                try:
-                    storage = _PocaStagedActionStorage(capacity)
-                except MemoryError:
-                    storage = None
-                    reservations.append(None)
-                    continue
+                # At most one completed storage is retained. It cannot be
+                # reclaimed until the frozen optimizer has finished all
+                # host/GPU consumers of the preceding update.
+                spare = getattr(trainer, "_bees_idle_action_storage", None)
+                trainer._bees_idle_action_storage = None
+                if spare is not None and spare.capacity == capacity:
+                    spare.reset()
+                    storage = spare
+                else:
+                    try:
+                        storage = _PocaStagedActionStorage(capacity)
+                    except MemoryError:
+                        storage = None
+                        reservations.append(None)
+                        continue
             reservations.append((storage,storage.cursor))
             storage.cursor += rows
             if storage.cursor>=limit:
@@ -15660,6 +15678,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_update_deadline = None
         updated = future.result()
         trainer._bees_poca_update_future = None
+        # Only a fully consumed FIFO span can be reused. The optimizer has
+        # completed its GPU barrier, and later staged reservations would
+        # have advanced the cursor or retained the same active storage.
+        reclaim = getattr(future, "_bees_frozen_action_storage", None)
+        if updated and reclaim is not None:
+            completed_storage, end = reclaim
+            if (completed_storage.cursor == end
+                    and trainer._bees_staged_action_storage is not completed_storage):
+                trainer._bees_idle_action_storage = completed_storage
         if updated and _POCA_OPTIMIZATIONS.diagnostics_enabled:
             from bees_hub_live_metrics import native_heap_profile_boundary
             native_heap_profile_boundary()
@@ -15760,6 +15787,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         future._bees_optimizer_ready = ready
         future._bees_preload_gate = gate
+        frozen_actions = _poca_buffer_action_span(frozen_buffer, frozen_experiences)
+        if frozen_actions is not None and frozen_actions[1].start == 0:
+            future._bees_frozen_action_storage = (
+                frozen_actions[0], frozen_actions[1].stop)
         if ready is not None:
             # Also wake on cancellation or an exception before promotion.
             # The existing update future propagates the original failure.
