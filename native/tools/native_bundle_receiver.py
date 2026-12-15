@@ -1161,10 +1161,24 @@ def _receiver_handler(owner):
                     # resending a suffix; discard them for a fresh upload.
                     owner.discard_upload(collector_id)
                     raise ValueError("collector archive checksum mismatch")
-                imported = import_bundle_archive(
-                    staged["path"], job, orders, owner.inbox,
-                    archive_sha256=digest, archive_bytes=total,
-                )
+                try:
+                    imported = import_bundle_archive(
+                        staged["path"], job, orders, owner.inbox,
+                        archive_sha256=digest, archive_bytes=total,
+                    )
+                except FileExistsError:
+                    # A conflicting publication cannot be resolved by retrying
+                    # the same import. The sender can query its receipt.
+                    raise ValueError("collector bundle destination already exists")
+                except OSError:
+                    # The complete archive has already passed SHA verification.
+                    # Retain it across transient local I/O failures so the next
+                    # POST can retry extraction without retransmitting gigabytes.
+                    try:
+                        self.respond(503, {"error": "collector archive import I/O failure"})
+                    except OSError:
+                        self.close_connection = True
+                    return
                 owner.record_verified_delivery(orders, collector_id, imported["receipt_sha256"])
                 result = {
                     # Import verified the receipt and hashed every artifact
