@@ -13,7 +13,9 @@ import os
 import tempfile
 from pathlib import Path
 
-from native_training_artifacts import atomic_json, check_learner, file_sha256, sync_directory
+from native_training_artifacts import (
+    atomic_json, check_learner, file_sha256, read_pinned_json_snapshot, sync_directory,
+)
 from native_curriculum import selected_curriculum_run
 
 
@@ -106,8 +108,8 @@ def verified_mission_holdout(receipt):
     return success
 
 
-def _playable_run(source_path, selected):
-    source = json.loads(source_path.read_text(encoding="utf-8"))
+def _playable_run(source_path, selected, source_sha256):
+    source = read_pinned_json_snapshot({"path": str(source_path), "sha256": source_sha256})
     if (not isinstance(source, dict) or
             not isinstance(source.get("run_id"), str) or
             not source["run_id"].strip() or
@@ -430,9 +432,7 @@ def publish_best_evaluated(root, recipe, completed, evaluations, baseline_holdou
         recipe["run_config"], recipe.get("curriculum"), max(1, len(completed)),
     )
     source = Path(source_run["path"]).resolve(strict=True)
-    if file_sha256(source) != source_run["sha256"]:
-        raise ValueError("native playable source run changed during checkpoint selection")
-    selected_run = _playable_run(source, best)
+    selected_run = _playable_run(source, best, source_run["sha256"])
     root = Path(root)
     publication = publish_session_playable(root, selected_run, alias="best-evaluated-run.json")
     # Publish the selection receipt last, after the runnable configuration is
@@ -499,12 +499,10 @@ def publish_latest_playable(root, recipe, completed, manifest, checkpoint):
         recipe["run_config"], recipe.get("curriculum"), max(1, len(completed)),
     )
     source = Path(source_run["path"]).resolve(strict=True)
-    if file_sha256(source) != source_run["sha256"]:
-        raise ValueError("native playable environment changed during session")
     playable = _playable_run(source, {
         "checkpoint_sha256": checkpoint_sha,
         "manifest": str(manifest),
-    })
+    }, source_run["sha256"])
     publication = publish_session_playable(root, playable, alias="latest-playable-run.json")
     receipt = {
         "schema_version": 1,

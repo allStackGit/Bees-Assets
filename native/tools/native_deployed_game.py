@@ -243,7 +243,7 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
     playable = _playable_run(run_path, {
         "checkpoint_sha256": identity["checkpoint_sha256"],
         "manifest": "manifest.json",
-    })
+    }, source_digest)
     assets = freeze_playable_physics(playable)
     routes = set()
     for level in playable["levels"]:
