@@ -400,31 +400,55 @@ def native_poca_average_gradients(poca_optimizer):
         )
     backend = distributed.get_backend()
     collective_device = torch.device("cpu") if backend == "gloo" else device
-    groups = {}
-    for parameter in parameters:
-        groups.setdefault(parameter.dtype, []).append(parameter)
-    for entries in groups.values():
+    signature = (backend, tuple((id(parameter), parameter.dtype, parameter.device)
+                                for parameter in parameters))
+    cache = getattr(poca_optimizer, "_bees_gradient_packing", None)
+    if cache is None or cache[0] != signature:
+        groups = {}
+        for parameter in parameters:
+            groups.setdefault(parameter.dtype, []).append(parameter)
+        packing = []
+        for entries in groups.values():
+            gradient_size = sum(parameter.numel() for parameter in entries)
+            packed = torch.empty(
+                gradient_size + len(entries), device=device, dtype=entries[0].dtype,
+            )
+            # Missing gradients need zeros. One reusable row is sufficient
+            # because concatenation only reads it.
+            zeros = torch.zeros(
+                max(parameter.numel() for parameter in entries),
+                device=device, dtype=entries[0].dtype,
+            )
+            reduced = (torch.empty_like(packed, device=collective_device)
+                       if collective_device != device else packed)
+            packing.append((entries, gradient_size, packed, zeros, reduced))
+        cache = (signature, packing)
+        poca_optimizer._bees_gradient_packing = cache
+    for entries, gradient_size, packed, zeros, reduced in cache[1]:
         # Pack presence alongside gradients so each dtype needs only one
         # collective. Globally unused parameters must keep grad=None: Adam
         # treats that differently from a zero gradient.
-        gradient_size = sum(parameter.numel() for parameter in entries)
         presence = torch.tensor(
             [int(parameter.grad is not None) for parameter in entries],
             device=device, dtype=entries[0].dtype,
         )
-        flattened = torch.cat([
+        torch.cat([
             (
                 parameter.grad.detach()
-                if parameter.grad is not None else torch.zeros_like(parameter)
+                if parameter.grad is not None
+                else zeros[:parameter.numel()].view_as(parameter)
             ).reshape(-1)
             for parameter in entries
-        ] + [presence])
-        reduced = flattened.to(collective_device)
+        ] + [presence], out=packed)
+        if reduced is not packed:
+            reduced.copy_(packed)
         distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
         active = reduced[gradient_size:].tolist()
         reduced = reduced[:gradient_size]
         if collective_device != device:
-            reduced = reduced.to(device)
+            device_gradients = packed[:gradient_size]
+            device_gradients.copy_(reduced)
+            reduced = device_gradients
         reduced.mul_(1.0 / world_size)
         offset = 0
         for used, parameter in zip(active, entries):
