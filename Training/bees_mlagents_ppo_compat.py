@@ -3673,15 +3673,17 @@ def _poca_parallel_forward(
 
 
 class _PocaCpuMinibatchPreparer:
-    """Prepare and pin CPU minibatches concurrently; CUDA stays on its default stream."""
+    """Prepare CPU minibatches and stage one ordered device copy ahead."""
 
     def __init__(self, cache, batch_size=None):
         from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Semaphore
         from bees_native_policy_contract import default_device
         import torch
 
         self.cache = cache
         self.device = default_device()
+        self.timing_enabled = getattr(_POCA_TIMING_STATE, "cuda_events", None) is not None
         self.full_minibatch = bool(
             cache is not None
             and str(cache.get("storage", "cpu")) == "cpu"
@@ -3744,6 +3746,14 @@ class _PocaCpuMinibatchPreparer:
             if self.enabled
             else None
         )
+        # CPU preparation may run several batches ahead. Limit device copies
+        # to one unconsumed batch and submit them in the learner's order.
+        self.transfer_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-transfer")
+            if self.enabled else None
+        )
+        self.transfer_slot = Semaphore(1)
+        self.stopping = Event()
         self.depth = self.workers if self.enabled else 0
         self.transfer_stream = (
             torch.cuda.Stream(device=self.device) if self.enabled else None
@@ -3759,7 +3769,8 @@ class _PocaCpuMinibatchPreparer:
         import numpy as np
 
         copied = np.asarray(indices, dtype=np.int64).copy()
-        return self.executor.submit(self._prepare, copied)
+        prepared = self.executor.submit(self._prepare, copied)
+        return self.transfer_executor.submit(self._enqueue_transfer, prepared)
 
     def _prepare(self, indices):
         import torch
@@ -3850,17 +3861,55 @@ class _PocaCpuMinibatchPreparer:
         pin_started = time.perf_counter()
         selected = _poca_pin_selected_minibatch(selected)
         pin_seconds = time.perf_counter() - pin_started
+        return selected, time.perf_counter() - started, (
+            selection_seconds, dedup_seconds, packing_seconds, pin_seconds,
+        )
+
+    def _enqueue_transfer(self, prepared):
+        import torch
+
+        selected, preparation_seconds, stage_seconds = prepared.result()
+        self.transfer_slot.acquire()
+        if self.stopping.is_set():
+            self.transfer_slot.release()
+            return None
+        plan = selected.get("observation_dedup") or {}
+        dedup_counts = (int(plan.get("input_rows", 0)), int(plan.get("unique_rows", 0)))
+        # Enqueue the transfer as soon as preparation finishes. The learner
+        # can keep running its previous minibatch while this copy is in flight.
+        transfer_started = time.perf_counter()
+        try:
+            with torch.cuda.stream(self.transfer_stream):
+                start = torch.cuda.Event(enable_timing=True) if self.timing_enabled else None
+                end = torch.cuda.Event(enable_timing=self.timing_enabled)
+                if start is not None:
+                    start.record()
+                selected = self._transfer(selected)
+                end.record()
+        except BaseException:
+            self.transfer_slot.release()
+            raise
         return (
-            selected,
-            time.perf_counter() - started,
-            (selection_seconds, dedup_seconds, packing_seconds, pin_seconds),
+            selected, end, dedup_counts,
+            ("cpu_prepare_transfer", start, end),
+            time.perf_counter() - transfer_started,
+            preparation_seconds,
+            stage_seconds,
         )
 
     def consume(self, future):
         if future is None:
             return None
         wait_started = time.perf_counter()
-        selected, prepare_seconds, stage_seconds = future.result()
+        (selected, ready, dedup_counts, marker, transfer_seconds,
+         prepare_seconds, stage_seconds) = future.result()
+        self.transfer_slot.release()
+        _POCA_TIMING_STATE.dedup_input_rows += dedup_counts[0]
+        _POCA_TIMING_STATE.dedup_unique_rows += dedup_counts[1]
+        events = getattr(_POCA_TIMING_STATE, "cuda_events", None)
+        if events is not None and marker[1] is not None:
+            events.append(marker)
+        _poca_record_timing("cpu_prepare_transfer_submit", transfer_seconds)
         _poca_record_timing(
             "cpu_prepare_wait",
             time.perf_counter() - wait_started,
@@ -3873,14 +3922,8 @@ class _PocaCpuMinibatchPreparer:
 
         import torch
 
-        # Submit transfers independently of the learner's queued kernels.
-        # The consumer waits only for this minibatch's transfer event.
-        stream = self.transfer_stream
+        # Wait only for the transfer submitted by this minibatch's worker.
         consumer = torch.cuda.current_stream(self.device)
-        with torch.cuda.stream(stream):
-            selected = self._transfer(selected)
-            ready = torch.cuda.Event()
-            ready.record(stream)
         consumer.wait_event(ready)
 
         def record_consumer(tensor):
@@ -3898,16 +3941,6 @@ class _PocaCpuMinibatchPreparer:
                 device=self.cache["current_obs"][0].device, non_blocking=True,
             )
             plan["unique_obs"] = [self.cache["current_obs"][0].index_select(0, focal_indices)]
-        if plan is not None:
-            _POCA_TIMING_STATE.dedup_input_rows += int(
-                plan.get("input_rows", 0)
-            )
-            _POCA_TIMING_STATE.dedup_unique_rows += int(
-                plan.get("unique_rows", 0)
-            )
-
-        transfer_started = time.perf_counter()
-        marker = _poca_cuda_timing_begin("cpu_prepare_transfer")
         # Resolve the validity-only surface before moving tensors. A successful
         # dedup plan owns the critic's exact observation values; copying the
         # prepared full-width rows too only consumes transfer time and VRAM.
@@ -3948,17 +3981,20 @@ class _PocaCpuMinibatchPreparer:
                         self.device,
                     )
                 )
-        _poca_cuda_timing_end(marker)
-        _poca_record_timing(
-            "cpu_prepare_transfer_submit",
-            time.perf_counter() - transfer_started,
-        )
         return selected
 
     def close(self):
+        self.stopping.set()
+        self.transfer_slot.release()
         if self.executor is not None:
             self.executor.shutdown(wait=True)
             self.executor = None
+        if self.transfer_executor is not None:
+            self.transfer_executor.shutdown(wait=True)
+            self.transfer_executor = None
+            # An abandoned or failed batch may still have queued device work
+            # reading the resident cache. Finish it before releasing that cache.
+            self.transfer_stream.synchronize()
 
 
 
