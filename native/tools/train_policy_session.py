@@ -21,6 +21,7 @@ import signal
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
@@ -461,6 +462,24 @@ def pinned(path):
     return {"path": str(path), "sha256": file_sha256(path)}
 
 
+class SessionRolloutBinary:
+    """Resolve one collector for local rounds and holdouts in this invocation."""
+
+    def __init__(self, explicit):
+        self.binary = explicit
+        self.lock = threading.Lock()
+
+    def get(self):
+        # Monitoring suites can request the executable concurrently.
+        with self.lock:
+            if self.binary is None:
+                from train_policy_round import build_native_rollout_binary
+                self.binary = pinned(build_native_rollout_binary())
+            if file_sha256(Path(self.binary["path"])) != self.binary["sha256"]:
+                raise ValueError("native rollout binary changed during this training session")
+            return self.binary["path"]
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -888,7 +907,7 @@ def fixed_reference_evaluation_manifest(round_directory, manifest, recipe):
     return output
 
 
-def ensure_evaluation(round_directory, manifest, recipe):
+def ensure_evaluation(round_directory, manifest, recipe, rollout):
     eval_source = recipe["evaluation_config"]
     source_sha = eval_source["sha256"]
     if file_sha256(Path(eval_source["path"])) != source_sha:
@@ -920,8 +939,7 @@ def ensure_evaluation(round_directory, manifest, recipe):
                eval_source["path"], str(manifest), str(output),
                "--learner-side", str(recipe["evaluation_side"]),
                "--policy-seed", str(recipe["evaluation_policy_seed"])]
-    if recipe["rollout_binary"] is not None:
-        command.extend(["--rollout-binary", recipe["rollout_binary"]["path"]])
+    command.extend(["--rollout-binary", rollout.get()])
     if "evaluation_physics_workers" in recipe:
         command.extend(["--physics-workers", str(recipe["evaluation_physics_workers"])])
     if "evaluation_inference_device" in recipe:
@@ -956,7 +974,7 @@ def evaluation_attempt_exists(directory):
                for path in directory.iterdir())
 
 
-def evaluate_monitor_suites(directory, manifest, recipe, *, due):
+def evaluate_monitor_suites(directory, manifest, recipe, rollout, *, due):
     """Evaluate independent native Stage monitors for this checkpoint.
 
     Every worker uses the existing holdout evaluator and its own immutable
@@ -1006,7 +1024,7 @@ def evaluate_monitor_suites(directory, manifest, recipe, *, due):
     parallel = recipe.get("monitor_evaluation_parallelism", 1)
     if parallel <= 1 or len(scheduled) <= 1:
         return {
-            suite_id: ensure_evaluation(home, manifest, derived)
+            suite_id: ensure_evaluation(home, manifest, derived, rollout)
             for suite_id, home, derived in scheduled
         }
     if monitor_gpus is not None:
@@ -1021,7 +1039,7 @@ def evaluate_monitor_suites(directory, manifest, recipe, *, due):
 
         def run_gpu_lane(items):
             return [
-                (suite_id, ensure_evaluation(home, manifest, derived))
+                (suite_id, ensure_evaluation(home, manifest, derived, rollout))
                 for suite_id, home, derived in items
             ]
 
@@ -1034,7 +1052,7 @@ def evaluate_monitor_suites(directory, manifest, recipe, *, due):
     # operating-system task completion order.
     with ThreadPoolExecutor(max_workers=min(parallel, len(scheduled))) as pool:
         tasks = [
-            (suite_id, pool.submit(ensure_evaluation, home, manifest, derived))
+            (suite_id, pool.submit(ensure_evaluation, home, manifest, derived, rollout))
             for suite_id, home, derived in scheduled
         ]
         return {suite_id: task.result() for suite_id, task in tasks}
@@ -2569,6 +2587,9 @@ def main():
             register_playable(args.library_save_root, args.library_game_id,
                               display_title, root / "latest-playable.json")
         evaluations = {}
+        # Keep the saved automatic/explicit choice intact on resume, while
+        # sharing the resolved executable among all work in this invocation.
+        rollout = SessionRolloutBinary(binary)
         monitor_baseline = {}
         monitor_observations = {}
         baseline_holdout = None
@@ -2581,19 +2602,19 @@ def main():
             # interrupted baseline evaluation is resumed without touching
             # the original model or completed checkpoints.
             baseline_holdout = ensure_evaluation(
-                root, Path(manifest["path"]), recipe,
+                root, Path(manifest["path"]), recipe, rollout,
             )
             monitor_baseline = evaluate_monitor_suites(
-                root, Path(manifest["path"]), recipe, due=True,
+                root, Path(manifest["path"]), recipe, rollout, due=True,
             )
             for index, (directory, record) in enumerate(completed, 1):
                 due = evaluation_due(index, args.rounds, recipe)
                 if due or evaluation_attempt_exists(directory):
                     evaluations[str(directory)] = ensure_evaluation(
-                        directory, Path(record["next_manifest"]), recipe,
+                        directory, Path(record["next_manifest"]), recipe, rollout,
                     )
                 checked = evaluate_monitor_suites(
-                    directory, Path(record["next_manifest"]), recipe, due=due,
+                    directory, Path(record["next_manifest"]), recipe, rollout, due=due,
                 )
                 if checked:
                     monitor_observations[str(directory)] = checked
@@ -2656,10 +2677,6 @@ def main():
         # A committed round is always finished before this is consulted.
         operator_stop_file = args.operator_stop_file
         stopped_by_operator = False
-        # Keep the automatically built collector for the whole invocation.
-        # The saved recipe retains its original explicit/automatic choice so
-        # older sessions can resume without changing their identity.
-        local_rollout_binary = binary
         for index in range(first_pending_round, args.rounds + 1):
             if operator_stop_file is not None and operator_stop_file.is_file():
                 stopped_by_operator = True
@@ -2961,11 +2978,6 @@ def main():
                         "--pinned-rollout-bundle", bundle["path"], bundle["sha256"],
                     ])
             else:
-                if local_rollout_binary is None:
-                    from train_policy_round import build_native_rollout_binary
-                    local_rollout_binary = pinned(build_native_rollout_binary())
-                if file_sha256(Path(local_rollout_binary["path"])) != local_rollout_binary["sha256"]:
-                    raise ValueError("native rollout binary changed during this training session")
                 command.extend(["--seed-offset", str(seed_offset)])
                 for option, value in (("--rollout-workers", args.rollout_workers),
                                       ("--rollout-gpus", args.rollout_gpus),
@@ -2975,7 +2987,7 @@ def main():
                                       ("--rollout-world-start", args.rollout_world_start)):
                     if value is not None:
                         command.extend([option, str(value)])
-                command.extend(["--rollout-binary", local_rollout_binary["path"]])
+                command.extend(["--rollout-binary", rollout.get()])
             if args.stage_diagnostics:
                 command.append("--stage-diagnostics")
             if finish_optimizer:
@@ -3009,10 +3021,10 @@ def main():
                 if due:
                     check_native_input_dependencies(recipe)
                     evaluations[str(directory)] = ensure_evaluation(
-                        directory, next_manifest, recipe,
+                        directory, next_manifest, recipe, rollout,
                     )
                     checked = evaluate_monitor_suites(
-                        directory, next_manifest, recipe, due=True,
+                        directory, next_manifest, recipe, rollout, due=True,
                     )
                     if checked:
                         monitor_observations[str(directory)] = checked
