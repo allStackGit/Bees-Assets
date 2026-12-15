@@ -10,7 +10,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import tempfile
 from pathlib import Path
 
@@ -190,11 +189,14 @@ def freeze_playable_physics(playable):
 
 
 def copy_playable_asset(source, target, digest):
+    copied = hashlib.sha256()
     with source.open("rb") as stream, target.open("xb") as sink:
-        shutil.copyfileobj(stream, sink, 1024 * 1024)
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            sink.write(block)
+            copied.update(block)
         sink.flush()
         os.fsync(sink.fileno())
-    if file_sha256(target) != digest:
+    if copied.hexdigest() != digest:
         raise ValueError(f"native physical input changed during publication: {source}")
 
 
