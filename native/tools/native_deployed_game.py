@@ -21,11 +21,32 @@ from native_training_artifacts import (
 from package_policy_manifest import verify_package
 
 
-def document(path):
-    value = json.loads(path.read_text(encoding="utf-8"))
+def document_snapshot(path):
+    """Read and parse the same bounded bytes used to identify a document."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular JSON file: {path}")
+    with path.open("rb") as stream:
+        raw = stream.read(16 * 1024 * 1024 + 1)
+    if not raw or len(raw) > 16 * 1024 * 1024:
+        raise ValueError(f"JSON document is empty or oversized: {path}")
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON field: {key}")
+            result[key] = value
+        return result
+
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     if not isinstance(value, dict):
         raise ValueError(f"expected JSON object: {path}")
-    return value
+    # Reject non-finite values, including numeric literals that overflow.
+    json.dumps(value, allow_nan=False)
+    return raw, value
+
+
+def document(path):
+    return document_snapshot(path)[1]
 
 
 def verified_deployment_policy(package):
@@ -46,16 +67,19 @@ def verify_deployment(package, pointer):
             any(c not in "0123456789abcdef" for c in deployment_id[7:])):
         raise ValueError("invalid native deployment pointer")
     metadata_path = package / "deployment.json"
-    if (package.is_symlink() or metadata_path.is_symlink() or
-            file_sha256(metadata_path) != pointer.get("deployment_sha256")):
+    if package.is_symlink():
+        raise ValueError("native deployment package cannot be a symlink")
+    metadata_bytes, record = document_snapshot(metadata_path)
+    if hashlib.sha256(metadata_bytes).hexdigest() != pointer.get("deployment_sha256"):
         raise ValueError("native deployment pointer does not match its package")
-    record = document(metadata_path)
     identity = record["identity"]
     digest = hashlib.sha256(json.dumps(
         identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")).hexdigest()
     verified = verified_deployment_policy(package / "policy")
-    model = document(Path(verified["manifest"]))
+    model_bytes, model = document_snapshot(Path(verified["manifest"]))
+    if hashlib.sha256(model_bytes).hexdigest() != verified["manifest_sha256"]:
+        raise ValueError("native deployment manifest changed during verification")
     checkpoint = Path(verified["learner_checkpoint"])
     if (record["identity_sha256"] != digest or
             deployment_id != "native-" + digest[:24] or
@@ -74,9 +98,10 @@ def verify_deployment(package, pointer):
     return record, verified
 
 
-def resolve_deployment(root):
+def resolve_deployment(root, pointer=None):
     root = Path(root).resolve(strict=True)
-    pointer = document(root / "current-native-deployment.json")
+    if pointer is None:
+        pointer = document(root / "current-native-deployment.json")
     deployment_id = pointer.get("deployment_id")
     if (not isinstance(deployment_id, str) or
             not deployment_id.startswith("native-") or len(deployment_id) != 31 or
@@ -89,12 +114,9 @@ def install_deployment(source, target):
     """Copy immutable package bytes before changing the recipient's pointer."""
     source = source.resolve(strict=True)
     target = target.resolve()
-    pointer = document(source / "current-native-deployment.json")
-    record, verified = resolve_deployment(source)
-    if (record["deployment_id"] != pointer["deployment_id"] or
-            file_sha256(source / "packages" / pointer["deployment_id"] / "deployment.json")
-            != pointer["deployment_sha256"]):
-        raise ValueError("source deployment changed during installation")
+    pointer_path = source / "current-native-deployment.json"
+    pointer_bytes, pointer = document_snapshot(pointer_path)
+    _, verified = resolve_deployment(source, pointer)
     packages = target / "packages"
     packages.mkdir(parents=True, exist_ok=True)
     package = packages / pointer["deployment_id"]
@@ -132,6 +154,8 @@ def install_deployment(source, target):
             if staging.exists():
                 shutil.rmtree(staging)
     verify_deployment(package, pointer)
+    if document_snapshot(pointer_path)[0] != pointer_bytes:
+        raise ValueError("source deployment changed during installation")
     atomic_json(target / "current-native-deployment.json", pointer)
     return pointer
 
