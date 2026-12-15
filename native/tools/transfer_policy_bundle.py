@@ -262,7 +262,7 @@ def verified_existing_bundle_archive(receipt_path, job, orders, archive_path):
     }
 
 def import_bundle_archive(archive_path, job, orders, inbox, *,
-                          archive_sha256=None, archive_bytes=None):
+                          archive_sha256=None, archive_bytes=None, _verified_source=None):
     # The receiver supplies the checksum of bytes it already verified. Store
     # its acknowledgement inside the atomically published bundle so a lost
     # HTTP response cannot force another rollout or duplicate learner input.
@@ -304,7 +304,9 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
                         sink.write(raw)
                         sink.flush()
                         os.fsync(sink.fileno())
-                    verified_receipt = verify_bundle(receipt, job, orders)
+                    verified_receipt = verify_bundle(
+                        receipt, job, orders, _verified_source=_verified_source,
+                    )
                     expected = artifact_paths(load_unique_json(raw))
                     continue
                 name = item.name

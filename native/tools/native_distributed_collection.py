@@ -551,7 +551,25 @@ def same_json_value(actual, expected):
     return actual == expected
 
 
-def verify_bundle(path, job, orders):
+def verified_collection_source(orders):
+    """Read and verify the shared physical source for a collection window."""
+    source_run = Path(orders["source_run_config"])
+    source_bytes, source = read_unique_json_document(source_run)
+    if hashlib.sha256(source_bytes).hexdigest() != orders["source_run_config_sha256"]:
+        raise ValueError("distributed source run changed after work-order issuance")
+    contract_version = orders.get("source_run_contract_version")
+    if "source_run_contract_sha256" in orders:
+        if contract_version not in (None, 2):
+            raise ValueError("distributed work order has an unsupported source contract version")
+        current_contract = native_source_contract_sha256(
+            source_run, include_allocation=contract_version is None, source_document=source,
+        )
+        if current_contract != orders["source_run_contract_sha256"]:
+            raise ValueError("distributed source gameplay contract differs from its work order")
+    return source
+
+
+def verify_bundle(path, job, orders, *, _verified_source=None):
     # A partially delivered receipt can be arbitrarily large; limit memory
     # before JSON parsing or admitting any optimizer work item.
     raw = read_bundle_receipt(path)
@@ -629,21 +647,7 @@ def verify_bundle(path, job, orders):
     # Mission goals have been encoded by the physical host since native
     # objective support. Reject an old collector that would silently
     # train against a blind policy despite a valid capture file.
-    source_run = Path(orders["source_run_config"])
-    source_run_bytes, source = read_unique_json_document(source_run)
-    if hashlib.sha256(source_run_bytes).hexdigest() != orders["source_run_config_sha256"]:
-        raise ValueError("distributed source run changed after work-order issuance")
-    contract_version = orders.get("source_run_contract_version")
-    if "source_run_contract_sha256" in orders:
-        if contract_version not in (None, 2):
-            raise ValueError("distributed work order has an unsupported source contract version")
-        current_contract = native_source_contract_sha256(
-            source_run,
-            include_allocation=contract_version is None,
-            source_document=source,
-        )
-        if current_contract != orders["source_run_contract_sha256"]:
-            raise ValueError("distributed source gameplay contract differs from its work order")
+    source = verified_collection_source(orders) if _verified_source is None else _verified_source
     start = job["world_start"]
     count = job["world_count"]
     authored = source.get("levels")
@@ -858,6 +862,10 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
     if not jobs:
         return []
 
+    # All deliveries share the same source. Verify it once before parallel
+    # receipt checks, and again after all deliveries before returning them.
+    source = verified_collection_source(orders)
+
     def verify_delivery(job):
         name = job["bundle_directory"]
         receipt = inbox / name / "rollout-bundle.json"
@@ -866,8 +874,8 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
             if archive_inbox is None:
                 raise FileNotFoundError(f"collector delivery disappeared: {receipt}")
             archive = archive_inbox / (name + ".tar")
-            imported = import_bundle_archive(archive, job, orders, inbox)
-        verified = verify_bundle(receipt, job, orders)
+            imported = import_bundle_archive(archive, job, orders, inbox, _verified_source=source)
+        verified = verify_bundle(receipt, job, orders, _verified_source=source)
         if imported is not None:
             # Import hashes every artifact while writing it. Bind that work
             # to the published receipt without rereading the entire capture.
@@ -950,6 +958,7 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
                         "world_steps": verified["metrics"]["successful_world_steps"],
                     })
 
+    verified_collection_source(orders)
     return [results[job["id"]] for job in jobs]
 
 
