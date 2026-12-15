@@ -357,11 +357,19 @@ def native_input_dependencies(*runs):
     weights (which the native manifest/worker already verify).
     """
     paths = set()
+    source_snapshots = {}
     for source in runs:
         if source is None:
             continue
-        base = Path(source["path"]).parent
-        config = json.loads(Path(source["path"]).read_text(encoding="utf-8"))
+        source_path = Path(source["path"]).resolve(strict=True)
+        base = source_path.parent
+        raw = source_path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if source.get("sha256", digest) != digest:
+            raise ValueError(f"native source run changed after selection: {source_path}")
+        if source_snapshots.setdefault(source_path, digest) != digest:
+            raise ValueError(f"native source run changed during discovery: {source_path}")
+        config = load_unique_json(raw)
         if not isinstance(config, dict) or not isinstance(config.get("levels"), list):
             raise ValueError("native source run must contain Levels")
         for level in config["levels"]:
@@ -375,8 +383,12 @@ def native_input_dependencies(*runs):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"native source has an invalid {key} path")
             paths.add((base / value).resolve(strict=True))
-    return [{"path": str(path), "sha256": file_sha256(path)}
-            for path in sorted(paths)]
+    dependencies = [{"path": str(path), "sha256": file_sha256(path)}
+                    for path in sorted(paths)]
+    for source_path, digest in source_snapshots.items():
+        if file_sha256(source_path) != digest:
+            raise ValueError(f"native source run changed during discovery: {source_path}")
+    return dependencies
 
 
 NATIVE_LEARNER_SOURCES = (
