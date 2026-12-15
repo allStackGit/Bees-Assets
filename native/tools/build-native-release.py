@@ -102,8 +102,11 @@ def cargo_build(cargo: str, target: Path, triple: str | None, *flags: str) -> No
     subprocess.run(command, cwd=WORKSPACE, env=environment, check=True)
 
 
-def copy_binary(target: Path, location: Path, name: str, triple: str | None) -> Path:
-    executable = target / triple / "release" / name if triple else target / "release" / name
+def copy_binary(target: Path, location: Path, name: str, triple: str | None,
+                *, example: bool = False) -> Path:
+    release = (target / triple if triple else target) / "release"
+    # Cargo places examples under release/examples, including cross-target builds.
+    executable = (release / "examples" if example else release) / name
     if executable.is_symlink() or not executable.is_file():
         raise ValueError(f"native build did not produce {name}")
     location.mkdir(parents=True, exist_ok=True)
@@ -396,8 +399,10 @@ def main(argv: list[str] | None = None) -> None:
                 args.cargo, target, triple, "--no-default-features",
                 "--example", "policy_rollout", "--example", "policy_manifest",
             )
-            rollout = copy_binary(target, stage / "training", "policy_rollout" + suffix, triple)
-            manifest = copy_binary(target, stage / "training", "policy_manifest" + suffix, triple)
+            rollout = copy_binary(target, stage / "training", "policy_rollout" + suffix, triple,
+                                  example=True)
+            manifest = copy_binary(target, stage / "training", "policy_manifest" + suffix, triple,
+                                   example=True)
 
         package = [
             sys.executable, str(PACKAGER),
