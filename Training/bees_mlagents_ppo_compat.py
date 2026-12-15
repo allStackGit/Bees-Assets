@@ -7240,13 +7240,17 @@ def install_inactive_continuous_action_masking(
 
     def _native_poca_update_buffer_capacity(trainer):
         policy = getattr(trainer, "policy", None)
-        if policy is None or policy.use_recurrent:
-            # Recurrent POCA pads sequences independently of rollout size.
-            # Keep its established path until that storage has a sequence-aware cap.
+        if policy is None:
             return None
         horizon = int(getattr(trainer.trainer_settings, "time_horizon", 0))
         batch_bound = max(POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES, horizon)
-        return int(trainer.hyperparameters.buffer_size) + batch_bound
+        experience_bound = int(trainer.hyperparameters.buffer_size) + batch_bound
+        if policy.use_recurrent:
+            # Each trajectory can contribute up to sequence_length - 1 padding
+            # rows for every real row in the worst case (one-step episodes).
+            # Segmented fields enforce this cap without reserving it up front.
+            return experience_bound * int(policy.sequence_length)
+        return experience_bound
 
     def compact_poca_append_update_buffer(self, trajectory_buffer):
         # ML-Agents' stock trajectory handler also runs at bookkeeping boundaries.
@@ -7259,6 +7263,7 @@ def install_inactive_continuous_action_masking(
             if not isinstance(self.update_buffer, NativePocaBuffer):
                 native_buffer = NativePocaBuffer(
                     capacity=_native_poca_update_buffer_capacity(self),
+                    preallocate_small_fields=not self.policy.use_recurrent,
                 )
                 for key in self.update_buffer:
                     native_buffer[key] = NativePocaField(self.update_buffer[key])

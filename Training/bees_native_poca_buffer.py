@@ -1132,10 +1132,11 @@ class NativePocaBuffer(MutableMapping):
 
     canonical_key = staticmethod(canonical_native_poca_key)
 
-    def __init__(self, capacity=None):
+    def __init__(self, capacity=None, *, preallocate_small_fields=True):
         if capacity is not None and (type(capacity) is not int or capacity <= 0):
             raise ValueError("native POCA buffer capacity must be a positive integer")
         self._capacity = capacity
+        self._preallocate_small_fields = bool(preallocate_small_fields)
         self._fields = {}
         self.last_brain_info = None
         self.last_take_action_outputs = None
@@ -1144,10 +1145,15 @@ class NativePocaBuffer(MutableMapping):
         key = canonical_native_poca_key(key)
         field = self._fields.get(key)
         if field is None:
-            field = (
-                NativePocaField() if self._capacity is None else
-                NativePocaPreallocatedField(self._capacity)
-            )
+            if self._capacity is None:
+                field = NativePocaField()
+            elif self._preallocate_small_fields:
+                field = NativePocaPreallocatedField(self._capacity)
+            else:
+                field = NativePocaSegmentedField(
+                    capacity=self._capacity,
+                    compact_large_numeric_rows=True,
+                )
             self._fields[key] = field
         return field
 
@@ -1159,6 +1165,15 @@ class NativePocaBuffer(MutableMapping):
         if len(value) > self._capacity:
             raise OverflowError("native POCA update buffer capacity exceeded")
         padding_value = getattr(value, "padding_value", 0.0)
+        if not self._preallocate_small_fields:
+            bounded = NativePocaSegmentedField(
+                padding_value=padding_value,
+                capacity=self._capacity,
+                compact_large_numeric_rows=True,
+            )
+            bounded.add_segment(value)
+            self._fields[key] = bounded
+            return
         if len(value) and _large_numeric_row(value[0]) is not None:
             bounded = NativePocaSegmentedField(
                 padding_value=padding_value,
