@@ -271,7 +271,7 @@ class EpisodeMetrics:
                         line = handle.readline(1024 * 1024 + 1)
                         if not line:
                             break
-                        if len(line) > 1024 * 1024 or not line.endswith(b"\\n"):
+                        if len(line) > 1024 * 1024 or not line.endswith(b"\n"):
                             raise ValueError("Invalid compressed episode record")
                         try:
                             self.consume(json.loads(line))
@@ -311,6 +311,9 @@ class EpisodeMetrics:
                           and hasattr(os, "POSIX_FADV_DONTNEED")
                           and self._cache_advised.get(source) != size)
                 if size == offset and not advise:
+                    if closed and size >= 256 * 1024:
+                        compactable.append((path, (info.st_dev, info.st_ino, size,
+                                                   info.st_mtime_ns)))
                     continue
                 with path.open("rb") as handle:
                     handle.seek(offset)
