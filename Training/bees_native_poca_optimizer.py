@@ -4,12 +4,19 @@
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 
-    __slots__ = ("gamma", "strength", "add_groupmate_rewards")
+    __slots__ = (
+        "gamma", "strength", "add_groupmate_rewards", "ignore_done",
+    )
 
     def __init__(self, settings):
         self.gamma = settings.gamma
         self.strength = settings.strength
         self.add_groupmate_rewards = True
+        self.ignore_done = False
+
+    @property
+    def name(self):
+        return "Extrinsic"
 
     def evaluate(self, mini_batch):
         import numpy as np
