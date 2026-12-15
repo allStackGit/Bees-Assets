@@ -30,6 +30,7 @@ const SAMPLER_SNAPSHOT_RESPONSE: &[u8; 4] = b"BRNS";
 const SAMPLER_RESTORE_REQUEST: &[u8; 4] = b"BWNG";
 const SAMPLER_RESTORE_RESPONSE: &[u8; 4] = b"BRNA";
 const MAX_SAMPLER_CHECKPOINT_BYTES: usize = 1_048_576;
+const MAX_MANIFEST_BYTES: usize = 1_048_576;
 const CONTROL_RELOAD_MAGIC: &[u8; 4] = b"BMOD";
 const CONTROL_RELOAD_ACK: &[u8; 4] = b"MACK";
 const CONTROL_RELOAD_REJECTED: &[u8; 4] = b"MNOK";
@@ -157,7 +158,7 @@ impl ResidentPolicyProcess {
         // fail before this backend can send any gameplay action.
         let mut expected = [0_u8; MANIFEST_DIGEST_BYTES];
         expected.copy_from_slice(&Sha256::digest(
-            std::fs::read(Path::new(manifest.as_ref()))?,
+            read_manifest_bytes(Path::new(manifest.as_ref()))?,
         ));
         let mut command = Command::new(python);
         command.arg(script).arg("--manifest").arg(manifest);
@@ -336,10 +337,7 @@ impl ResidentPolicyProcess {
         // The worker verifies this digest against the bytes it loads
         // before reading any model artifacts. A replaced schedule path
         // cannot silently activate a different checkpoint.
-        let manifest_bytes = std::fs::read(&path)?;
-        if manifest_bytes.len() > 1024 * 1024 {
-            return Err(PolicyProcessError::InvalidReloadPath);
-        }
+        let manifest_bytes = read_manifest_bytes(&path)?;
         let mut expected_digest = [0_u8; MANIFEST_DIGEST_BYTES];
         expected_digest.copy_from_slice(&Sha256::digest(&manifest_bytes));
         let seq = self.sequence.checked_add(1)
@@ -514,6 +512,17 @@ impl ResidentPolicyProcess {
             }
         }
     }
+}
+
+fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, PolicyProcessError> {
+    let mut reader = std::fs::File::open(path)?
+        .take((MAX_MANIFEST_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(PolicyProcessError::InvalidReloadPath);
+    }
+    Ok(bytes)
 }
 
 impl NativePolicyInference for ResidentPolicyProcess {

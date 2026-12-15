@@ -35,6 +35,7 @@ MAX_SIGNATURE_BYTES = 8192
 MAX_BATCH_ROWS = 65536
 VERSION = 4
 MAX_MANIFEST_PATH_BYTES = 4096
+MAX_MANIFEST_BYTES = 1_048_576
 MAX_SAMPLER_CHECKPOINT_BYTES = 1_048_576
 HEADER = struct.Struct("<4sIQI")
 READY = struct.Struct("<4sIIH")
@@ -478,7 +479,10 @@ def file_sha256(path: Path) -> str:
 
 def checked_manifest(path: Path, expected_digest: bytes | None = None,
                      resident_models: dict | None = None):
-    manifest_bytes = path.read_bytes()
+    with path.open("rb") as stream:
+        manifest_bytes = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError("native policy manifest exceeds the 1 MiB limit")
     manifest_digest = hashlib.sha256(manifest_bytes).digest()
     if expected_digest is not None and manifest_digest != expected_digest:
         raise ValueError("model-update manifest changed before loading")
