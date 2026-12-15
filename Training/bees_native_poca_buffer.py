@@ -43,6 +43,7 @@ class NativePocaRewardKeyPrefix:
     """Framework-independent reward and value field prefixes."""
 
     REWARDS = "rewards"
+    # PPO value clipping compares rollout predictions against returns.
     VALUE_ESTIMATES = "value_estimates"
     RETURNS = "returns"
     ADVANTAGE = "advantage"
