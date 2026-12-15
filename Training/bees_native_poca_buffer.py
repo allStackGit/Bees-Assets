@@ -787,6 +787,12 @@ class NativePocaSegmentedField:
             self._ends.append(self._length)
             self._numeric_schema_cache = None
 
+    def reserve_capacity(self, capacity):
+        if type(capacity) is not int or capacity < self._length:
+            raise ValueError("native POCA capacity cannot be smaller than stored rows")
+        if self._capacity is None or capacity > self._capacity:
+            self._capacity = capacity
+
     def __len__(self):
         return self._length
 
@@ -1386,6 +1392,27 @@ class NativePocaBuffer(MutableMapping):
         if (self._capacity is not None and
                 incoming_experiences > self._capacity - self.num_experiences):
             raise OverflowError("native POCA update buffer capacity exceeded")
+
+    def reserve_capacity(self, capacity):
+        """Grow a bounded segmented update buffer to fit a queued recurrent batch."""
+        if type(capacity) is not int or capacity <= 0:
+            raise ValueError("native POCA buffer capacity must be positive")
+        if self._capacity is None or capacity <= self._capacity:
+            return
+        if self._preallocate_small_fields:
+            raise RuntimeError("only segmented native POCA fields can grow their capacity")
+        for key, field in tuple(self._fields.items()):
+            if isinstance(field, NativePocaSegmentedField):
+                field.reserve_capacity(capacity)
+            else:
+                segmented = NativePocaSegmentedField(
+                    padding_value=getattr(field, "padding_value", 0.0),
+                    capacity=capacity,
+                    compact_large_numeric_rows=True,
+                )
+                segmented.add_segment(field)
+                self._fields[key] = segmented
+        self._capacity = capacity
 
     def _append_field_segment(self, key, source):
         if not len(source):

@@ -7252,6 +7252,26 @@ def install_inactive_continuous_action_masking(
             return experience_bound * int(policy.sequence_length)
         return experience_bound
 
+    def _native_recurrent_append_capacity(trainer, trajectory_buffer):
+        sequence_length = int(trainer.policy.sequence_length)
+        horizon = max(
+            1,
+            int(getattr(trainer.trainer_settings, "time_horizon", 0)),
+        )
+        queued_trajectories = 0
+        for trajectory_queue in trainer.trajectory_queues:
+            queued = int(trajectory_queue.qsize())
+            queue_limit = int(getattr(trajectory_queue, "maxlen", 0))
+            queued_trajectories += max(queue_limit, queued + 1)
+        # The current trajectory is not in its queue any more. All remaining
+        # trajectories may be one-step and each one can pad to a full sequence.
+        future_trajectories = max(0, queued_trajectories - 1)
+        current_bound = (
+            trajectory_buffer.num_experiences
+            + future_trajectories * horizon
+        ) * sequence_length
+        return trainer.update_buffer.num_experiences + current_bound
+
     def compact_poca_append_update_buffer(self, trajectory_buffer):
         # ML-Agents' stock trajectory handler also runs at bookkeeping boundaries.
         if getattr(self.optimizer, "_bees_factorized_poca", False):
@@ -7274,6 +7294,10 @@ def install_inactive_continuous_action_masking(
                     self.update_buffer, "last_take_action_outputs", None
                 )
                 self.update_buffer = native_buffer
+            if self.policy.use_recurrent:
+                self.update_buffer.reserve_capacity(
+                    _native_recurrent_append_capacity(self, trajectory_buffer)
+                )
         return original_poca_append_update_buffer(self, trajectory_buffer)
 
     def release_completed_poca_rewards(self, agent_id, optimizer):
