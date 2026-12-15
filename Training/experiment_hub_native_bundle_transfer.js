@@ -557,17 +557,19 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
     const url=bundleUrl(endpoint,machineId,learnerId,sourceId,relative,kind);
     const destination=path.join(folder,...relative.split('/'));
     fs.mkdirSync(path.dirname(destination),{recursive:true,mode:0o700});
-    const fd=fs.openSync(destination,
+    const file=await fs.promises.open(destination,
         fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|
             (fs.constants.O_NOFOLLOW||0),0o600);
     let ok=false,receivedSha,reservation=0n;
     try {
         receivedSha=await new Promise((resolve,reject)=>{
+            let hasResponse=false;
             const request=http.request(url,{
                 method:'GET',timeout:60000,
                 headers:{Host:'127.0.0.1:7149',
                     'X-Hub-Agent-Token':token},
             },async response=>{
+                hasResponse=true;
                 if(response.statusCode!==200) {
                     response.resume();
                     return reject(Error('Native artifact transfer rejected: HTTP '+
@@ -605,7 +607,7 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
                         digest.update(chunk);
                         let position=0;
                         while(position<chunk.length) {
-                            const written=fs.writeSync(fd,chunk,position,
+                            const {bytesWritten:written}=await file.write(chunk,position,
                                 chunk.length-position,offset-chunk.length+position);
                             if(written<1)throw Error('Native transfer file write stopped.');
                             position+=written;
@@ -613,19 +615,21 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
                     }
                     if(offset!==size||digest.digest('hex')!==advertised)
                         throw Error('Native artifact content differs from its pinned SHA-256.');
-                    fs.fsyncSync(fd);
+                    await file.sync();
                     resolve(advertised);
                 }catch(error){reject(error);}
             });
             request.on('timeout',()=>request.destroy(Error('Native transfer timed out.')));
-            request.on('error',reject);
+            // Once headers arrive the response iterator owns transfer errors.
+            // Keep the file open until that iterator has stopped writing.
+            request.on('error',error=>{if(!hasResponse)reject(error);});
             request.end();
         });
         ok=true;
     }finally {
         budget.reserved-=reservation;
-        fs.closeSync(fd);
-        if(!ok)fs.unlinkSync(destination);
+        await file.close();
+        if(!ok)await fs.promises.rm(destination,{force:true});
     }
     return receivedSha;
 }
