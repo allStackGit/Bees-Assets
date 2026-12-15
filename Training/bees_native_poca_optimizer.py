@@ -482,7 +482,9 @@ def native_poca_average_gradients(poca_optimizer):
             # Reuse pinned host memory for participation flags. A fresh
             # torch.tensor(..., device=device) synchronizes the host transfer
             # on every minibatch.
-            presence_host = torch.empty(len(entries), dtype=torch.float32, pin_memory=True)
+            presence_host = torch.empty(
+                len(entries), dtype=torch.float32, device="cpu", pin_memory=True,
+            )
             packing.append((entries, gradient_size, packed, zeros, reduced,
                             presence_host, presence_host.numpy()))
         cache = (signature, packing)
