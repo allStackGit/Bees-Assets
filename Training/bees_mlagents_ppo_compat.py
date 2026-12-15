@@ -6224,6 +6224,11 @@ class _PocaStagedActionStorage:
         if width==0 and self.group_lookup is None:
             return True
         old_width = 0 if self.group_lookup is None else self.group_lookup.shape[0]
+        if self.cursor == 0 and old_width > max(8, 2 * width):
+            # An idle storage has no published rows. Do not carry a much
+            # wider fleet lookup into a later narrow curriculum stage.
+            self.group_lookup = None
+            old_width = 0
         width = max(width,old_width)
         old_rows = 0 if self.group_tables is None else len(self.group_tables[0])
         # Allocate at most 128 MiB beyond the fixed focal columns. Grow
