@@ -499,10 +499,13 @@ class MlagentsPolicy:
         )
 
 
-def read_reused(reader, storage: bytearray, count: int):
-    """Reuse a receive buffer across binary inference frames."""
+def read_reused(reader, storage: bytearray, count: int, *, limit: int, spare: int):
+    """Reuse receive storage, bounding spare capacity during gradual growth."""
+    if not 0 <= count <= limit:
+        raise ValueError("invalid inference frame size")
     if len(storage) < count:
-        storage = bytearray(count)
+        growth = min(len(storage) // 2, spare)
+        storage = bytearray(max(count, min(limit, len(storage) + growth)))
     view = memoryview(storage)[:count]
     offset = 0
     while offset < count:
@@ -1067,6 +1070,8 @@ def main() -> None:
         "behavior_bytes_avoided": 0,
         "direct_buffer_output_frames": 0,
         "direct_buffer_output_bytes": 0,
+        "input_buffer_growths": 0,
+        "input_buffer_capacity_bytes": 0,
     }
     output_buffers = InferenceOutputBuffers()
     forward_timings = {} if os.environ.get("BEES_NATIVE_EVALUATION_SEED") is not None else None
@@ -1264,12 +1269,19 @@ def main() -> None:
         capture_behavior = magic == b"BINF"
         if not 0 < rows <= MAX_BATCH_ROWS:
             raise ValueError("invalid model batch size")
+        prior_capacity = len(metadata_storage) + len(observation_storage)
         metadata_storage, meta = read_reused(
-            reader, metadata_storage, rows * ROW_META_BYTES
+            reader, metadata_storage, rows * ROW_META_BYTES,
+            limit=MAX_BATCH_ROWS * ROW_META_BYTES, spare=1 << 20,
         )
         observation_storage, payload = read_reused(
-            reader, observation_storage, rows * OBS_FLOATS * 4
+            reader, observation_storage, rows * OBS_FLOATS * 4,
+            limit=MAX_BATCH_ROWS * OBS_FLOATS * 4, spare=64 << 20,
         )
+        capacity = len(metadata_storage) + len(observation_storage)
+        if capacity > prior_capacity:
+            measurements["input_buffer_growths"] += 1
+            measurements["input_buffer_capacity_bytes"] = capacity
         slots, fire, special, allowed = decode_row_metadata(
             meta, rows, output_buffers
         )
