@@ -486,27 +486,11 @@ def try_gpu_slot(path, device_index=None):
                 torch.cuda.synchronize(device_index)
 
 
-@contextmanager
-def secondary_gpu_priority(path):
-    """Announce a blocking learner acquisition before waiting on inference."""
-    import fcntl
-    with open(path + ".learner-demand", "a+b") as demand:
-        fcntl.flock(demand, fcntl.LOCK_SH)
-        with gpu_priority(path, 1):
-            # Demand is needed only until ownership transfers. Inference
-            # uses its own demand marker to request the reverse handoff.
-            fcntl.flock(demand, fcntl.LOCK_UN)
-            yield
-
-
 class SecondaryLearnerLease:
-    """Bounded consecutive-minibatch lease within one frozen PPO update.
+    """Nonblocking inference-aware GPU borrow for consecutive PPO minibatches.
 
-    Inference announces demand before trying its normal device lock. A
-    learner checks that demand at both sides of every minibatch; it never
-    holds the lease while waiting for experience or during a primary-only
-    fallback. A bounded burst also limits already queued GPU work if demand
-    arrives just after a check. Only actual handoff synchronizes the device.
+    GPU 0 is authoritative: the learner never waits for GPU 1 while holding
+    GPU 0. Borrowed work stays bounded, and inference demand forces handoff.
     """
     MAX_MINIBATCHES = 4
     # A 50 ms cap can force a full GPU synchronization after almost every
@@ -544,8 +528,15 @@ class SecondaryLearnerLease:
         if self.guard is not None and self._inference_waiting():
             self.close()
         if self.guard is None:
-            guard = secondary_gpu_priority(self.path)
-            guard.__enter__()
+            if self._inference_waiting():
+                yield False
+                return
+            guard = try_gpu_slot(self.path, 1)
+            admitted = guard.__enter__()
+            if not admitted:
+                guard.__exit__(None, None, None)
+                yield False
+                return
             self.guard = guard
             self.started = time.monotonic()
             self.count = 0
@@ -565,17 +556,13 @@ class SecondaryLearnerLease:
 
 @contextmanager
 def secondary_learner_slot(lease=None):
-    """Queue for the assigned GPU; reuse only a bounded update-local lease."""
+    """Borrow GPU 1 without blocking the primary learner on inference."""
     if lease is not None:
         with lease.slot() as admitted:
             yield admitted
         return
-    path = os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK")
-    if not path:
-        yield False
-        return
-    with secondary_gpu_priority(path):
-        yield True
+    with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+        yield admitted
 
 
 @contextmanager
