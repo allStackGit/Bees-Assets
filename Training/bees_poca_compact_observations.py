@@ -12,7 +12,7 @@ import os
 import weakref
 import numpy as np
 from mlagents.torch_utils import torch
-from bees_poca_device_exchange import transfer_tensor
+from bees_poca_device_exchange import transfer_tensor, copy_tensor
 
 BLOCK = 32
 CHUNK_ROWS = 1024
@@ -115,6 +115,18 @@ class CompactPreparationWorkspace:
             self.storage = np.empty(min(1024*1024,max(size,2*len(self.storage),16384)),
                                     dtype=np.int32)
         return self.storage[:size].reshape(rows,blocks)
+
+
+def _resident_buffer(storage, name, shape, dtype, device):
+    """Reuse only an exclusive completed allocation, exposing its exact live prefix."""
+    if storage is None:
+        return torch.empty(shape, dtype=dtype, device=device)
+    tensor = storage.get(name)
+    if (tensor is None or tensor.device != device or tensor.dtype != dtype
+            or tensor.shape[1:] != tuple(shape[1:]) or len(tensor) < shape[0]
+            or len(tensor) > max(shape[0], shape[0]*5//4)):
+        tensor = storage[name] = torch.empty(shape, dtype=dtype, device=device)
+    return tensor[:shape[0]]
 
 
 class CompactObservationPool:
@@ -632,22 +644,66 @@ class CompactObservationPool:
             return mean,np.maximum(0.,square_sum-count*mean*mean)
         return None
 
-    def to(self, device):
+    def reusable_storage(self, spare, device):
+        """Select compatible allocations and count only bytes actually reused."""
+        shapes = {"values": ((int(self.offsets[-1])+1, BLOCK), torch.float32)}
+        if (_PACKED_FEATURE_TRITON and self.blocks <= 32767
+                and (int(self.offsets[-1])+1)*BLOCK < 2**31):
+            shapes.update(offsets=((len(self.offsets),), torch.int64),
+                          positions=((int(self.offsets[-1]),), torch.int16))
+        selected = {}
+        credit = 0
+        for name, (shape, dtype) in shapes.items():
+            tensor = spare.get(name)
+            if (tensor is not None and tensor.device == device and tensor.dtype == dtype
+                    and tensor.shape[1:] == shape[1:]
+                    and shape[0] <= len(tensor) <= max(shape[0], shape[0]*5//4)):
+                selected[name] = tensor
+                credit += shape[0]*int(np.prod(shape[1:], dtype=np.int64))*tensor.element_size()
+        return selected, credit
+
+    def to(self, device, *, storage=None):
         if self.device == device:
             return self
-        result = type(self)(self.width, self.offsets, self.positions, transfer_tensor(self.values, device))
+        if storage is None:
+            values = transfer_tensor(self.values, device)
+        else:
+            values = _resident_buffer(storage, "values", tuple(self.values.shape),
+                                      self.values.dtype, device)
+            copy_tensor(values, self.values)
+        result = type(self)(self.width, self.offsets, self.positions, values)
         result.weapon_index = self.weapon_index
         result.feature_counts = self.feature_counts
-        result._prepare_resident_index()
+        result._prepare_resident_index(storage)
         return result
 
-    def _prepare_resident_index(self):
+    def _prepare_resident_index(self, storage=None):
         if self.device.type == "cuda" and self._device_index_eligible():
             # Upload immutable indices once for both contiguous and
             # segmented-derived resident pools.
-            self._device_offsets = transfer_tensor(torch.from_numpy(self.offsets),self.device)
-            self._device_positions = transfer_tensor(
-                torch.from_numpy(self.positions.view(np.int16)),self.device)
+            offsets = torch.from_numpy(self.offsets)
+            positions = torch.from_numpy(self.positions.view(np.int16))
+            if storage is None:
+                self._device_offsets = transfer_tensor(offsets,self.device)
+                self._device_positions = transfer_tensor(positions,self.device)
+            else:
+                self._device_offsets = _resident_buffer(
+                    storage, "offsets", tuple(offsets.shape), offsets.dtype, self.device)
+                self._device_positions = _resident_buffer(
+                    storage, "positions", tuple(positions.shape), positions.dtype, self.device)
+                copy_tensor(self._device_offsets, offsets)
+                copy_tensor(self._device_positions, positions)
+        if storage is not None:
+            self._resident_storage = storage
+
+    def completed_resident_storage(self):
+        """Return only allocations, never stale row metadata, after the caller's fence."""
+        storage = getattr(self, "_resident_storage", None)
+        if storage is not None:
+            return storage
+        return {name: tensor for name, tensor in (
+            ("values", self.values), ("offsets", self._device_offsets),
+            ("positions", self._device_positions)) if tensor is not None}
 
     def _selection(self, ids):
         ids = np.asarray(ids, dtype=np.int64)
@@ -1135,7 +1191,7 @@ class SegmentedCompactObservationPool(CompactObservationPool):
     def device_bytes(self):
         return int(self.offsets[-1])*(BLOCK*4+2)+BLOCK*4+self.offsets.nbytes
 
-    def subset(self, ids, device=None, *, pin=False, keep_metadata=False):
+    def subset(self, ids, device=None, *, pin=False, keep_metadata=False, storage=None):
         whole_pool = ids is None
         target = torch.device("cpu") if device is None else torch.device(device)
         if whole_pool:
@@ -1148,8 +1204,11 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             offsets[0] = 0
             np.cumsum(counts,out=offsets[1:])
         positions = np.empty(int(offsets[-1]),dtype=np.uint16)
-        values = torch.empty((len(positions)+1,BLOCK),dtype=torch.float32,
-                             device=target,pin_memory=pin and target.type=="cpu")
+        shape = (len(positions)+1,BLOCK)
+        values = (_resident_buffer(storage,"values",shape,torch.float32,target)
+                  if storage is not None else
+                  torch.empty(shape,dtype=torch.float32,
+                              device=target,pin_memory=pin and target.type=="cpu"))
         values[-1].zero_()
         from bees_native_observation_pack import compact_block_gatherer,compact_block_sources
         # The shared critic/PPO source can span hundreds of physical upload
@@ -1249,7 +1308,7 @@ class SegmentedCompactObservationPool(CompactObservationPool):
                 result.weapon_index = self.weapon_index if whole_pool else self.weapon_index.subset(ids)
             if self.feature_counts is not None:
                 result.feature_counts = self.feature_counts if whole_pool else self.feature_counts[ids]
-            result._prepare_resident_index()
+            result._prepare_resident_index(storage)
         return result
 
     def cpu_lookup(self,*,workspace=None):
@@ -1310,10 +1369,10 @@ class SegmentedCompactObservationPool(CompactObservationPool):
             return mean,np.maximum(0.,square_sum-count*mean*mean)
         return None
 
-    def to(self, device):
+    def to(self, device, *, storage=None):
         if torch.device(device)==self.device:
             return self
-        return self.subset(None,device,keep_metadata=True)
+        return self.subset(None,device,keep_metadata=True,storage=storage)
 
     def encoder_features(self, plan, device, ids=None):
         if ids is None:
