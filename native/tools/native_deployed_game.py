@@ -17,6 +17,7 @@ from native_game_registration import register_playable
 from native_session_selection import _playable_run, freeze_playable_physics, copy_playable_asset
 from native_training_artifacts import (
     atomic_json, file_sha256, read_json_snapshot, sync_directory, publish_new_directory,
+    publish_verified_snapshot,
 )
 from package_policy_manifest import verify_package
 
@@ -122,7 +123,7 @@ def install_deployment(source, target):
     target = target.resolve()
     pointer_path = source / "current-native-deployment.json"
     pointer_bytes, pointer = document_snapshot(pointer_path)
-    _, verified = resolve_deployment(source, pointer)
+    record, verified = resolve_deployment(source, pointer)
     packages = target / "packages"
     packages.mkdir(parents=True, exist_ok=True)
     package = packages / pointer["deployment_id"]
@@ -139,8 +140,6 @@ def install_deployment(source, target):
                 (model_root / "manifest.json", policy / "manifest.json"),
                 (model_root.parent / "deployment.json", staging / "deployment.json"),
             ]
-            files.extend((file, policy / "models" / file.name)
-                         for file in (model_root / "models").iterdir())
             for src, dst in files:
                 if src.is_symlink() or not src.is_file():
                     raise ValueError("native deployment contains a non-regular artifact")
@@ -148,6 +147,16 @@ def install_deployment(source, target):
                     shutil.copyfileobj(stream, sink, 1024 * 1024)
                     sink.flush()
                     os.fsync(sink.fileno())
+            # The verified champion has exactly one model. A copy-on-write
+            # snapshot avoids rewriting large checkpoints where supported,
+            # and the portable fallback hashes while copying.
+            checkpoint = Path(verified["learner_checkpoint"])
+            if checkpoint.is_symlink() or not checkpoint.is_file():
+                raise ValueError("native deployment contains a non-regular model")
+            publish_verified_snapshot(
+                checkpoint, policy / "models" / checkpoint.name,
+                record["identity"]["checkpoint_sha256"],
+            )
             verify_deployment(staging, pointer)
             sync_directory(policy / "models")
             sync_directory(policy)
