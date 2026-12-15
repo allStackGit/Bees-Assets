@@ -30,7 +30,7 @@ HUB_JOB_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 HUB_MACHINE_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 
 
-def _load_unique_json(data):
+def load_unique_json(data):
     """Reject ambiguous objects before validating distributed work identity."""
     def object_from_pairs(pairs):
         value = {}
@@ -49,7 +49,7 @@ MAX_BUNDLE_RECEIPT_BYTES = 2 * 1024 * 1024
 
 def read_plan(path):
     return _validate_collector_plan(
-        _load_unique_json(path.read_text(encoding="utf-8"))
+        load_unique_json(path.read_text(encoding="utf-8"))
     )
 
 
@@ -153,7 +153,7 @@ def derive_hub_resource_plan(hub_plan, total_worlds):
 
 def _issued_allocations(path, baseline):
     """Recover the immutable allocations of an issued round, including on resume."""
-    orders = _load_unique_json(path.read_text(encoding="utf-8"))
+    orders = load_unique_json(path.read_text(encoding="utf-8"))
     if (orders.get("kind") != "native_distributed_collection_orders" or
             type(orders.get("schema_version")) is not int or
             orders["schema_version"] != 1 or
@@ -380,7 +380,7 @@ def balanced_round_plan(root, baseline, completed, round_number):
 def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest, learner_slot):
     if type(round_number) is not int or round_number <= 0:
         raise ValueError("distributed round number must be positive")
-    source = _load_unique_json(
+    source = load_unique_json(
         Path(run["path"]).read_text(encoding="utf-8")
     )
     source_run_id = source.get("run_id")
@@ -449,7 +449,7 @@ def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest
         })
     path = root / f"collection-round-{round_number:05d}.json"
     if path.exists():
-        previous = _load_unique_json(path.read_text(encoding="utf-8"))
+        previous = load_unique_json(path.read_text(encoding="utf-8"))
         if "source_run_contract_sha256" not in previous:
             # Pre-portable work orders retain exact-byte source identity.
             legacy = {k: v for k, v in orders.items()
@@ -525,7 +525,7 @@ def verify_bundle(path, job, orders):
     # A partially delivered receipt can be arbitrarily large; limit memory
     # before JSON parsing or admitting any optimizer work item.
     raw = read_bundle_receipt(path)
-    receipt = _load_unique_json(raw)
+    receipt = load_unique_json(raw)
     partition = receipt.get("partition")
     # A Hub-authorized one/two-GPU lease must produce its exact count of
     # verified GPU forwards. CPU-only issued work cannot silently claim
@@ -596,7 +596,7 @@ def verify_bundle(path, job, orders):
     source_run = Path(orders["source_run_config"])
     if file_sha256(source_run) != orders["source_run_config_sha256"]:
         raise ValueError("distributed source run changed after work-order issuance")
-    source = _load_unique_json(source_run.read_text(encoding="utf-8"))
+    source = load_unique_json(source_run.read_text(encoding="utf-8"))
     start = job["world_start"]
     count = job["world_count"]
     authored = source.get("levels")

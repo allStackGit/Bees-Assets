@@ -1715,16 +1715,23 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
 
 def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
                     expected_sha=None, partitions=None):
+    from native_distributed_collection import load_unique_json
+
     receipt_path = receipt_path.resolve(strict=True)
     root = receipt_path.parent
     content = receipt_path.read_bytes()
     if expected_sha is not None and hashlib.sha256(content).hexdigest() != expected_sha:
         raise ValueError("rollout bundle receipt differs from the approved digest")
-    receipt = json.loads(content)
-    if (receipt.get("schema_version") != 1 or receipt.get("kind") != "native_rollout_bundle" or
+    receipt = load_unique_json(content)
+    captures = receipt.get("captures")
+    if (type(receipt.get("schema_version")) is not int or
+            receipt["schema_version"] != 1 or
+            receipt.get("kind") != "native_rollout_bundle" or
             receipt.get("input_manifest_sha256") != manifest_sha or
             receipt.get("input_checkpoint_sha256") != checkpoint_sha or
-            receipt.get("learner_slot") != learner_slot or not receipt.get("captures")):
+            type(receipt.get("learner_slot")) is not type(learner_slot) or
+            receipt.get("learner_slot") != learner_slot or
+            not isinstance(captures, list) or not captures):
         raise ValueError("native rollout bundle does not match the learner inputs")
     # A bundle's semantic objective tensor is pinned beside its policy
     # capture. Different machines can compile different binary files, but
@@ -1751,14 +1758,15 @@ def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
                 type(count) is not int or not 1 <= count <= 1024 or
                 start + count > (1 << 63)):
             raise ValueError("native rollout partition has invalid source or world range")
-        if receipt.get("rollout_worlds") != count:
+        if (type(receipt.get("rollout_worlds")) is not int or
+                receipt["rollout_worlds"] != count):
             raise ValueError("native rollout partition does not match its collected world count")
         if partitions is not None:
             for prior_start, prior_end in partitions[source]:
                 if start < prior_end and prior_start < start + count:
                     raise ValueError("overlapping native rollout partitions from the same source run")
             partitions[source].append((start, start + count))
-    for entry in receipt["captures"]:
+    for entry in captures:
         files = []
         for key in ("policy_capture", "notifications"):
             record = entry[key]

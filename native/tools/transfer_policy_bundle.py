@@ -19,7 +19,8 @@ import time
 from tempfile import TemporaryDirectory, NamedTemporaryFile
 
 from native_distributed_collection import (
-    verify_bundle, read_bundle_receipt, MAX_BUNDLE_RECEIPT_BYTES,
+    verify_bundle, read_bundle_receipt, load_unique_json,
+    MAX_BUNDLE_RECEIPT_BYTES,
 )
 from native_training_artifacts import file_sha256, sync_directory
 
@@ -32,10 +33,11 @@ UPLOAD_RECEIPT = ".native-upload-receipt.json"
 
 
 def checked_order(path, collector_id):
-    orders = json.loads(Path(path).read_text(encoding="utf-8"))
+    orders = load_unique_json(Path(path).read_text(encoding="utf-8"))
     if (not isinstance(orders, dict) or
             orders.get("kind") != "native_distributed_collection_orders" or
-            orders.get("schema_version") != 1 or
+            type(orders.get("schema_version")) is not int or
+            orders["schema_version"] != 1 or
             not isinstance(orders.get("jobs"), list)):
         raise ValueError("expected issued native distributed collection orders")
     jobs = [job for job in orders["jobs"]
@@ -95,7 +97,7 @@ def verify_bundle_files(receipt_path, *, expected_receipt_sha256=None):
     if (expected_receipt_sha256 is not None and
             hashlib.sha256(raw).hexdigest() != expected_receipt_sha256):
         raise ValueError("collector receipt changed after work-order validation")
-    expected = artifact_paths(json.loads(raw))
+    expected = artifact_paths(load_unique_json(raw))
     canonical = root.resolve(strict=True)
     for name, digest in expected.items():
         target = root
@@ -141,7 +143,7 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
         raise FileExistsError(f"archive output must be a new file in an existing directory: {archive_path}")
     verify_bundle(receipt_path, job, orders)
     raw = read_bundle_receipt(receipt_path)
-    files = artifact_paths(json.loads(raw))
+    files = artifact_paths(load_unique_json(raw))
     temporary = None
     transferred = 0
     try:
@@ -199,7 +201,7 @@ def verified_existing_bundle_archive(receipt_path, job, orders, archive_path):
     source_receipt = Path(receipt_path).resolve(strict=True)
     verified = verify_bundle(source_receipt, job, orders)
     raw = read_bundle_receipt(source_receipt)
-    expected = artifact_paths(json.loads(raw))
+    expected = artifact_paths(load_unique_json(raw))
     seen = set()
     capture_bytes = 0
     with tarfile.open(archive, mode="r|") as stream:
@@ -286,7 +288,7 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
                         sink.flush()
                         os.fsync(sink.fileno())
                     verify_bundle(receipt, job, orders)
-                    expected = artifact_paths(json.loads(raw))
+                    expected = artifact_paths(load_unique_json(raw))
                     continue
                 name = item.name
                 if name not in expected or name in received:
@@ -352,7 +354,9 @@ def completed_uploaded_bundle(inbox, job, orders):
         raise LookupError("collector upload has no durable acknowledgement")
     if acknowledgement.stat().st_size > 4096:
         raise ValueError("collector upload acknowledgement is oversized")
-    identity = json.loads(acknowledgement.read_text(encoding="utf-8"))
+    identity = load_unique_json(
+        acknowledgement.read_text(encoding="utf-8")
+    )
     if (not isinstance(identity, dict) or
             set(identity) != {"kind", "collector_id", "archive_sha256", "archive_bytes"} or
             identity["kind"] != "native_bundle_upload_acknowledgement" or
