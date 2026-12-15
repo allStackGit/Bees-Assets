@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 const MAX_BACKUP_BYTES: usize = 6 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_COMPONENTS: usize = 64;
 static NEXT_STAGING_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize)]
@@ -468,6 +470,13 @@ fn collect_files(
         let relative = entry.path().strip_prefix(root)
             .map_err(io::Error::other)?.to_path_buf();
         if is_excluded_profile_path(&relative, excluded) { continue; }
+        let relative_text = relative.to_str()
+            .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?;
+        #[cfg(windows)]
+        let relative_text = relative_text.replace('\\', "/");
+        #[cfg(windows)]
+        let relative_text = relative_text.as_str();
+        validate_portable_path(relative_text)?;
         let metadata = fs::symlink_metadata(entry.path())?;
         if metadata.file_type().is_dir() {
             collect_files(root, &entry.path(), excluded, files)?;
@@ -486,6 +495,11 @@ fn collect_files(
 /// Backups move between Windows and Linux, so reject names that either
 /// platform can interpret as a device, alternate stream, or path escape.
 fn validate_portable_path(path: &str) -> io::Result<()> {
+    // Bound work before component collision checks or filesystem traversal.
+    if path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_PATH_COMPONENTS ||
+        path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return Err(invalid("native profile backup path is too long or noncanonical"));
+    }
     let relative = Path::new(path);
     if relative.as_os_str().is_empty() || path.contains('\\') ||
         relative.components().any(|component| !matches!(component, Component::Normal(_))) {
