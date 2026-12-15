@@ -26,8 +26,26 @@ fn folder_children(folder: &Path) -> io::Result<Vec<(std::ffi::OsString, PathBuf
 }
 
 pub fn choose_unity_save_folder(initial: &Path) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    let mut folder = initial.canonicalize()?;
-    let mut children = folder_children(&folder)?;
+    // A remembered folder can disappear or become inaccessible between
+    // opening the import menu and selecting it. Start at the nearest folder
+    // that can actually be listed so the user can still choose another one.
+    let mut opened = None;
+    let mut first_error = None;
+    for candidate in initial.ancestors() {
+        match candidate.canonicalize().and_then(|path| {
+            folder_children(&path).map(|children| (path, children))
+        }) {
+            Ok(result) => { opened = Some(result); break; }
+            Err(error) => { if first_error.is_none() { first_error = Some(error); } }
+        }
+    }
+    let (mut folder, mut children) = opened.ok_or_else(|| first_error.take().unwrap_or_else(||
+        io::Error::new(io::ErrorKind::NotFound, "no accessible folder")))?;
+    if let Some(error) = first_error {
+        show_library_notice("Starting Folder Could Not Be Opened", &[
+            initial.display().to_string(), error.to_string(),
+        ])?;
+    }
     let mut selected = 0;
     loop {
         let title = format!("Unity save folder | {}", folder.display());
