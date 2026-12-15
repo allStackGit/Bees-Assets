@@ -22,7 +22,9 @@ from native_distributed_collection import (
     verify_bundle, read_bundle_receipt, load_unique_json,
     MAX_BUNDLE_RECEIPT_BYTES,
 )
-from native_training_artifacts import file_sha256, sync_directory, publish_new_file
+from native_training_artifacts import (
+    file_sha256, sync_directory, publish_new_file, publish_new_directory,
+)
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -346,8 +348,7 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
         sync_directory(stage)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"native collector bundle already published: {destination}")
-        stage.rename(destination)
-        sync_directory(inbox)
+        publish_new_directory(stage, destination)
     return {
         "bundle": str(destination / "rollout-bundle.json"),
         "collector_id": job["id"],

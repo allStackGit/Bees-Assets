@@ -15,7 +15,9 @@ import tempfile
 
 from native_game_registration import register_playable
 from native_session_selection import _playable_run, freeze_playable_physics, copy_playable_asset
-from native_training_artifacts import atomic_json, file_sha256, sync_directory
+from native_training_artifacts import (
+    atomic_json, file_sha256, sync_directory, publish_new_directory,
+)
 from package_policy_manifest import verify_package
 
 
@@ -122,11 +124,10 @@ def install_deployment(source, target):
             sync_directory(policy)
             sync_directory(staging)
             try:
-                os.replace(staging, package)
-            except OSError:
-                if not package.is_dir():
-                    raise
-            sync_directory(packages)
+                publish_new_directory(staging, package)
+            except FileExistsError:
+                # Another installer won. The complete package is verified below.
+                pass
         finally:
             if staging.exists():
                 shutil.rmtree(staging)
@@ -147,11 +148,10 @@ def publish_playable_version(version, manifest, playable, assets):
             atomic_json(staging / "run.json", playable)
             sync_directory(staging)
             try:
-                os.rename(staging, version)
-            except OSError:
-                if not version.is_dir():
-                    raise
-            sync_directory(version.parent)
+                publish_new_directory(staging, version)
+            except FileExistsError:
+                # Verify the concurrently published version below.
+                pass
     if (version.is_symlink() or document(version / "manifest.json") != manifest or
             document(version / "run.json") != playable or any(
                 (version / name).is_symlink() or file_sha256(version / name) != digest

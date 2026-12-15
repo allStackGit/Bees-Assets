@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sys
 import uuid
 from pathlib import Path
 
@@ -640,6 +641,29 @@ def publish_new_file(staged: Path, destination: Path) -> None:
     else:
         # POSIX rename would replace the destination.
         os.link(staged, destination)
+
+
+def publish_new_directory(staged: Path, destination: Path) -> None:
+    """Publish a complete directory without replacing a concurrent publisher."""
+    if os.name == "nt":
+        os.rename(staged, destination)
+    elif sys.platform == "linux":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            raise OSError("create-only directory publication requires renameat2")
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        # AT_FDCWD and RENAME_NOREPLACE from Linux's renameat2 interface.
+        if rename(-100, os.fsencode(staged), -100, os.fsencode(destination), 1) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(destination))
+    else:
+        raise OSError("create-only directory publication requires Windows or Linux")
+    sync_directory(destination.parent)
+
 
 def atomic_json(path: Path, value, *, create_only=False, private=False) -> None:
     """Publish a derived progress snapshot or a completed output receipt.
