@@ -557,27 +557,11 @@ struct BattleViewPreferences {
 }
 
 impl BattleViewPreferences {
-    fn load(path: &std::path::Path) -> Self {
-        let loaded = (|| -> io::Result<Self> {
-            let metadata = fs::symlink_metadata(path)?;
-            if !metadata.file_type().is_file() || metadata.len() > 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native camera settings"));
-            }
-            let mut bytes = Vec::new();
-            fs::File::open(path)?.take(1025).read_to_end(&mut bytes)?;
-            if bytes.len() > 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native camera settings"));
-            }
-            serde_json::from_slice(&bytes).map_err(io::Error::other)
-        })();
-        match loaded {
-            Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(error) => {
-                eprintln!("Using the level's native camera settings: {error}");
-                Self::default()
-            }
-        }
+    fn load(path: &std::path::Path) -> io::Result<Self> {
+        let (_, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
+            path, 1024, "native camera settings",
+        )?;
+        serde_json::from_slice(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
 
@@ -664,6 +648,7 @@ pub struct NativeControls {
     mode: EditMode,
     chord_capture: Vec<UnityInput>,
     settings_unreadable: bool,
+    view_preferences_unreadable: bool,
     notice: String,
 }
 
@@ -723,7 +708,14 @@ impl NativeControls {
         let view_preferences_path = scope.map(|root| root.join("battle-view-settings.json"))
             .unwrap_or_else(|| path.with_extension("camera.json"));
         let load_view_path = inherited_settings_path(&view_preferences_path, legacy_view_path.as_deref());
-        let mut camera = BattleViewPreferences::load(load_view_path);
+        let (mut camera, view_preferences_unreadable) = match BattleViewPreferences::load(load_view_path) {
+            Ok(camera) => (camera, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (BattleViewPreferences::default(), false),
+            Err(error) => {
+                eprintln!("Using the level's native camera settings: {error}");
+                (BattleViewPreferences::default(), load_view_path == view_preferences_path.as_path())
+            }
+        };
         if camera.render_fps.is_some_and(|fps| !matches!(fps, 30 | 60 | 120)) {
             eprintln!("Invalid native render cap; using the original game default");
             camera.render_fps = None;
@@ -731,7 +723,7 @@ impl NativeControls {
         Ok(Self {
             path, view_preferences_path, camera, keys, unity, selected: 0, mode: EditMode::Navigate,
             imported_view: profile_root.map(ImportedViewPreferences::load).unwrap_or_default(),
-            chord_capture: Vec::new(), notice, settings_unreadable,
+            chord_capture: Vec::new(), notice, settings_unreadable, view_preferences_unreadable,
         })
     }
 
@@ -874,6 +866,10 @@ impl NativeControls {
     }
 
     fn save_view_preferences(&self) -> io::Result<()> {
+        if self.view_preferences_unreadable {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "saved camera settings could not be read; repair or remove the file and restart"));
+        }
         let path = &self.view_preferences_path;
         match fs::symlink_metadata(path) {
             Ok(metadata) if !metadata.file_type().is_file() =>
