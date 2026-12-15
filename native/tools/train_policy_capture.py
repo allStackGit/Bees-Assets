@@ -12,7 +12,6 @@ import json
 import os
 import random
 import re
-import shutil
 import struct
 import tempfile
 from pathlib import Path
@@ -107,6 +106,34 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return digest_writer.digest.hexdigest() if digest_writer is not None else None
+
+
+def publish_frozen_snapshot(source, destination, expected):
+    """Publish a verified frozen model, copying only when linking is unavailable."""
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Hash the bytes as they are copied. The destination remains private
+        # until verification and synchronization have both succeeded.
+        def copy_verified(output):
+            with source.open("rb") as stream:
+                while block := stream.read(8 * 1024 * 1024):
+                    output.write(block)
+            if output.digest.hexdigest() != expected:
+                raise ValueError("frozen model bytes changed during snapshot")
+
+        publish_immutable_optimizer_artifact(destination, copy_verified, binary=True)
+        return True
+    try:
+        if file_sha256(destination) != expected:
+            raise ValueError("frozen model bytes changed during snapshot")
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    sync_directory(destination.parent)
+    return False
 
 
 def _agent_decision_periods(context, agents):
@@ -2884,16 +2911,14 @@ def main(argv=None):
             if destination.exists():
                 raise ValueError("frozen opponent output was already published")
             try:
-                os.link(old_artifact, destination)
-            except OSError:
-                shutil.copyfile(old_artifact, destination)
+                copied = publish_frozen_snapshot(old_artifact, destination, expected)
+            except ValueError as error:
+                raise ValueError(
+                    f"frozen opponent bytes changed during publication: {entry['slot']}"
+                ) from error
+            if copied:
                 frozen_snapshot_copies += 1
                 frozen_snapshot_copy_bytes += destination.stat().st_size
-            # Hard links and copied files are both pinned to the manifest
-            # bytes, including if an external source is modified while read.
-            if file_sha256(destination) != expected:
-                destination.unlink(missing_ok=True)
-                raise ValueError(f"frozen opponent bytes changed during publication: {entry['slot']}")
             frozen_artifacts[expected] = destination
             # The snapshot authenticates the source used to create it.
             verified_frozen_sources.add(source_identity)
