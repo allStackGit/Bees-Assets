@@ -883,10 +883,19 @@ def native_poca_batched_lambda_returns(rewards, values, lengths, bootstrap, gamm
         output_rows = returns.reshape(shape)
         reward_rows = rewards.reshape(shape)
         value_rows = values.reshape(shape)
+        # Reuse one scalar per trajectory across the backward recurrence.
+        # Keep the intermediate dtypes and addition order of the scalar
+        # recurrence, including NumPy's version-dependent scalar promotion.
+        first = np.empty(shape[0], dtype=carry_dtype)
+        last = np.empty(shape[0], dtype=prediction_dtype)
+        result_dtype = np.result_type(carry_dtype, prediction_dtype)
+        combined = first if result_dtype == first.dtype else np.empty(shape[0], dtype=result_dtype)
         for step in range(shape[1] - 2, -1, -1):
-            first = output_rows[:, step + 1].astype(carry_dtype, copy=False) * carry
-            last = value_rows[:, step + 1].astype(prediction_dtype, copy=False) * prediction
-            output_rows[:, step] = first + reward_rows[:, step] + last
+            np.multiply(output_rows[:, step + 1], carry, out=first, dtype=carry_dtype)
+            np.add(first, reward_rows[:, step], out=first)
+            np.multiply(value_rows[:, step + 1], prediction, out=last, dtype=prediction_dtype)
+            np.add(first, last, out=combined)
+            output_rows[:, step] = combined
         return returns
     # As the recurrence moves backwards, only trajectories longer than
     # step + 1 participate. Sort once instead of scanning the complete
