@@ -453,6 +453,28 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         return teamId;
     }
 
+#if UNITY_EDITOR
+    // Observe launches one rendered arena. Report only actual active assignments,
+    // never predict them from episode parity or the preceding result.
+    internal static bool TryGetObservedEpisode(out int episode, out int beeTeam, out int humanTeam)
+    {
+        foreach (RlOneVsOneEpisodeCoordinator coordinator in Coordinators.Values)
+        {
+            if (coordinator == null || !coordinator._episodeActive ||
+                coordinator._stage == null || !coordinator._stage.IsRendering)
+                continue;
+
+            episode = coordinator._episodeNumber;
+            beeTeam = coordinator._beeTeamId;
+            humanTeam = coordinator._humanTeamId;
+            return true;
+        }
+        episode = 0;
+        beeTeam = humanTeam = -1;
+        return false;
+    }
+#endif
+
     internal static int GetTeamIdForSide(int side, int episodeNumber)
     {
         if (ConfigData.Configuration == null || episodeNumber <= 0)

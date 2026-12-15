@@ -212,9 +212,11 @@ def prepare_snapshot(root, work, checkpoint=None, model_only=False):
     if digest_state.hexdigest() != digest:
         raise RuntimeError("Observation model failed SHA-256 verification.")
 
+    source = f"Stage {stage} checkpoint" if checkpoint is not None else f"Latest snapshot (stage {stage})"
+    label = f"{source} | {step:,} steps"
     if model_only:
         print("Network 2 checkpoint:", step, "job:", job["job_id"], flush=True)
-        return
+        return label
 
     args = []
     skip = False
@@ -238,7 +240,7 @@ def prepare_snapshot(root, work, checkpoint=None, model_only=False):
     print("Job:", job["job_id"],
           "\nModel checkpoint:", step, "\nCurriculum stage:", stage,
           "\nEnvironment:\n" + "\n".join(args), flush=True)
-    return runtime, args
+    return runtime, args, label, stage
 
 
 def docker_command():
@@ -270,13 +272,19 @@ def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK, action_mod
     port_available()
     with tempfile.TemporaryDirectory(prefix="bees-observe-") as directory:
         work = Path(directory)
-        runtime, args = prepare_snapshot(root, work, checkpoint)
+        runtime, args, primary_label, stage = prepare_snapshot(root, work, checkpoint)
         if opponent_checkpoint is not SAME_NETWORK and opponent_checkpoint != checkpoint:
             opponent_work = work / "opponent"
             opponent_work.mkdir()
-            prepare_snapshot(root, opponent_work, opponent_checkpoint, model_only=True)
+            opponent_label = prepare_snapshot(root, opponent_work, opponent_checkpoint, model_only=True)
         else:
+            opponent_label = primary_label
             print("Network 2: same verified checkpoint as network 1.", flush=True)
+        editor_env = {**os.environ,
+                      "BEES_OBSERVE_NETWORK_1": primary_label,
+                      "BEES_OBSERVE_NETWORK_2": opponent_label,
+                      "BEES_OBSERVE_STAGE": str(stage),
+                      "BEES_OBSERVE_ACTION_MODE": action_mode}
         docker = docker_command()
         name = "bees-observe-" + str(os.getpid())
         # Copy this driver into the private session before the Hub checkout
@@ -313,7 +321,8 @@ def observer(root, checkpoint=None, opponent_checkpoint=SAME_NETWORK, action_mod
             # Game View resolution; Vulkan resolved the same display issue.
             editor = subprocess.Popen([str(EDITOR), "-force-vulkan", "-projectPath", str(PROJECT),
                 "-executeMethod", "BeesRlObserveLauncher.Begin",
-                "--bees-rl-observe-stop-file=" + str(work / "stopped"), *args])
+                "--bees-rl-observe-stop-file=" + str(work / "stopped"), *args],
+                env=editor_env)
             while driver.poll() is None and editor.poll() is None:
                 if (work / "stopped").exists():
                     print("Unity Play mode stopped.", flush=True)
