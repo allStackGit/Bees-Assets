@@ -1099,12 +1099,18 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     """Return raw MA-POCA groupmate counts without padding any observations."""
 
     import numpy as np
-    from mlagents.trainers.trajectory import GroupObsUtil
-
     if len(policy.behavior_spec.observation_specs) != 1 or batch_size <= 0:
         return None
 
-    group_field = batch[GroupObsUtil.get_name_at(0)]
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(batch, NativePocaBuffer):
+        group_field = batch[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)]
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil
+        group_field = batch[GroupObsUtil.get_name_at(0)]
+
     if len(group_field) != batch_size:
         return None
 
@@ -2050,7 +2056,16 @@ def _poca_group_obs_tensors_from_buffer(
 
     import numpy as np
     from mlagents.torch_utils import torch
-    from mlagents.trainers.trajectory import GroupObsUtil
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(buffer, NativePocaBuffer):
+        get_group_field = lambda index: buffer[(
+            NativePocaObservationPrefix.GROUP_OBSERVATION, index,
+        )]
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil
+        get_group_field = lambda index: buffer[GroupObsUtil.get_name_at(index)]
 
     counts = np.asarray(counts, dtype=np.int32)
     batch_size = int(counts.shape[0])
@@ -2060,7 +2075,7 @@ def _poca_group_obs_tensors_from_buffer(
 
     separated = []
     for obs_index, spec in enumerate(policy.behavior_spec.observation_specs):
-        field = buffer[GroupObsUtil.get_name_at(obs_index)]
+        field = get_group_field(obs_index)
         positions = []
         for position in range(max_groupmates):
             valid_rows = np.flatnonzero(counts > position).astype(
@@ -8767,8 +8782,12 @@ def install_inactive_continuous_action_masking(
         from mlagents.trainers.buffer import RewardSignalUtil
         from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
         from mlagents.trainers.torch_entities.agent_action import AgentAction
-        from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
         from mlagents.torch_utils import torch
+        from bees_native_poca_buffer import NativePocaBuffer
+
+        native_buffer = isinstance(batch, NativePocaBuffer)
+        if not native_buffer:
+            from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
 
         cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
         actor_update = bool(
@@ -8805,7 +8824,10 @@ def install_inactive_continuous_action_masking(
         started = time.perf_counter()
         n_obs = len(self.policy.behavior_spec.observation_specs)
         if cached is None:
-            current_obs = ObsUtil.from_buffer(batch, n_obs)
+            current_obs = (
+                batch.observation_fields(n_obs) if native_buffer else
+                ObsUtil.from_buffer(batch, n_obs)
+            )
             current_obs = [ModelUtils.list_to_tensor(obs) for obs in current_obs]
         else:
             current_obs = cached["current_obs"]
@@ -8813,7 +8835,10 @@ def install_inactive_continuous_action_masking(
 
         started = time.perf_counter()
         if cached is None:
-            groupmate_obs = GroupObsUtil.from_buffer(batch, n_obs)
+            groupmate_obs = (
+                batch.group_observation_batches(n_obs) if native_buffer else
+                GroupObsUtil.from_buffer(batch, n_obs)
+            )
         else:
             groupmate_obs = cached["groupmate_obs"]
         _poca_record_timing("group_obs_padding", time.perf_counter() - started)

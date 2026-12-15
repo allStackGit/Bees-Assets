@@ -1145,6 +1145,28 @@ class NativePocaBuffer(MutableMapping):
     def __contains__(self, key):
         return canonical_native_poca_key(key) in self._fields
 
+    def observation_fields(self, count, *, next_observations=False):
+        """Return native current or bootstrap observation fields in ABI order."""
+        prefix = (
+            NativePocaObservationPrefix.NEXT_OBSERVATION
+            if next_observations else NativePocaObservationPrefix.OBSERVATION
+        )
+        return [self[(prefix, index)] for index in range(count)]
+
+    def group_observation_batches(self, count, *, next_observations=False):
+        """Pad ragged group rows and transpose them to ML-Agents POCA shape."""
+        import numpy as np
+
+        prefix = (
+            NativePocaObservationPrefix.NEXT_GROUP_OBSERVATION
+            if next_observations else NativePocaObservationPrefix.GROUP_OBSERVATION
+        )
+        separated = [
+            self[(prefix, index)].padded_to_batch(pad_value=np.nan)
+            for index in range(count)
+        ]
+        return [list(rows) for rows in zip(*separated)]
+
     @property
     def num_experiences(self):
         return len(next(iter(self._fields.values()))) if self._fields else 0
