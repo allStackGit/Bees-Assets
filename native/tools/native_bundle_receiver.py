@@ -43,7 +43,7 @@ CA_ENV = "BEES_NATIVE_BUNDLE_CA_FILE"
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
-def open_upload_stage(path, *, create=False, append=False):
+def open_bundle_stage(path, *, create=False, append=False, update=False):
     """Open a regular staging file without following links.
 
     New prefixes contain policy and experience data, so restrict their
@@ -52,7 +52,7 @@ def open_upload_stage(path, *, create=False, append=False):
     previous = None if create else path.lstat()
     if previous is not None and not stat.S_ISREG(previous.st_mode):
         raise ValueError("staged collector file is not regular")
-    flags = (os.O_WRONLY | os.O_APPEND) if append else os.O_RDONLY
+    flags = (os.O_WRONLY | os.O_APPEND) if append else os.O_RDWR if update else os.O_RDONLY
     if create:
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
     flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -60,15 +60,16 @@ def open_upload_stage(path, *, create=False, append=False):
     try:
         opened = os.fstat(fd)
         if (not stat.S_ISREG(opened.st_mode) or
-                previous is not None and not os.path.samestat(previous, opened)):
+                previous is not None and not os.path.samestat(previous, opened) or
+                os.name == "posix" and opened.st_mode & 0o077):
             raise ValueError("staged collector file changed while opening")
-        return os.fdopen(fd, "r+b" if create else "ab" if append else "rb"), opened
+        return os.fdopen(fd, "r+b" if create or update else "ab" if append else "rb"), opened
     except BaseException:
         os.close(fd)
         raise
 
 
-def remove_upload_stage(state):
+def remove_bundle_stage(state):
     """Leave a replacement file alone if the staging path was redirected."""
     try:
         current = state["path"].lstat()
@@ -89,8 +90,8 @@ def bundle_token(token_file=None):
         source = Path(token_file).absolute()
         # Inspect and read the same handle. A path replacement between a
         # separate stat and read could expose a different file or block on
-        # a pipe. open_upload_stage rejects links and nonregular files.
-        stream, metadata = open_upload_stage(source)
+        # a pipe. open_bundle_stage rejects links and nonregular files.
+        stream, metadata = open_bundle_stage(source)
         with stream:
             if metadata.st_size > 512 or (
                     os.name == "posix" and metadata.st_mode & 0o077):
@@ -427,6 +428,7 @@ def download_input_archive(base_url, collector_id, destination, token=None, *, c
             pass
 
     temporary = None
+    stage_identity = None
     persistent = size is not None
     discard_partial = False
     successful = False
@@ -441,32 +443,35 @@ def download_input_archive(base_url, collector_id, destination, token=None, *, c
             seed = f"{collector_id}:{digest}:{size}"
             name = hashlib.sha256(seed.encode("ascii")).hexdigest()
             temporary = parent / (".native-input-download-" + name + ".partial")
-            if temporary.is_symlink():
-                raise ValueError("native collector input staging file is a symlink")
-            if temporary.exists():
-                stage_stat = temporary.stat()
-                if not temporary.is_file() or (
-                        os.name == "posix" and stage_stat.st_mode & 0o077):
-                    raise ValueError("native collector input stage must be a private regular file")
-                if stage_stat.st_size > size:
-                    temporary.unlink()
+            try:
+                output, stage_identity = open_bundle_stage(temporary, update=True)
+            except FileNotFoundError:
+                output, stage_identity = open_bundle_stage(temporary, create=True)
+        else:
+            output = tempfile.NamedTemporaryFile(
+                mode="w+b", dir=parent, prefix=".native-input-download-",
+                suffix=".partial", delete=False,
+            )
+            temporary = Path(output.name)
+            stage_identity = os.fstat(output.fileno())
+
+        # Hash and append through the same verified handle. Reopening the
+        # pathname here would allow a substituted file or pipe to be used.
+        with output:
+            if persistent:
+                if stage_identity.st_size > size:
+                    output.truncate(0)
                 else:
-                    with temporary.open("rb") as stream:
-                        while block := stream.read(CHUNK):
-                            hasher.update(block)
-                            received += len(block)
+                    remaining = stage_identity.st_size
+                    while remaining:
+                        block = output.read(min(CHUNK, remaining))
+                        if not block:
+                            raise ValueError("native collector input stage changed while reading")
+                        hasher.update(block)
+                        received += len(block)
+                        remaining -= len(block)
                     initial_prefix = received
                     prefix_rehash_bytes = received
-            if not temporary.exists():
-                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(fd)
-        else:
-            with tempfile.NamedTemporaryFile(mode="w+b", dir=parent,
-                    prefix=".native-input-download-", suffix=".partial",
-                    delete=False) as output:
-                temporary = Path(output.name)
-
-        with temporary.open("r+b") as output:
             output.seek(received)
             for attempt in range(MAX_DOWNLOAD_ATTEMPTS):
                 if size is not None and received == size:
@@ -538,15 +543,18 @@ def download_input_archive(base_url, collector_id, destination, token=None, *, c
                 raise ValueError("collector input archive checksum differs from learner receipt")
             output.flush()
             os.fsync(output.fileno())
+        if not os.path.samestat(temporary.lstat(), stage_identity):
+            raise ValueError("native collector input stage changed before publication")
         publish_new_file(temporary, target)
+        if not os.path.samestat(target.lstat(), stage_identity):
+            raise ValueError("native collector input publication changed identity")
         sync_directory(parent)
         successful = True
     finally:
-        # Preserve a private SHA-named prefix after transient network errors;
-        # reject changed identities and remove only completed or invalid
-        # staging. The learner's issued work order is still authoritative.
-        if temporary is not None and (successful or discard_partial or not persistent):
-            temporary.unlink(missing_ok=True)
+        # Never unlink a replacement placed at the staging pathname.
+        if temporary is not None and stage_identity is not None and (
+                successful or discard_partial or not persistent):
+            remove_bundle_stage({"path": temporary, "identity": stage_identity})
     return {
         "kind": "native_collector_inputs_downloaded",
         "collector_id": collector_id, "archive": str(target),
@@ -737,7 +745,7 @@ class BundleReceiver:
             self.upload_and_verify_seconds = 0.0
             self.completed_uploads = 0
         for state in staged:
-            remove_upload_stage(state)
+            remove_bundle_stage(state)
 
     def deactivate(self):
         with self.idle:
@@ -752,7 +760,7 @@ class BundleReceiver:
             self.verified_deliveries.clear()
             self.input_archives.clear()
         for state in staged:
-            remove_upload_stage(state)
+            remove_bundle_stage(state)
 
     def prepared_input(self, collector_id):
         with self.lock:
@@ -889,7 +897,7 @@ class BundleReceiver:
             if path.exists():
                 hasher = hashlib.sha256()
                 received = 0
-                stream, identity = open_upload_stage(path)
+                stream, identity = open_bundle_stage(path)
                 with stream:
                     if identity.st_size > total:
                         raise ValueError("invalid recovered native upload prefix")
@@ -904,7 +912,7 @@ class BundleReceiver:
             else:
                 if offset:
                     raise ValueError("collector resume has no matching staged prefix")
-                stream, identity = open_upload_stage(path, create=True)
+                stream, identity = open_bundle_stage(path, create=True)
                 stream.close()
                 hasher, received = hashlib.sha256(), 0
             state = {
@@ -928,7 +936,7 @@ class BundleReceiver:
         with self.lock:
             state = self.staged_uploads.pop(collector_id, None)
         if state is not None:
-            remove_upload_stage(state)
+            remove_bundle_stage(state)
 
 
 def _receiver_handler(owner):
@@ -1131,7 +1139,7 @@ def _receiver_handler(owner):
             try:
                 self.connection.settimeout(CLIENT_SOCKET_TIMEOUT_SECONDS)
                 staged = owner.prepare_upload(collector_id, digest, total, offset)
-                stream, identity = open_upload_stage(staged["path"], append=True)
+                stream, identity = open_bundle_stage(staged["path"], append=True)
                 with stream:
                     if (not os.path.samestat(identity, staged["identity"]) or
                             identity.st_size != staged["received"]):
