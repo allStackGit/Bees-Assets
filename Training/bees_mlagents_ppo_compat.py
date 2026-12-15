@@ -12680,6 +12680,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             with torch.device(device):
                 return trainer._update_policy()
         finally:
+            # Wake the owner even if preparation or promotion failed before
+            # the first minibatch. Its existing future.result() propagates
+            # the original failure; no independent failure/retry state.
+            ready = getattr(frozen_buffer, "_bees_optimizer_ready", None)
+            if ready is not None:
+                ready.set()
             _POCA_ASYNC_UPDATE_STATE.buffer = None
 
     def _abort_stuck_poca_update(future, started_at):
@@ -13732,11 +13738,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Stock POCA clears this at update start. No trajectory completion occurs while
         # the async optimizer owns the model, so clearing here preserves that boundary.
         trainer.cumulative_returns_since_policy_update.clear()
+        # The admitted lookahead already owns the immutable current batch.
+        # Do not start another wave of Python staging while its scalar
+        # targets and resident GPU cache are on the immediate critical path.
+        # Existing preparation tasks and broker/collector ingestion continue.
+        ready = (threading.Event() if isinstance(frozen_buffer, _PocaPreparedUpdateBuffer)
+                 and getattr(frozen_buffer, "_bees_prepared_update_future", None) is not None
+                 else None)
+        frozen_buffer._bees_optimizer_ready = ready
         future = trainer._bees_poca_update_executor.submit(
             _run_poca_async_update,
             trainer,
             frozen_buffer,
         )
+        future._bees_optimizer_ready = ready
         trainer._bees_poca_update_future = future
         deadline = threading.Timer(
             POCA_ASYNC_UPDATE_DEADLINE_SECONDS,
@@ -13829,6 +13844,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # Publish the frozen boundary policy and new curriculum before
                 # another optimizer can mutate the just-exported weights.
                 return
+            update = getattr(self, "_bees_poca_update_future", None)
+            ready = getattr(update, "_bees_optimizer_ready", None)
+            if ready is not None and not ready.is_set():
+                # The only useful owner work at this point would compete
+                # for the same Python execution time. Wake on the real GPU
+                # cache boundary, not a timed poll or a new scheduling loop.
+                ready.wait()
+                if _finish_poca_async_update(self):
+                    return
         else:
             if getattr(self, "_bees_poca_staged_trajectories", None) is None:
                 from collections import deque
@@ -14462,6 +14486,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                   f"copy_seconds={device_cache['copy_seconds']:.6f}", flush=True)
         from mlagents.torch_utils import default_device, torch
         _poca_pack_resident_scalar_fields(tensor_cache)
+        ready = getattr(update_buffer, "_bees_optimizer_ready", None)
+        if ready is not None:
+            ready.set()
+        # Resume next-buffer staging concurrently with resident lookup
+        # construction and the actual GPU minibatches.
         # A resident compact pool already owns the exact input features.
         # Index its original rows directly instead of scattering a fresh
         # block lookup for every minibatch. Charge the one shared lookup
