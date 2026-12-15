@@ -5445,6 +5445,28 @@ def _poca_cohort_features(pools,backing,counts,workspace):
     return _poca_compact_features(gather,row_counts,counts)
 
 
+def _poca_all_first_scalars_present(pool):
+    """Prove the vendor NaN-mask shortcut on immutable physical CPU blocks.
+
+    An omitted block is positive zero. Inspect only stored block-zero
+    values, including the NaN bit patterns of genuine group observations.
+    A shared upload is checked once, before the frozen PPO cache exists.
+    A masked row outside a logical selection is a conservative rejection.
+    """
+    import numpy as np
+    for backing in getattr(pool,"pools",(pool,)):
+        present = getattr(backing,"_bees_first_scalars_present",None)
+        if present is None:
+            if backing.device.type!="cpu":
+                return False
+            values = backing.values.detach().numpy()
+            present = not np.isnan(values[:len(backing.positions),0][backing.positions==0]).any()
+            backing._bees_first_scalars_present = present
+        if not present:
+            return False
+    return True
+
+
 def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None,
                                 workspace=None, prepared_features=None):
     """Derive all sidecar metadata from consumed columns and occupied blocks."""
@@ -5466,6 +5488,7 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
     if not lookups.flags.owndata:
         lookups = lookups.copy()
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
+            "_bees_first_scalars_present":_poca_all_first_scalars_present(pool),
             "presence":presence,"weapons":weapons,"movement":movement,
             "normalize_focal":bool(policy.network_settings.normalize),"faction":faction,
             "wire_identities":wire_observation_identities(table,row_ids)
@@ -5637,6 +5660,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                   if name!="parent"}
         limits["entity_weapons"] = slot_limits(flags[selected])
         normalize = bool(policy.network_settings.normalize)
+        first_scalars_present = _poca_all_first_scalars_present(backing)
         fallback_lookup = None
         for j,(index,_,lookups) in enumerate(records):
             lo,hi = int(ends[j]),int(ends[j+1])
@@ -5663,6 +5687,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                 "presence":local_masks,"weapons":part_weapons,
                 "movement":cohort_movement[first:last],"faction":cohort_faction[first:last],
                 "normalize_focal":normalize,"wire_identities":wire_ids[lo:hi],
+                "_bees_first_scalars_present":first_scalars_present,
                 "fingerprints":None}
 
         # These exact contiguous upload trajectories share a physical pool,
@@ -5731,6 +5756,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                   "presence":merged_masks,"weapons":merged_weapons,
                   "movement":cohort_movement,"faction":cohort_faction,
                   "normalize_focal":normalize,"wire_identities":merged_ids,
+                  "_bees_first_scalars_present":first_scalars_present,
                   "fingerprints":None,"_bees_group_counts":counts}
         if focal_map is not None:
             # The cohort already resolved every duplicate focal identity
@@ -5974,6 +6000,11 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, 
             print(f"[Bees PPO compact] using segmented storage rows={size}",flush=True)
     if result is None or not np.array_equal((result["groups"]>=0).sum(axis=1),groupmate_counts):
         return None
+    # The group count comparison above proves that every real group member
+    # is represented by a nonnegative lookup. Only a fully certified
+    # source may replace the vendor's first-scalar NaN mask reduction.
+    result["_bees_first_scalars_present"] = all(
+        part.get("_bees_first_scalars_present",False) for part in prepared.chunks)
     try:
         if "row_maps" in result:
             rebase_completed_observation_rows(
@@ -6421,6 +6452,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
                         sum(ids.nbytes for ids in pool.weapon_index.ids.values())
                         +pool.weapon_index.active.nbytes)
         prepared_metadata = {
+            "_bees_first_scalars_present":prepared.get("_bees_first_scalars_present",False),
             "_dual_focal_presence":{name:mask[:size] for name,mask in prepared["presence"].items()},
             "compact_observation_dense_bytes":len(pool)*BEES_OBSERVATION_SIZE*4,
             "compact_observation_packed_bytes":pool.nbytes+weapon_bytes+pool.feature_counts.nbytes,
@@ -10205,89 +10237,117 @@ def _poca_dual_device_forward(
         exchange = optimizer._bees_secondary_exchange = DeviceExchange()
     state = pairs = None
     transfer_streams = None
+    known_maximum = None
+    if (shard_loss is not None and forward_source is not None and cached is not None
+            and forward_source[0].get("_bees_first_scalars_present",False)):
+        from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
+        if type(body) is MultiAgentNetworkBody:
+            # These exact group counts were verified against the complete
+            # immutable lookup. No actual focal/group observation is NaN
+            # in its first scalar. Padded groups alone are masked.
+            known_maximum = int(cached["groupmate_counts"].max())+1
+    if known_maximum is not None:
+        # One shared running maximum for the logical minibatch, before
+        # the replica pack. Its fallback evaluates these same rows.
+        with torch.no_grad():
+            body._current_max_agents.clamp_min_(known_maximum)
+
+    owner_grad = torch.is_grad_enabled()
+    owner_inference = torch.is_inference_mode_enabled()
     if executor is not None and shard_loss is not None and forward_source is not None:
-        transfer_streams = getattr(optimizer, "_bees_replica_transfer_streams", None)
+        transfer_streams = getattr(optimizer,"_bees_replica_transfer_streams",None)
         if transfer_streams is None:
             transfer_streams = (torch.cuda.Stream(device=primary),
                                 torch.cuda.Stream(device=secondary))
             optimizer._bees_replica_transfer_streams = transfer_streams
-        pcopy, scopy = transfer_streams
+        pcopy,scopy = transfer_streams
         pcopy.wait_stream(torch.cuda.current_stream(primary))
         scopy.wait_stream(torch.cuda.current_stream(secondary))
-        try:
-            with torch.cuda.stream(pcopy), torch.cuda.stream(scopy), torch.cuda.device(secondary):
-                state, pairs = exchange.state(
-                    shard, secondary, defer_names=("critic.network_body._current_max_agents",))
-        except BaseException:
-            pcopy.synchronize()
-            scopy.synchronize()
-            raise
+
+    def refresh_replica():
+        nonlocal state,pairs
+        if transfer_streams is None:
+            return
+        pcopy,scopy = transfer_streams
+        deferred = () if known_maximum is not None else ("critic.network_body._current_max_agents",)
+        # This runs on the existing secondary submission lane. The
+        # non-peer ROCm D2H fence no longer precedes primary preparation.
+        with torch.inference_mode(owner_inference),torch.set_grad_enabled(owner_grad):
+            with torch.cuda.stream(pcopy),torch.cuda.stream(scopy),torch.cuda.device(secondary):
+                state,pairs = exchange.state(shard,secondary,defer_names=deferred)
 
     def finish_replica_transfer():
         if transfer_streams is not None:
-            pcopy, scopy = transfer_streams
+            pcopy,scopy = transfer_streams
             torch.cuda.current_stream(primary).wait_stream(pcopy)
             torch.cuda.current_stream(secondary).wait_stream(scopy)
 
     def prepare_inputs():
         with torch.no_grad():
             if forward_source is None:
-                mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
-                maximum = transfer_tensor(torch.sum(1 - mask, dim=1).max(),
-                                          body._current_max_agents.device,
-                                          dtype=body._current_max_agents.dtype)
+                mask = body._get_masks_from_nans([current_obs]+groupmate_obs)
+                maximum = transfer_tensor(torch.sum(1-mask,dim=1).max(),
+                    body._current_max_agents.device,dtype=body._current_max_agents.dtype)
             else:
-                source, indices = forward_source
+                source,indices = forward_source
                 primary_stream = torch.cuda.current_stream(primary)
                 secondary_stream = torch.cuda.current_stream(secondary)
 
-                def prepare(start, end, device, stream):
-                    with torch.no_grad(), torch.cuda.stream(stream), torch.cuda.device(device), torch.device(device):
+                def prepare(start,end,device,stream):
+                    with torch.no_grad(),torch.cuda.stream(stream),torch.cuda.device(device),torch.device(device):
                         if actions is not None or source.get("_dual_focal_presence") is not None:
                             plans = prefetched_plans
-                            result = _poca_dual_forward_inputs(source, indices[start:end], device,
-                                                              None if plans is None else plans[int(start != 0)])
+                            result = _poca_dual_forward_inputs(source,indices[start:end],device,
+                                None if plans is None else plans[int(start!=0)])
                         else:
-                            focal, groups = _poca_select_forward_observations(source, indices[start:end], device)
-                            result = (focal, groups, None, None)
-                        focal, groups = result[:2]
-                        mask = body._get_masks_from_nans([focal] + groups)
-                        maximum = torch.sum(1-mask, dim=1).max()
-                        return result, maximum
+                            focal,groups = _poca_select_forward_observations(source,indices[start:end],device)
+                            result = (focal,groups,None,None)
+                        maximum = None
+                        if known_maximum is None:
+                            focal,groups = result[:2]
+                            mask = body._get_masks_from_nans([focal]+groups)
+                            maximum = torch.sum(1-mask,dim=1).max()
+                        return result,maximum
+
+                def prepare_secondary():
+                    with torch.inference_mode(owner_inference):
+                        refresh_replica()
+                        return prepare(split,size,secondary,secondary_stream)
 
                 if executor is None:
-                    prepared[split], right_max = prepare(split, size, secondary, secondary_stream)
-                    prepared[0], left_max = prepare(0, split, primary, primary_stream)
+                    prepared[split],right_max = prepare_secondary()
+                    prepared[0],left_max = prepare(0,split,primary,primary_stream)
                 else:
-                    # Select, pack and transfer the two device-local input shards
-                    # concurrently. Keep the exact full-batch normalization gate.
-                    future = executor.submit(prepare, split, size, secondary, secondary_stream)
+                    # Submit the replica copy and secondary preparation
+                    # together while the primary constructs its inputs.
+                    future = executor.submit(prepare_secondary)
                     try:
-                        prepared[0], left_max = prepare(0, split, primary, primary_stream)
+                        prepared[0],left_max = prepare(0,split,primary,primary_stream)
                     except BaseException:
                         try:
                             future.result()
                         except BaseException:
                             pass
                         raise
-                    prepared[split], right_max = future.result()
+                    prepared[split],right_max = future.result()
+                if known_maximum is not None:
+                    return
                 maximum = torch.maximum(
-                    transfer_tensor(left_max, body._current_max_agents.device,
+                    transfer_tensor(left_max,body._current_max_agents.device,
                                     dtype=body._current_max_agents.dtype),
-                    transfer_tensor(right_max, body._current_max_agents.device,
+                    transfer_tensor(right_max,body._current_max_agents.device,
                                     dtype=body._current_max_agents.dtype))
-            body._current_max_agents.copy_(torch.maximum(body._current_max_agents, maximum))
+            body._current_max_agents.copy_(torch.maximum(body._current_max_agents,maximum))
 
     try:
         prepare_inputs()
         finish_replica_transfer()
-        if state is not None:
-            # The global critic maximum changes only after both shard
-            # masks have been inspected. Refresh this tiny scalar after
-            # the overlapped bulk model copy; all other state is unchanged.
+        if state is not None and known_maximum is None:
+            # Uncertified observations retain the exact device-side mask
+            # reduction and the post-reduction scalar refresh.
             with torch.no_grad():
                 maximum_replica = state["critic.network_body._current_max_agents"]
-                copy_tensor(maximum_replica, body._current_max_agents, non_blocking=True)
+                copy_tensor(maximum_replica,body._current_max_agents,non_blocking=True)
                 exchange.transferred_bytes += maximum_replica.numel()*maximum_replica.element_size()
     except BaseException:
         if transfer_streams is not None:
