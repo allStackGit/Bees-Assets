@@ -646,23 +646,31 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
     return receivedSha;
 }
 
-async function downloadFiles(endpoint,machineId,token,learnerId,sourceId,
-    files,folder,kind='bundle',verified=null) {
-    // Wait for every active transfer before the caller can remove its staging
-    // directory. Stop issuing new requests as soon as one transfer fails.
-    const queue=Array.from(files),budget={reserved:0n};
-    let next=0, failure=null;
+async function runFilesBounded(files,operation) {
+    // Drain active operations before returning or throwing. In particular,
+    // a failed download must not race removal of its staging directory.
+    const queue=Array.from(files),results=new Array(queue.length);
+    let next=0, failure=null, stopped=false;
     async function worker() {
-        while(!failure&&next<queue.length) {
-            const [relative,digest]=queue[next++];
+        while(!failure&&!stopped&&next<queue.length) {
+            const index=next++;
             try {
-                await downloadFile(endpoint,machineId,token,learnerId,sourceId,
-                    relative,digest,folder,kind,budget,verified);
+                results[index]=await operation(queue[index]);
+                if(results[index]===false)stopped=true;
             }catch(error){failure??=error;}
         }
     }
     await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
     if(failure)throw failure;
+    return results;
+}
+
+async function downloadFiles(endpoint,machineId,token,learnerId,sourceId,
+    files,folder,kind='bundle',verified=null) {
+    const budget={reserved:0n};
+    await runFilesBounded(files,([relative,digest])=>
+        downloadFile(endpoint,machineId,token,learnerId,sourceId,
+            relative,digest,folder,kind,budget,verified));
 }
 
 function verifyDownloadedFiles(folder,expected,verified) {
@@ -684,21 +692,16 @@ async function verifyLocalBundle(directory,expectedReceiptSha) {
     const receiptFile=path.join(directory,'rollout-bundle.json');
     if(!fs.existsSync(receiptFile)||regular(receiptFile).size>1024*1024)
         return false;
-    const sha=async file=>{
-        const digest=crypto.createHash('sha256');
-        for await(const part of fs.createReadStream(file,{highWaterMark:MAX_CHUNK}))
-            digest.update(part);
-        return digest.digest('hex');
-    };
-    if(await sha(receiptFile)!==expectedReceiptSha)return false;
+    if(await fileDigest(receiptFile)!==expectedReceiptSha)return false;
     const receipt=JSON.parse(fs.readFileSync(receiptFile,'utf8'));
     const files=capturePaths(receipt);
-    for(const [relative,digest] of files) {
+    const valid=await runFilesBounded(files,async ([relative,digest])=>{
         const file=path.join(directory,...relative.split('/'));
         if(!fs.existsSync(file)||regular(file).size>MAX_FILE||
-            await sha(file)!==digest)return false;
-    }
-    return true;
+            await fileDigest(file)!==digest)return false;
+        return true;
+    });
+    return valid.every(Boolean);
 }
 
 async function fileDigest(file) {
@@ -752,13 +755,14 @@ async function verifyLocalModelPackage(directory,expectedCheckpoint) {
     const document=JSON.parse(fs.readFileSync(manifest,'utf8'));
     const dependencies=modelDependencies(document,expectedCheckpoint);
     dependencies.set('learner/manifest.json',null);
-    for(const [relative,digest] of dependencies) {
+    const valid=await runFilesBounded(dependencies,async ([relative,digest])=>{
         const file=path.join(directory,...relative.split('/'));
         if(!fs.existsSync(file)||regular(file).size>MAX_FILE)
             return false;
         if(digest!==null&&await fileDigest(file)!==digest)return false;
-    }
-    return true;
+        return true;
+    });
+    return valid.every(Boolean);
 }
 
 // Hub reservations may start several collectors on the same machine
