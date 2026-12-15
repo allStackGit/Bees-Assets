@@ -543,12 +543,12 @@ class TerminalStore:
             self._file.close()
         self._cache.clear()
 
-    def add(self, key, row, selected):
+    def add(self, key, row, selected, state):
         if key in self._index:
             raise ValueError("duplicate episode terminal")
         if self._file is None:
             self._file = tempfile.TemporaryFile()
-        raw = pickle.dumps(row, protocol=5)
+        raw = pickle.dumps((row, state), protocol=5)
         self._file.seek(0, os.SEEK_END)
         location = self._file.tell(), len(raw)
         self._file.write(raw)
@@ -589,7 +589,7 @@ class _TerminalView(Mapping):
         self.index = index
 
     def __getitem__(self, key):
-        return self.store.read(key, self.index[key])
+        return self.store.read(key, self.index[key])[0]
 
     def __contains__(self, key):
         return key in self.index
@@ -604,10 +604,34 @@ class _TerminalView(Mapping):
         location = self.index.pop(key, None)
         if location is None:
             return default
-        row = self.store.read(key, location)
+        row = self.store.read(key, location)[0]
         if self.index is self.store._index:
             self.store.release(key)
         return row
+
+
+class _TerminalStateView:
+    """Access finalized lifecycle state through the terminal read cache."""
+    def __init__(self, store, field, empty_factory):
+        self.store = store
+        self.field = field
+        self.empty_factory = empty_factory
+
+    def __getitem__(self, key):
+        location = self.store._selected.get(key)
+        if location is None:
+            return self.empty_factory()
+        return self.store.read(key, location)[1][self.field]
+
+    def get(self, key, default=None):
+        return self[key] if key in self.store._selected else default
+
+    def pop(self, key, default=None):
+        if key not in self.store._selected:
+            return default
+        # The terminal is released immediately after its rollout. Avoid
+        # rewriting the immutable spool merely to drop one field.
+        return self[key]
 
 
 
@@ -903,7 +927,23 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
                             },
                         },
                     }
-                terminal_store.add(key, row, selected)
+                # No lifecycle notification may follow this terminal. Move
+                # its state out of the active journal indexes immediately.
+                combat = combat_by_episode.pop(key, {})
+                state = {
+                    "ended_teams": ended_teams.pop(key, {}),
+                    "retirements": retirements.pop(key, {}),
+                    "admissions": admissions.pop(key, {}),
+                    "admission_periods": admission_periods.pop(key, {}),
+                    "rebindings": rebindings.pop(key, []),
+                    "combat": {side: dict(counts) for side, counts in combat.items()},
+                } if selected else None
+                admitted_bindings.pop(key, None)
+                if not selected:
+                    for records in (ended_teams, retirements, admissions,
+                                    admission_periods, rebindings):
+                        records.pop(key, None)
+                terminal_store.add(key, row, selected, state)
             elif row["kind"] == "episode_aborted":
                 raise ValueError("aborted episode in training capture")
             elif row["kind"] == "policy_controller_admitted":
@@ -982,18 +1022,14 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
         if reward_key[0] not in terminals:
             rewards[reward_key].discard()
             del rewards[reward_key]
-    for episode_records in (
-        ended_teams,
-        retirements,
-        admissions,
-        admission_periods,
-        rebindings,
-        admitted_bindings,
-        combat_by_episode,
-    ):
-        for key in tuple(episode_records):
-            if key not in terminals:
-                del episode_records[key]
+    # Finalized lifecycle records share the terminal spool. Only unfinished
+    # episodes remain in the active dictionaries at this point.
+    ended_teams = _TerminalStateView(terminal_store, "ended_teams", dict)
+    retirements = _TerminalStateView(terminal_store, "retirements", dict)
+    admissions = _TerminalStateView(terminal_store, "admissions", dict)
+    admission_periods = _TerminalStateView(terminal_store, "admission_periods", dict)
+    rebindings = _TerminalStateView(terminal_store, "rebindings", list)
+    combat_by_episode = _TerminalStateView(terminal_store, "combat", dict)
     # Resolve learner ownership only for episodes whose terminal boundaries
     # are being processed, rather than retaining IDs for the whole run.
     learner_agents_by_episode = {}
