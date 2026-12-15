@@ -17,7 +17,7 @@ from native_game_registration import register_playable
 from native_session_selection import _playable_run, freeze_playable_physics, copy_playable_asset
 from native_training_artifacts import (
     atomic_json, file_sha256, read_json_snapshot, sync_directory, publish_new_directory,
-    publish_verified_snapshot,
+    publish_verified_snapshot, read_bounded_snapshot,
 )
 from package_policy_manifest import verify_package
 
@@ -136,15 +136,21 @@ def install_deployment(source, target):
             policy.mkdir()
             (policy / "models").mkdir()
             files = [
-                (model_root / "receipt.json", policy / "receipt.json"),
-                (model_root / "manifest.json", policy / "manifest.json"),
-                (model_root.parent / "deployment.json", staging / "deployment.json"),
+                (model_root / "receipt.json", policy / "receipt.json", 65536, None),
+                (model_root / "manifest.json", policy / "manifest.json", 1024 * 1024,
+                 verified["manifest_sha256"]),
+                (model_root.parent / "deployment.json", staging / "deployment.json",
+                 16 * 1024 * 1024, pointer["deployment_sha256"]),
             ]
-            for src, dst in files:
-                if src.is_symlink() or not src.is_file():
-                    raise ValueError("native deployment contains a non-regular artifact")
-                with src.open("rb") as stream, dst.open("xb") as sink:
-                    shutil.copyfileobj(stream, sink, 1024 * 1024)
+            for src, dst, limit, expected in files:
+                # Copy the same bounded regular-file snapshot that is checked.
+                # The staged package verification also binds the receipt to
+                # the manifest before the directory can be published.
+                raw = read_bounded_snapshot(src, limit)
+                if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+                    raise ValueError("native deployment metadata changed during installation")
+                with dst.open("xb") as sink:
+                    sink.write(raw)
                     sink.flush()
                     os.fsync(sink.fileno())
             # The verified champion has exactly one model. A copy-on-write
