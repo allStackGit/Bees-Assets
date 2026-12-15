@@ -292,7 +292,10 @@ def main():
         resume = attempt_file.exists()
         if resume:
             if attempt_file.is_symlink() or not attempt_file.is_file() or (
-                    json.loads(attempt_file.read_text(encoding="utf-8")) != attempt):
+                    not same_json_value(
+                        load_unique_json(attempt_file.read_text(encoding="utf-8")),
+                        attempt,
+                    )):
                 raise ValueError("collector attempt changed its immutable training inputs")
         else:
             if any(item.name != ".collector.lease" for item in parent.iterdir()):

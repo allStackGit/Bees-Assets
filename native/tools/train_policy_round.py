@@ -1127,7 +1127,9 @@ def publish_receipt(output, filename, receipt, *, announce=True):
         except FileExistsError:
             if (destination.is_symlink() or not destination.is_file() or
                     destination.stat().st_size > 2 * 1024 * 1024 or
-                    json.loads(destination.read_text(encoding="utf-8")) != receipt):
+                    not same_json_value(
+                        load_unique_json(destination.read_text(encoding="utf-8")), receipt,
+                    )):
                 raise ValueError(
                     f"completed native training receipt differs from the prior committed artifact: {destination}"
                 )
@@ -1243,7 +1245,7 @@ def prepare_optimizer_attempt(args, output, trainer_config, result):
         if (args.optimizer_finalizer_sha256 is not None and
                 file_sha256(receipt) != args.optimizer_finalizer_sha256[0]):
             raise ValueError("optimizer attempt differs from the authorized finalization")
-        saved = json.loads(receipt.read_text(encoding="utf-8"))
+        saved = load_unique_json(receipt.read_text(encoding="utf-8"))
         if not isinstance(saved, dict) or not isinstance(saved.get("run_id"), str):
             raise ValueError("invalid saved native optimizer attempt")
         result["run_id"] = saved["run_id"]
@@ -1271,7 +1273,7 @@ def require_optimizer_attempt(output, result, trainer_config):
     if (receipt.is_symlink() or not receipt.is_file() or
             file_sha256(receipt) != expected):
         raise ValueError("optimizer attempt identity changed before final checkpoint publication")
-    attempt = json.loads(receipt.read_text(encoding="utf-8"))
+    attempt = load_unique_json(receipt.read_text(encoding="utf-8"))
     if (attempt.get("kind") != "native_optimizer_attempt" or
             attempt.get("run_id") != result.get("run_id") or
             attempt.get("input_manifest_sha256") != result.get("input_manifest_sha256") or
