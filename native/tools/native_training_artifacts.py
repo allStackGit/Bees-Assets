@@ -567,8 +567,32 @@ def normalized_python_source_sha256(path: Path) -> str:
     line endings. Normalize source line endings only: checkpoints, scenario
     JSON and captured binary data retain strict raw-byte identities.
     """
-    data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256()
+    with open_regular_artifact(path) as stream:
+        before = os.fstat(stream.fileno())
+        remaining = before.st_size
+        pending_cr = False
+        while remaining:
+            block = stream.read(min(1024 * 1024, remaining))
+            if not block:
+                raise ValueError(f"native source changed while hashing: {path}")
+            remaining -= len(block)
+            if pending_cr:
+                block = b"\r" + block
+            # A CRLF pair may straddle two reads. Defer a trailing CR until
+            # its successor is known, including a standalone CR at EOF.
+            pending_cr = block.endswith(b"\r")
+            if pending_cr:
+                block = block[:-1]
+            digest.update(block.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+        if pending_cr:
+            digest.update(b"\n")
+        after = os.fstat(stream.fileno())
+        if (not os.path.samestat(before, path.stat()) or
+                (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError(f"native source changed while hashing: {path}")
+    return digest.hexdigest()
 
 
 def policy_runtime_sha256(*, root: Path | None = None) -> str:
