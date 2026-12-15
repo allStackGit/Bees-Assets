@@ -43,7 +43,7 @@ from native_training_artifacts import (
     policy_runtime_sha256, learner_runtime_sha256, native_source_runtime_sha256,
 )
 from native_distributed_collection import (
-    verify_bundle, aggregate_collection_metrics, load_unique_json,
+    verify_bundle, verified_collection_source, aggregate_collection_metrics, load_unique_json,
     same_json_value,
 )
 from transfer_policy_bundle import artifact_paths, verify_bundle_files
@@ -2058,10 +2058,15 @@ def main() -> None:
                     any(Path(bundle["path"]).parent.name != job["bundle_directory"]
                         for bundle, job in zip(pinned, orders["jobs"]))):
                 raise ValueError("pinned distributed collection does not match the training round")
+            # All receipts share the same pinned source contract. Verify it
+            # once on each side of the batch, as in collection delivery, so
+            # large source assets are not rehashed for every collector.
+            source = verified_collection_source(orders)
             collections = [
-                verify_bundle(Path(bundle["path"]), job, orders)
+                verify_bundle(Path(bundle["path"]), job, orders, _verified_source=source)
                 for bundle, job in zip(pinned, orders["jobs"])
             ]
+            verified_collection_source(orders)
             if any(bundle["sha256"] != source["sha256"]
                    for bundle, source in zip(pinned, collections)):
                 raise ValueError("imported native rollout receipt differs from its pinned SHA-256")
