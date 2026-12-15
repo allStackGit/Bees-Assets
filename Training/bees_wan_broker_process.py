@@ -333,7 +333,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         started = time.perf_counter()
         multiple = isinstance(batches, (list, tuple))
         records = batches if multiple else (batches,)
-        from bees_wan_transport import LocalTrajectoryFrame,LocalScatterFrame,NumericIngressMapping
+        from bees_wan_transport import (
+            LocalTrajectoryFrame,LocalScatterFrame,NumericIngressMapping,ReceivedExperienceExtent)
         fragments = []
         retained = []
         frames = []
@@ -364,7 +365,12 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 except OSError:
                     # Keep the existing copied transport on resource failure.
                     pass
-            if isinstance(serialized,LocalScatterFrame):
+            if isinstance(serialized,ReceivedExperienceExtent):
+                frames.append((True,metadata,("extent",serialized.reader_extent()),
+                               len(serialized)))
+                retained.append(serialized)
+                local_payload_bytes += len(serialized)
+            elif isinstance(serialized,LocalScatterFrame):
                 frames.append((True,metadata,("scatter",serialized.export_descriptor()),
                                len(serialized)))
                 retained.append(serialized)
@@ -671,12 +677,22 @@ class _NumericExperienceWanBroker(_SharedMemoryWanBroker):
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
         self.numeric_ingress = self._pool_memory is not None
+        from bees_wan_transport import CollectorSharedStorage
+        # Reuse the same fixed backing-slot and independent read-lease
+        # protocol as local collectors. No new region ownership protocol.
+        self._receive_storage = CollectorSharedStorage(reusable=True) if self.numeric_ingress else None
         self._direct_ingress_lock = threading.Lock()
         self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
         self._direct_ingress_started = time.perf_counter()
 
     def allocate_direct_experience(self,size):
         from bees_wan_transport import NumericIngressMapping
+        storage = self._receive_storage
+        if storage is not None and 0<size<=storage.SLAB_BYTES:
+            import numpy as np
+            array = storage.empty((size,),np.uint8)
+            if storage.describe(memoryview(array)) is not None:
+                return array
         try:
             return NumericIngressMapping.allocate(size)
         except OSError:
@@ -685,8 +701,31 @@ class _NumericExperienceWanBroker(_SharedMemoryWanBroker):
 
     def store_direct_experience(self,raw):
         destination = self.allocate_direct_experience(len(raw))
-        destination[:] = raw
+        memoryview(destination).cast("B")[:] = raw
         return destination
+
+    def submit_trajectory_batch(self,payload,*,timings=None,serialized_payload=None,
+                                decode_admission=None):
+        # The decoder receives a normal writable array. Only admission
+        # wraps it as a lease-bearing descriptor for the existing queue.
+        import numpy as np
+        from bees_wan_transport import ReceivedExperienceExtent
+        storage = self._receive_storage
+        if storage is not None and isinstance(serialized_payload,np.ndarray):
+            record = storage.describe(memoryview(serialized_payload))
+            if record is None:
+                raise RuntimeError("Numerical receive storage lost its backing lease.")
+            serialized_payload = ReceivedExperienceExtent(serialized_payload,record)
+        return super().submit_trajectory_batch(
+            payload,timings=timings,serialized_payload=serialized_payload,
+            decode_admission=decode_admission)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self._receive_storage is not None:
+                self._receive_storage.close()
 
     def observe_direct_ingress(self,seconds,*,local):
         with self._direct_ingress_lock:
@@ -699,7 +738,10 @@ class _NumericExperienceWanBroker(_SharedMemoryWanBroker):
                     "[Bees isolated numerical ingress] "
                     f"window={now-self._direct_ingress_started:.3f}s "
                     f"local_calls={metrics['local_calls']} remote_calls={metrics['remote_calls']} "
-                    f"decode_worker_seconds={metrics['decode_seconds']:.3f}",flush=True)
+                    f"decode_worker_seconds={metrics['decode_seconds']:.3f} "
+                    f"receive_slot_reuses={self._receive_storage.reuses if self._receive_storage is not None else 0} "
+                    f"receive_slot_spills={self._receive_storage.spills if self._receive_storage is not None else 0}",
+                    flush=True)
                 self._direct_ingress = {"local_calls":0,"remote_calls":0,"decode_seconds":0.0}
                 self._direct_ingress_started = now
 
@@ -883,15 +925,20 @@ class IsolatedElasticWanBroker:
                 local_mapping = None
                 verified_local = False
                 numeric = scatter = False
+                kind = None
                 if isinstance(offset,tuple):
                     kind,offset = offset
-                    if not is_worker_payload or kind not in ("numeric","scatter"):
+                    if not is_worker_payload or kind not in ("numeric","scatter","extent"):
                         raise ValueError("Invalid numerical trajectory descriptor.")
                     numeric = True
                     scatter = kind=="scatter"
                 if scatter:
                     from bees_wan_transport import LocalScatterFrame
                     fragment = LocalScatterFrame.from_descriptor(offset,length)
+                elif kind=="extent":
+                    from bees_wan_transport import ReceivedExperienceExtent
+                    fragment = ReceivedExperienceExtent.map_descriptor(offset,length)
+                    verified_local = True
                 elif isinstance(offset,str):
                     # This path is generated by the trusted broker, never
                     # supplied by the remote actor. Its retained memfd is
