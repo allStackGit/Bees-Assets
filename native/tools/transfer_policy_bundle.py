@@ -57,6 +57,11 @@ def artifact_paths(receipt):
     if not isinstance(captures, list) or not captures or len(captures) > 256:
         raise ValueError("native bundle has an invalid capture list")
     files = {}
+    # Register the receipt and acknowledgement as files too. A path must
+    # remain distinct on case-insensitive filesystems and must not turn an
+    # existing file into a directory during extraction.
+    components = {name.upper(): (name, False) for name in
+                  ("rollout-bundle.json", UPLOAD_RECEIPT)}
     for capture in captures:
         if not isinstance(capture, dict) or set(capture) != {"policy_capture", "notifications"}:
             raise ValueError("native bundle has incomplete capture/journal pairs")
@@ -66,13 +71,24 @@ def artifact_paths(receipt):
             name, sha = record.get("path"), record.get("sha256")
             if not isinstance(name, str) or not isinstance(sha, str) or not DIGEST.fullmatch(sha):
                 raise ValueError("captured artifact has an invalid name or digest")
-            path = PurePosixPath(name)
-            if (not path.parts or path.is_absolute() or
-                    path.as_posix() != name or
-                    any(part in (".", "..") for part in path.parts) or
-                    "\\" in name or ":" in name or
-                    name in ("rollout-bundle.json", UPLOAD_RECEIPT) or name in files):
+            parts = name.split("/")
+            if (len(name.encode("utf-8")) > 4096 or len(parts) > 64 or any(
+                    not part or part in (".", "..") or part.endswith((" ", ".")) or
+                    len(part.encode("utf-8")) > 255 or
+                    len(part.encode("utf-16-le")) > 510 or
+                    any(ord(char) < 32 or char in '<>:\\"|?*\\\\' for char in part) or
+                    re.fullmatch(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³])",
+                                 part.split(".", 1)[0].rstrip(" .").upper())
+                    for part in parts)):
                 raise ValueError("captured artifact path is unsafe or duplicated")
+            for index in range(len(parts)):
+                original = "/".join(parts[:index + 1])
+                key = original.upper()
+                directory = index < len(parts) - 1
+                previous = components.get(key)
+                if previous is not None and (previous != (original, True) or not directory):
+                    raise ValueError("captured artifact paths collide on Windows")
+                components[key] = (original, directory)
             files[name] = sha
     return files
 
