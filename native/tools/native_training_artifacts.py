@@ -40,6 +40,36 @@ def load_unique_json(data):
     )
 
 
+def read_json_snapshot(path: Path, max_bytes: int):
+    """Read and parse the same bounded regular-file bytes used for identity."""
+    import stat
+
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("JSON size limit must be positive")
+    path = Path(path)
+    original = path.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError(f"JSON document must be a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    # Avoid blocking on a named pipe if the path changes before open.
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(original, metadata) or
+                not 0 < metadata.st_size <= max_bytes):
+            raise ValueError(f"JSON document is not a bounded regular file: {path}")
+        raw = stream.read(max_bytes + 1)
+        final = os.fstat(stream.fileno())
+        if (len(raw) != metadata.st_size or final.st_size != metadata.st_size or
+                final.st_mtime_ns != metadata.st_mtime_ns or
+                final.st_ctime_ns != metadata.st_ctime_ns):
+            raise ValueError(f"JSON document changed while reading: {path}")
+    value = load_unique_json(raw.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"expected JSON object: {path}")
+    return raw, value
+
+
 class DigestWriter:
     """Hash the exact bytes written to a sequential artifact stream."""
 

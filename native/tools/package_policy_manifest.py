@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from native_training_artifacts import read_json_snapshot
+
 
 # Both standalone releases and portable trained-game publications must
 # contain the actual import closure of the resident inference worker.
@@ -65,11 +67,7 @@ def export_model(source_manifest, destination, target_device=None):
 
 def _write_model_package(source_manifest, destination, target_device):
     source_manifest = source_manifest.resolve(strict=True)
-    with source_manifest.open("rb") as source:
-        content = source.read(1024 * 1024 + 1)
-    if len(content) > 1024 * 1024:
-        raise ValueError("native model manifest exceeds the 1 MiB protocol limit")
-    manifest = json.loads(content)
+    content, manifest = read_json_snapshot(source_manifest, 1024 * 1024)
     signature = manifest.get("policy_signature") if isinstance(manifest, dict) else None
     if (not isinstance(manifest, dict) or
             manifest.get("format") != "bees-native-model-v1" or
@@ -170,13 +168,8 @@ def verify_package(package, learner_slot=None):
             manifest_file.is_symlink() or not manifest_file.is_file() or
             receipt_file.is_symlink() or not receipt_file.is_file()):
         raise ValueError("portable package is missing its expected regular files")
-    if not 0 < manifest_file.stat().st_size <= 1024 * 1024:
-        raise ValueError("portable manifest size is invalid")
-    if not 0 < receipt_file.stat().st_size <= 65536:
-        raise ValueError("portable receipt size is invalid")
-    manifest_bytes = manifest_file.read_bytes()
-    receipt = json.loads(receipt_file.read_bytes())
-    manifest = json.loads(manifest_bytes)
+    manifest_bytes, manifest = read_json_snapshot(manifest_file, 1024 * 1024)
+    _, receipt = read_json_snapshot(receipt_file, 65536)
     signature = manifest.get("policy_signature") if isinstance(manifest, dict) else None
     if (not isinstance(manifest, dict) or
             manifest.get("format") != "bees-native-model-v1" or
@@ -184,7 +177,8 @@ def verify_package(package, learner_slot=None):
             not isinstance(signature, str) or not 0 < len(signature.encode("utf-8")) <= 8192 or
             not isinstance(manifest.get("models"), list) or not manifest["models"]):
         raise ValueError("invalid portable native model manifest")
-    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 1 or
+    if (not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int or
+            receipt["schema_version"] != 1 or
             receipt.get("kind") != "portable_bees_model_v1" or
             receipt.get("manifest_sha256") != hashlib.sha256(manifest_bytes).hexdigest() or
             not isinstance(receipt.get("input_manifest_sha256"), str) or

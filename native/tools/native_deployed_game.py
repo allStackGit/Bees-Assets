@@ -16,23 +16,14 @@ import tempfile
 from native_game_registration import register_playable
 from native_session_selection import _playable_run, freeze_playable_physics, copy_playable_asset
 from native_training_artifacts import (
-    atomic_json, file_sha256, load_unique_json, sync_directory, publish_new_directory,
+    atomic_json, file_sha256, read_json_snapshot, sync_directory, publish_new_directory,
 )
 from package_policy_manifest import verify_package
 
 
 def document_snapshot(path):
     """Read and parse the same bounded bytes used to identify a document."""
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"expected a regular JSON file: {path}")
-    with path.open("rb") as stream:
-        raw = stream.read(16 * 1024 * 1024 + 1)
-    if not raw or len(raw) > 16 * 1024 * 1024:
-        raise ValueError(f"JSON document is empty or oversized: {path}")
-    value = load_unique_json(raw.decode("utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError(f"expected JSON object: {path}")
-    return raw, value
+    return read_json_snapshot(path, 16 * 1024 * 1024)
 
 
 def document(path):
