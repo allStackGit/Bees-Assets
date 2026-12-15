@@ -15461,6 +15461,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # Each task is a bounded compact cohort. Leave room for
                 # its conversion workspace without reducing the storage pool.
                 width = min(width,max(1,(available-512*1024**2)//(256*1024**2)))
+            # During the current optimizer's CPU preparation, overlap one
+            # independent trajectory cohort instead of blocking the owner
+            # or starting the entire staging pool. GPU execution restores
+            # the normal CPU lane budget at the existing readiness event.
+            optimizer_ready = getattr(update, "_bees_optimizer_ready", None)
+            if optimizer_ready is not None and not optimizer_ready.is_set():
+                width = min(width, 1)
             if active_preparation >= width:
                 return queried
             from bees_runtime_capacity import PocaExecutor
@@ -15942,15 +15949,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # Publish the frozen boundary policy and new curriculum before
                 # another optimizer can mutate the just-exported weights.
                 return
-            update = getattr(self, "_bees_poca_update_future", None)
-            ready = getattr(update, "_bees_optimizer_ready", None)
-            if ready is not None and not ready.is_set():
-                # The only useful owner work at this point would compete
-                # for the same Python execution time. Wake on the real GPU
-                # cache boundary, not a timed poll or a new scheduling loop.
-                ready.wait()
-                if _finish_poca_async_update(self):
-                    return
+            # The current optimizer owns all model-dependent operations.
+            # Continue only bounded, CPU-only trajectory staging below;
+            # its worker budget remains one until GPU cache promotion ends.
         else:
             if getattr(self, "_bees_poca_staged_trajectories", None) is None:
                 from collections import deque
