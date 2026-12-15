@@ -388,6 +388,11 @@ class NativePocaPreallocatedField:
                 numeric_source = numeric_source_array()
                 if (numeric_source is not None and numeric_source.ndim == 1 and
                         numeric_source.dtype.kind in "biuf"):
+                    # The initial object array is a placeholder. Promote it
+                    # before dtype inference, which would otherwise retain
+                    # object storage for every scalar trajectory extension.
+                    if self._rows.dtype == object and not self._length:
+                        self._rows = np.empty(self._capacity, dtype=numeric_source.dtype)
                     if self._rows.ndim > 1:
                         if self._length:
                             self._promote_to_object()
