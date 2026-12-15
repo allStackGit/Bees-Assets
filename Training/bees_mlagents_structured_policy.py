@@ -2813,6 +2813,29 @@ class _MaskedScalarPool(nn.Module):
         return _fixed_masked_pool(entities, scores, presence)
 
 
+class _SmallWeaponSetGather(torch.autograd.Function):
+    """Gather exact deduplicated weapons without a hot atomic scatter backward."""
+
+    @staticmethod
+    def forward(ctx, weapons, inverse):
+        ctx.save_for_backward(inverse)
+        ctx.rows = weapons.shape[0]
+        return weapons.index_select(0, inverse)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (inverse,) = ctx.saved_tensors
+        # A duel can map thousands of observations to two weapon rows.
+        # Scatter-add would contend for just 32 values per row. Reduce
+        # each matching row instead, preserving every occurrence's gradient.
+        if ctx.rows == 1:
+            return grad.sum(dim=0, keepdim=True), None
+        return torch.stack([
+            torch.where(inverse[:, None] == row, grad, 0).sum(dim=0)
+            for row in range(ctx.rows)
+        ]), None
+
+
 class BeesStructuredObservationEncoder(nn.Module):
     """Reshape the frozen Bees vector into shared semantic entity encoders."""
 
@@ -3512,7 +3535,13 @@ class BeesStructuredObservationEncoder(nn.Module):
             weapons = weapon_result
         weapons = weapons[:, 0, :]
         if inverse is not None:
-            weapons = weapons.index_select(0, inverse)
+            if (torch.is_grad_enabled() and weapons.requires_grad
+                    and weapons.device.type == "cuda"
+                    and weapons.shape[0] in (1, 2)
+                    and inverse.numel() >= 1024):
+                weapons = _SmallWeaponSetGather.apply(weapons, inverse)
+            else:
+                weapons = weapons.index_select(0, inverse)
         embedded = self.entity_fuse(
             torch.cat([base, weapons], dim=1)
         )
