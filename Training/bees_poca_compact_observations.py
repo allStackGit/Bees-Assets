@@ -1674,81 +1674,110 @@ def indexed_wire_observation_union(parts):
         # sorting the complete update's wire identities cannot remove
         # anything, and no group lookup needs a cross-trajectory remap.
         return {},[],size
-    # A complete canonical upload cohort already performed this union.
-    # Independent identity ranges cannot acquire new focal representatives
-    # or share extras. Compose their existing maps in FIFO order instead
-    # of concatenating and re-interning every row a second time.
-    if all(parts[i].get("_bees_wire_focal_map") is not None for i in typed):
-        ranges = sorted(parts[i]["_bees_wire_range"] for i in typed)
-        if all(left[1]<right[0] for left,right in zip(ranges,ranges[1:])):
-            maps,extras = {},[]
-            next_row = size
-            for i in typed:
-                part = parts[i]
-                rows = part["rows"]
-                total = len(part["wire_identities"])
-                mapping = np.empty(total,dtype=np.int64)
-                mapping[:rows] = part["_bees_wire_focal_map"]+focal_ends[i]
-                if total>rows:
-                    mapping[rows:] = np.arange(next_row,next_row+total-rows,dtype=np.int64)
-                    extras.append((i,np.arange(rows,total,dtype=np.int64)))
-                    next_row += total-rows
-                maps[i] = mapping
-            return maps,extras,next_row
-    arrays = [parts[i]["wire_identities"] for i in typed]
-    ends = np.cumsum([0,*map(len,arrays)],dtype=np.int64)
-    identities = np.concatenate(arrays)
-    # Consecutive native uploads allocate contiguous integer identities.
-    # A bounded direct map avoids sorting every observation at freeze.
-    # Delayed or sparse uploads retain the exact sorted reference path.
-    base = int(identities.min()) if len(identities) else 0
-    span = int(identities.max())-base+1 if len(identities) else 0
-    dense = len(identities)>=65536 and span<=min(2*len(identities),2*1024**2)
-    native_result = None
-    if dense:
-        from bees_native_observation_pack import dense_wire_union
-        native_result = dense_wire_union(
-            identities,ends,np.asarray([parts[i]["rows"] for i in typed],dtype=np.int64),
-            focal_ends[typed],base,span,size)
-    if native_result is not None:
-        resolved,sources = native_result
-    else:
+    # Independently completed cohorts cannot acquire new focal representatives
+    # or share extras. Keep their maps even if some other upload was split or
+    # overlaps a second cohort. Only the unresolved ranges need re-interning.
+    independent = []
+    if any(parts[i].get("_bees_wire_focal_map") is not None for i in typed):
+        ranges = []
+        for i in typed:
+            part = parts[i]
+            ids = part["wire_identities"]
+            if not len(ids):
+                continue
+            bounds = part.get("_bees_wire_range")
+            lo,hi = bounds if bounds is not None else (int(ids.min()),int(ids.max()))
+            ranges.append((lo,hi,i))
+        ranges.sort()
+        prior_end = -1
+        for j,(lo,hi,i) in enumerate(ranges):
+            if (lo>prior_end and (j+1==len(ranges) or hi<ranges[j+1][0])
+                    and parts[i].get("_bees_wire_focal_map") is not None):
+                independent.append(i)
+            prior_end = max(prior_end,hi)
+        if independent:
+            independent.sort()
+            retained = set(independent)
+            typed = [i for i in typed if i not in retained]
+    maps,extras,next_row = {},[],size
+    if typed:
+        arrays = [parts[i]["wire_identities"] for i in typed]
+        ends = np.cumsum([0,*map(len,arrays)],dtype=np.int64)
+        identities = np.concatenate(arrays)
+        # Consecutive native uploads allocate contiguous integer identities.
+        # A bounded direct map avoids sorting every observation at freeze.
+        # Delayed or sparse uploads retain the exact sorted reference path.
+        base = int(identities.min()) if len(identities) else 0
+        span = int(identities.max())-base+1 if len(identities) else 0
+        dense = len(identities)>=65536 and span<=min(2*len(identities),2*1024**2)
+        native_result = None
         if dense:
-            identities -= base
-            inverse = identities
-            mapping = np.full(span,size,dtype=np.int64)
+            from bees_native_observation_pack import dense_wire_union
+            native_result = dense_wire_union(
+                identities,ends,np.asarray([parts[i]["rows"] for i in typed],dtype=np.int64),
+                focal_ends[typed],base,span,size)
+        if native_result is not None:
+            resolved,sources = native_result
         else:
-            _,first,inverse = np.unique(identities,return_index=True,return_inverse=True)
-            mapping = np.full(len(first),size,dtype=np.int64)
+            if dense:
+                identities -= base
+                inverse = identities
+                mapping = np.full(span,size,dtype=np.int64)
+            else:
+                _,first,inverse = np.unique(identities,return_index=True,return_inverse=True)
+                mapping = np.full(len(first),size,dtype=np.int64)
+            for j,i in enumerate(typed):
+                lo = int(ends[j])
+                count = parts[i]["rows"]
+                np.minimum.at(mapping,inverse[lo:lo+count],
+                              np.arange(focal_ends[i],focal_ends[i+1],dtype=np.int64))
+            if dense:
+                # Only group identities without a focal representative need extras.
+                # Their first occurrence fixes the exact original source order.
+                positions = np.flatnonzero(mapping[inverse]==size)
+                first = np.full(span,len(inverse),dtype=np.int64)
+                np.minimum.at(first,inverse[positions],positions)
+                sources = positions[first[inverse[positions]]==positions]
+                missing = inverse[sources]
+            else:
+                missing = np.flatnonzero(mapping==size)
+                missing = missing[np.argsort(first[missing])]
+                sources = first[missing]
+            mapping[missing] = size+np.arange(len(missing),dtype=np.int64)
+            resolved = mapping[inverse]
+        cuts = np.searchsorted(sources,ends)
         for j,i in enumerate(typed):
-            lo = int(ends[j])
-            count = parts[i]["rows"]
-            np.minimum.at(mapping,inverse[lo:lo+count],
-                          np.arange(focal_ends[i],focal_ends[i+1],dtype=np.int64))
-        if dense:
-            # Only group identities without a focal representative need extras.
-            # Their first occurrence fixes the exact original source order.
-            positions = np.flatnonzero(mapping[inverse]==size)
-            first = np.full(span,len(inverse),dtype=np.int64)
-            np.minimum.at(first,inverse[positions],positions)
-            sources = positions[first[inverse[positions]]==positions]
-            missing = inverse[sources]
-        else:
-            missing = np.flatnonzero(mapping==size)
-            missing = missing[np.argsort(first[missing])]
-            sources = first[missing]
-        mapping[missing] = size+np.arange(len(missing),dtype=np.int64)
-        resolved = mapping[inverse]
-    cuts = np.searchsorted(sources,ends)
-    extras = []
-    maps = {}
-    for j,i in enumerate(typed):
-        lo,hi = int(ends[j]),int(ends[j+1])
-        maps[i] = resolved[lo:hi]
-        rows = sources[cuts[j]:cuts[j+1]]-lo
-        if len(rows):
-            extras.append((i,rows))
-    return maps,extras,size+len(sources)
+            lo,hi = int(ends[j]),int(ends[j+1])
+            maps[i] = resolved[lo:hi]
+            rows = sources[cuts[j]:cuts[j+1]]-lo
+            if len(rows):
+                extras.append((i,rows))
+        next_row += len(sources)
+    for i in independent:
+        part = parts[i]
+        rows = part["rows"]
+        total = len(part["wire_identities"])
+        mapping = np.empty(total,dtype=np.int64)
+        mapping[:rows] = part["_bees_wire_focal_map"]+focal_ends[i]
+        if total>rows:
+            mapping[rows:] = np.arange(next_row,next_row+total-rows,dtype=np.int64)
+            extras.append((i,np.arange(rows,total,dtype=np.int64)))
+            next_row += total-rows
+        maps[i] = mapping
+    if independent and typed and extras:
+        # Independent and unresolved extras were assigned separately.
+        # Restore the original FIFO source order, without revisiting any
+        # observation payload or changing the focal representatives.
+        extras.sort(key=lambda entry:entry[0])
+        remap = np.empty(next_row-size,dtype=np.int64)
+        cursor = size
+        for i,rows in extras:
+            remap[maps[i][rows]-size] = np.arange(cursor,cursor+len(rows),dtype=np.int64)
+            cursor += len(rows)
+        for mapping in maps.values():
+            extra = mapping>=size
+            mapping[extra] = remap[mapping[extra]-size]
+    return maps,extras,next_row
 
 
 def complete_native_observation_cohorts(parts):
