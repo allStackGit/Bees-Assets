@@ -12680,12 +12680,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             with torch.device(device):
                 return trainer._update_policy()
         finally:
-            # Wake the owner even if preparation or promotion failed before
-            # the first minibatch. Its existing future.result() propagates
-            # the original failure; no independent failure/retry state.
-            ready = getattr(frozen_buffer, "_bees_optimizer_ready", None)
-            if ready is not None:
-                ready.set()
             _POCA_ASYNC_UPDATE_STATE.buffer = None
 
     def _abort_stuck_poca_update(future, started_at):
@@ -13752,6 +13746,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             frozen_buffer,
         )
         future._bees_optimizer_ready = ready
+        if ready is not None:
+            # Also wake on cancellation or an exception before promotion.
+            # The existing update future propagates the original failure.
+            future.add_done_callback(lambda _: ready.set())
         trainer._bees_poca_update_future = future
         deadline = threading.Timer(
             POCA_ASYNC_UPDATE_DEADLINE_SECONDS,
