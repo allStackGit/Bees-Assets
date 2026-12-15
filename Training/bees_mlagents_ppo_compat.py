@@ -1370,6 +1370,8 @@ def _poca_prepared_group_counts(parts, size):
     for part in parts:
         groups = part["groups"]
         end = start + part["rows"]
+        if groups.shape[0] != part["rows"] or end > size:
+            raise RuntimeError("Prepared POCA group row count differs from its source.")
         if groups.shape[1]:
             counts[start:end] = np.count_nonzero(groups >= 0, axis=1)
         start = end
@@ -2371,6 +2373,21 @@ def _merge_agent_buffers(buffers, *, critic_only=False, prepared_group_actions=N
         if prepared_group_actions is None:
             keys.update((BufferKey.GROUP_CONTINUOUS_ACTION,BufferKey.GROUP_DISCRETE_ACTION))
     merged = AgentBuffer()
+    # The native observed-return critic needs only the two immutable typed
+    # observation columns when its group actions and rewards are prepared.
+    # Join their descriptors directly instead of visiting every buffer field.
+    obs_keys = (ObsUtil.get_name_at(0), GroupObsUtil.get_name_at(0))
+    if (critic_only and keys == set(obs_keys) and buffers
+            and all(key in buffer and isinstance(buffer[key], TypedObservationField)
+                    for buffer in buffers for key in obs_keys)):
+        for key in obs_keys:
+            fields = [buffer[key] for buffer in buffers]
+            combined = TypedObservationField(padding_value=merged[key].padding_value)
+            combined.parts = [part for field in fields for part in field.parts]
+            combined.count = sum(map(len, fields))
+            combined.group_plan = fields[0].group_plan if len(fields) == 1 else None
+            merged[key] = combined
+        return merged
     for buffer in buffers:
         for key, field in buffer.items():
             if keys is None or key in keys:
