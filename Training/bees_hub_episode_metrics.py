@@ -29,7 +29,17 @@ SHIP_FIELDS = ["ships","survivors","lifetime_sum","shots","hits","completed_shot
 
 
 
-def _compress_closed_episode(path, expected):
+def _fsync_directory(directory):
+    # A committed cursor and the new gzip must be durable before removing the
+    # last plain-text copy of an episode segment.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _compress_closed_episode(path, expected, journal_root):
     """Losslessly retire one fully consumed, closed 8-MB JSONL segment off-thread."""
     target = Path(str(path) + ".gz")
     temporary = Path(str(target) + "." + secrets.token_hex(8) + ".tmp")
@@ -67,6 +77,7 @@ def _compress_closed_episode(path, expected):
                     verify.update(block)
             if verify.digest() != original.digest() or not unchanged():
                 return
+            _fsync_directory(journal_root)
             os.replace(temporary, target)
         else:
             original = hashlib.sha256()
@@ -79,6 +90,8 @@ def _compress_closed_episode(path, expected):
                     verify.update(block)
             if verify.digest() != original.digest():
                 return
+        _fsync_directory(journal_root)
+        _fsync_directory(path.parent)
         if unchanged():
             path.unlink()
     except (OSError, EOFError, ValueError):
@@ -104,7 +117,7 @@ class EpisodeMetrics:
         self.loaded = False
         self._cache_advised = {}
         self._compaction_thread = None
-        self._recover_compressed = False
+        self._recover_compressed = True
 
     def load(self):
         if self.loaded:
@@ -135,7 +148,6 @@ class EpisodeMetrics:
             self.totals = totals
         else:
             self.dirty = True
-            self._recover_compressed = True
         self.loaded = True
 
     def persist(self):
@@ -256,8 +268,8 @@ class EpisodeMetrics:
     def refresh(self, drain=False):
         self.load()
         if self._recover_compressed:
-            # Only a missing counter journal requires replaying old gzip
-            # segments. Ordinary polls never decompress historical records.
+            # Reconcile gzip cursors at startup, including after a power
+            # failure that left an older reader journal on disk.
             for compressed in sorted(self.root.rglob("BeesEpisode-*.jsonl.gz")):
                 raw = compressed.with_suffix("")
                 if raw.exists():
@@ -266,7 +278,16 @@ class EpisodeMetrics:
                         compressed.resolve() != compressed.absolute()):
                     raise ValueError("Unsafe compressed episode history")
                 source = raw.relative_to(self.root).as_posix()
+                with compressed.open("rb") as size_file:
+                    size_file.seek(-4, os.SEEK_END)
+                    original_size = int.from_bytes(size_file.read(4), "little")
+                offset = self.positions.get(source, 0)
+                if offset == original_size:
+                    continue
+                if offset > original_size:
+                    raise ValueError("Compressed episode cursor exceeds source")
                 with gzip.open(compressed, "rb") as handle:
+                    handle.seek(offset)
                     while True:
                         line = handle.readline(1024 * 1024 + 1)
                         if not line:
@@ -355,11 +376,11 @@ class EpisodeMetrics:
         self.persist()
         # Commit the additive journal before any asynchronous source retirement.
         # Only one small, immutable segment is compressed at a time.
-        if (compactable and
+        if (os.name == "posix" and compactable and
                 (self._compaction_thread is None or not self._compaction_thread.is_alive())):
             path, identity = compactable[0]
             self._compaction_thread = threading.Thread(
-                target=_compress_closed_episode, args=(path, identity),
+                target=_compress_closed_episode, args=(path, identity, self.root),
                 name="bees-episode-history-compress", daemon=True)
             self._compaction_thread.start()
         # No completed record means no evidence, not a measured zero (logging
