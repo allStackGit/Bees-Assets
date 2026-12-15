@@ -18371,7 +18371,16 @@ fn run_battle(
                 }
             }
         }
-        let physical_result = if let Some(selected) = selected_worlds.as_deref() {
+        // Recycle completed headless arenas at the next safe delivery
+        // boundary. Other arenas keep their existing state and model; a
+        // pending model transition still waits for the full episode cohort.
+        let recycle_incrementally = !view && playback.is_none() && remote.is_none() &&
+            config.levels.len() > 1 && config.episodes_per_world > 1 &&
+            config.model_updates.get(next_model_update)
+                .is_none_or(|update| rounds < update.at_round);
+        let physical_result = if recycle_incrementally {
+            host.run_window_recycling(count, delivery, physical_workers, selected_worlds.as_deref())
+        } else if let Some(selected) = selected_worlds.as_deref() {
             if !view && playback.is_none() && physical_workers.get() > 1 && config.levels.len() > 1 {
                 host.run_window_parallel_selected(count, delivery, physical_workers, selected)
             } else {

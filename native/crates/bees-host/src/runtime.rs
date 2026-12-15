@@ -1764,6 +1764,27 @@ where
         self.finish_window(result)
     }
 
+    /// Return at newly completed headless arenas so the caller can reset
+    /// them without waiting for the rest of the configured window.
+    pub fn run_window_recycling(
+        &mut self,
+        rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        workers: NonZeroUsize,
+        selected: Option<&[bool]>,
+    ) -> Result<NativeLevelWindowCounts,
+        HostWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where M: Send, A: Send
+    {
+        let result = self.connection.with_level_lifecycle(|connection|
+            self.driver.run_window_recycling(
+                &mut self.simulation, &mut self.model, connection, &mut self.sink,
+                rounds, delivery_every, workers, selected,
+            )
+        ).map_err(HostWindowError::Connection)?;
+        self.finish_window(result)
+    }
+
     fn finish_window(
         &mut self,
         result: Result<NativeLevelWindowCounts,

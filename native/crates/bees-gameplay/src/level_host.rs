@@ -1827,7 +1827,7 @@ impl NativeLevelBatchDriver {
         self.run_window_with_step(
             simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step(simulation, backend),
-            |_| {}, None,
+            |_| {}, None, false,
         )
     }
 
@@ -1858,7 +1858,7 @@ impl NativeLevelBatchDriver {
         self.run_window_with_step(
             simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step(simulation, backend),
-            observe, None,
+            observe, None, false,
         )
     }
 
@@ -1889,7 +1889,7 @@ impl NativeLevelBatchDriver {
             simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend|
                 driver.step_parallel(simulation, backend, workers),
-            |_| {}, None,
+            |_| {}, None, false,
         )
     }
 
@@ -1912,7 +1912,7 @@ impl NativeLevelBatchDriver {
     {
         self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step_selected(simulation, backend, selected),
-            |_| {}, Some(selected))
+            |_| {}, Some(selected), false)
     }
 
     pub fn run_window_selected_observing<M, A, B, S, F>(
@@ -1936,7 +1936,7 @@ impl NativeLevelBatchDriver {
     {
         self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step_selected(simulation, backend, selected),
-            observe, Some(selected))
+            observe, Some(selected), false)
     }
 
     pub fn run_window_parallel_selected<M, A, B, S>(
@@ -1959,7 +1959,38 @@ impl NativeLevelBatchDriver {
     {
         self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
             |driver, simulation, backend| driver.step_parallel_selected(simulation, backend, workers, selected),
-            |_| {}, Some(selected))
+            |_| {}, Some(selected), false)
+    }
+
+    /// Headless collection can recycle a finished arena while its peers
+    /// continue. Yield after a new completion and deliver the same durable
+    /// notifications as at an ordinary window boundary.
+    pub fn run_window_recycling<M, A, B, S>(
+        &mut self,
+        simulation: &mut Simulation<NativeLevelState<M, A>, NativeLevelRules>,
+        backend: &mut B,
+        connection: &mut NativeHiveMindConnection,
+        sink: &mut S,
+        max_rounds: NonZeroU32,
+        delivery_every: NonZeroU32,
+        workers: NonZeroUsize,
+        selected: Option<&[bool]>,
+    ) -> Result<NativeLevelWindowCounts,
+        NativeLevelWindowError<<M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
+    where
+        M: NativeLevelRewardMetadata + NativeLevelCommandContext + NativeLevelObservationContext + Send,
+        A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
+        B: NativePolicyInference,
+        S: NativeLevelNotificationSink,
+    {
+        self.run_window_with_step(simulation, backend, connection, sink, max_rounds, delivery_every,
+            |driver, simulation, backend| match (workers.get() > 1, selected) {
+                (true, Some(selected)) => driver.step_parallel_selected(simulation, backend, workers, selected),
+                (true, None) => driver.step_parallel(simulation, backend, workers),
+                (false, Some(selected)) => driver.step_selected(simulation, backend, selected),
+                (false, None) => driver.step(simulation, backend),
+            },
+            |_| {}, selected, true)
     }
 
     fn run_window_with_step<M, A, B, S, D, F>(
@@ -1973,6 +2004,7 @@ impl NativeLevelBatchDriver {
         mut step: D,
         mut observe: F,
         selected_worlds: Option<&[bool]>,
+        yield_on_completion: bool,
     ) -> Result<NativeLevelWindowCounts,
         NativeLevelWindowError<
             <M as NativeLevelObservationContext>::Error, B::Error, S::Error>>
@@ -1991,6 +2023,7 @@ impl NativeLevelBatchDriver {
         F: FnMut(&Simulation<NativeLevelState<M, A>, NativeLevelRules>),
     {
         let mut counts = NativeLevelWindowCounts::default();
+        let mut previous_completed = None;
         // An earlier window may have deferred its last notification
         // delivery. Never start another inference batch over a backlog
         // that the sink has not yet durably accepted.
@@ -2006,6 +2039,12 @@ impl NativeLevelBatchDriver {
                 .map_err(|error| NativeLevelWindowError::Step {
                     round, error,
                 })?;
+            // The step reports worlds already complete at its start. On the
+            // first round establish the baseline so previously retired worlds
+            // cannot force every subsequent window to yield.
+            let newly_completed = yield_on_completion &&
+                previous_completed.is_some_and(|count| step.worlds_complete_or_failed > count);
+            previous_completed = Some(step.worlds_complete_or_failed);
             if step.worlds_stepped != 0 {
                 // The live client sees even short-lived shots and explosions
                 // before the next fixed step replaces this event buffer.
@@ -2101,7 +2140,7 @@ impl NativeLevelBatchDriver {
             }
             if round % delivery_every.get() == 0 ||
                 step.worlds_stepped == 0 ||
-                round == max_rounds.get()
+                round == max_rounds.get() || newly_completed
             {
                 counts.retirement_notifications +=
                     flush_all_squad_retirements(simulation, connection.session_mut());
@@ -2116,6 +2155,9 @@ impl NativeLevelBatchDriver {
                     simulation.world(index).is_none_or(|world|
                         world.is_failed() || world.state.events.is_failed() ||
                         world.state.events.completed() || world.state.events.was_aborted()));
+                break;
+            }
+            if newly_completed {
                 break;
             }
         }
