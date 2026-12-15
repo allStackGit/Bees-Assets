@@ -651,18 +651,19 @@ class WanActorBroker:
                     and getattr(broker, "threaded_mode", False))
                 direct = compact_admission and getattr(broker,"numeric_ingress",getattr(broker,"retain_decoded_trajectories",False))
                 storage = broker.store_direct_experience if direct else None
+                admission_only = compact_admission and not getattr(broker,"retain_decoded_trajectories",False)
                 if raw_trajectory:
                     from bees_wan_transport import decode_trajectory_frame
                     if storage is not None and not owned_direct:
                         data = storage(data)
                     value = decode_trajectory_frame(
                         data, preserve_compact=compact_admission,
-                        admission_only=compact_admission and not direct,borrow_local=direct)
+                        admission_only=admission_only,borrow_local=direct)
                     payload = (value, data) if return_serialized else value
                 else:
                     payload = decode_payload(data, return_serialized=return_serialized,
                                              preserve_compact=compact_admission,
-                                             admission_only=compact_admission and not direct,
+                                             admission_only=admission_only,
                                              direct_storage=storage)
                 if direct:
                     broker.observe_direct_ingress(time.perf_counter()-decode_started+decompress_seconds,local=False)
