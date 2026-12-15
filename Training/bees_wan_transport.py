@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import math
+import mmap
 import pickle
 import struct
 import time
@@ -2353,11 +2354,45 @@ class _MailboxReadSlot:
 
 class LocalScatterFrame:
     """Receiver-owned mapped external buffers; no joined trajectory frame."""
-    def __init__(self,metadata,buffers,size):
+    def __init__(self,metadata,buffers,size,*,extents=None):
         self.metadata,self.buffers,self.size = metadata,buffers,size
+        self.extents = extents
 
     def __len__(self):
         return self.size
+
+    @property
+    def mapping_count(self):
+        return len(self.extents[2]) if self.extents is not None else 1
+
+    def export_descriptor(self):
+        # The broker must retain this frame until the learner acquires its
+        # independent read leases. No numerical extent is copied or pickled.
+        if self.extents is None:
+            raise RuntimeError("Scatter frame has no transferable leases.")
+        return (self.metadata,*self.extents)
+
+    @classmethod
+    def from_descriptor(cls,descriptor,size):
+        import os,fcntl,weakref
+        metadata,descriptors,files,paths = descriptor
+        mappings = []
+        # Paths originate from our authenticated broker, not a remote actor.
+        for path,length in zip(paths,files,strict=True):
+            fd = os.open(path,os.O_RDONLY|os.O_CLOEXEC)
+            try:
+                if os.fstat(fd).st_size!=length:
+                    raise ValueError("Scatter handoff backing size changed.")
+                fcntl.flock(fd,fcntl.LOCK_SH)
+                mapping = mmap.mmap(fd,length,access=mmap.ACCESS_COPY)
+                weakref.finalize(mapping,_release_scatter_read_lease,fd).atexit = False
+                mappings.append(mapping)
+            except BaseException:
+                os.close(fd)
+                raise
+        buffers = tuple(memoryview(mappings[index]).cast("B")[offset:offset+length]
+                        for index,offset,length in descriptors)
+        return cls(metadata,buffers,size)
 
     @classmethod
     def receive(cls,conn,metadata,descriptors,files,size,maximum):
@@ -2377,12 +2412,14 @@ class LocalScatterFrame:
                 or len(metadata)+sum(part[2] for part in descriptors)!=size
                 or set(part[0] for part in descriptors)!=set(range(len(files)))):
             raise ValueError("Invalid local scatter trajectory extent.")
-        mappings = []
+        mappings,paths = [],[]
         seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
         registered = hasattr(conn,"borrow_extent")
         for length in files:
             if registered:
-                mappings.append(conn.borrow_extent(length))
+                mapping,path = conn.borrow_extent(length,with_path=True)
+                mappings.append(mapping)
+                paths.append(path)
                 continue
             fd = recv_handle(conn)
             try:
@@ -2402,6 +2439,7 @@ class LocalScatterFrame:
                     mapping = mmap.mmap(fd,length,access=mmap.ACCESS_COPY)
                     weakref.finalize(mapping,_release_scatter_read_lease,lease).atexit = False
                     mappings.append(mapping)
+                    paths.append(f"/proc/{os.getpid()}/fd/{lease}")
                 except BaseException:
                     os.close(lease)
                     raise
@@ -2409,7 +2447,7 @@ class LocalScatterFrame:
                 os.close(fd)
         buffers = tuple(memoryview(mappings[index]).cast("B")[offset:offset+length]
                         for index,offset,length in descriptors)
-        return cls(metadata,buffers,size)
+        return cls(metadata,buffers,size,extents=(descriptors,files,tuple(paths)))
 
 
 class LocalExperienceMailbox:
@@ -2589,14 +2627,19 @@ class LocalExperienceMailbox:
         return ("scatter",session,steps,size,metadata,descriptors,
                 (CollectorSharedStorage.SLAB_BYTES,)*nfiles)
 
-    def borrow_extent(self,length):
+    def borrow_extent(self,length,*,with_path=False):
+        import os
         try:
             slot = next(self.incoming)
         except StopIteration as exc:
             raise ValueError("Missing local mailbox extent.") from exc
         if length!=slot.size:
             raise ValueError("Invalid registered local mailbox extent length.")
-        return slot.borrow()
+        mapping = slot.borrow()
+        if with_path:
+            # The active export pins slot.fd even if the uploader disconnects.
+            return mapping,f"/proc/{os.getpid()}/fd/{slot.fd}"
+        return mapping
 
     def send(self,outcome):
         import os
@@ -2826,6 +2869,30 @@ class LocalExperienceSlabPool:
                 os.close(slab.fd)
                 # A borrowed ndarray may still own the mmap after shutdown.
                 # Its exporter controls the mapping's remaining lifetime.
+
+
+class NumericIngressMapping(mmap.mmap):
+    """Single-use broker receive storage. Handoff transfers only its descriptor."""
+
+    @classmethod
+    def allocate(cls,size):
+        import os,fcntl,weakref
+        fd = os.memfd_create("bees-numeric-ingress",os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+        try:
+            os.ftruncate(fd,size)
+            fcntl.fcntl(fd,fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW)
+            result = cls(fd,size,access=mmap.ACCESS_WRITE)
+            result.fd = fd
+            weakref.finalize(result,os.close,fd).atexit = False
+            return result
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def reader_path(self):
+        import os
+        return f"/proc/{os.getpid()}/fd/{self.fd}"
 
 
 class LocalTrajectoryFrame:
