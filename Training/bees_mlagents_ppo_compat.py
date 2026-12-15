@@ -2621,6 +2621,11 @@ def _poca_compact_group_action_cache(chunks,size,counts,*,staged=None,first=0):
         if not staged.reserve_group(total,maximum):
             return None
         if maximum==0:
+            # Reclaimed storage can contain prior-update group indices.
+            # An empty-group cohort publishes zero padding even if a
+            # later fleet cohort raises the buffer's maximum group width.
+            if staged.group_lookup is not None:
+                staged.group_lookup[:,first:first+size].fill(0)
             staged.group_valid[first:first+size] = True
             return True
         lookup_rows = staged.group_lookup[:maximum,first:first+size]
