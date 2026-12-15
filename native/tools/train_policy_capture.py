@@ -576,7 +576,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     boundaries = defaultdict(dict)
     first_seen = deque()
     ready = set()
-    completed = set()
+    completed_count = 0
     queued_decisions = 0
     selected_terminal_count = len(terminals)
     all_episodes_match = selected_terminal_count == len(all_terminals)
@@ -637,12 +637,13 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         return ticks
 
     def emit_ready():
+        nonlocal completed_count
         while first_seen and first_seen[0] in ready:
             key = first_seen.popleft()
             ready.remove(key)
             ticks = take_episode_frames(key)
             episode_boundaries = boundaries.pop(key, {})
-            completed.add(key)
+            completed_count += 1
             learning_agents = learner_agents_by_episode.pop(key)
             enrolled = admissions.get(key, {})
             source_agents = {
@@ -823,9 +824,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 rewards.pop((key, team), None)
             yield rollout
             del rollout
-            # Keep only in-flight terminal records. The membership set is no
-            # longer needed for completed episodes because a later boundary
-            # or decision is rejected as unknown after this release.
+            # Keep only in-flight terminal records. A later boundary or
+            # decision for this episode is rejected as unknown after release.
             terminals.pop(key, None)
             all_terminals.pop(key, None)
 
@@ -848,8 +848,6 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 key = int(row["world"]), int(row["episode"])
                 if key not in all_terminals:
                     raise ValueError("policy boundary belongs to an unknown completed episode")
-                if key in completed:
-                    raise ValueError("duplicate policy episode boundary")
                 if key not in terminals:
                     continue
                 tick, agent = int(row["tick"]), int(row["group_agent"])
@@ -901,7 +899,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     raise ValueError("rollout includes decisions outside the recorded policy generation")
                 if key not in terminals:
                     continue
-                if key in completed or key in ready:
+                if key in ready:
                     raise ValueError("policy decision follows its completed boundary")
                 if row["model_slot"] not in models:
                     raise ValueError("rollout includes an unknown model slot")
@@ -982,7 +980,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     # Admit that episode to the same validator instead of silently losing
     # its outcome or failing the entire multi-world training round.
     for key, terminal in terminals.items():
-        if key in completed or key in frames:
+        if key in frames:
             continue
         frames[key] = bytearray()
         context = terminal["evaluation_context"]
@@ -1043,7 +1041,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     # while releasing compact indices as soon as their episode is ready.
     yield from emit_ready()
 
-    if len(completed) != selected_terminal_count:
+    if completed_count != selected_terminal_count:
         raise ValueError("completed episode missing decisions or policy boundary")
 
 
