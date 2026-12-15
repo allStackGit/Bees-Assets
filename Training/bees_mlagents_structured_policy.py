@@ -1334,6 +1334,22 @@ def _slot_limit(name: str, full_count: int) -> int:
     return max(1, min(full_count, value))
 
 
+def _learner_self_weapon_limit(reference):
+    # Keep the same precision/MLP eligibility thresholds for live rows.
+    # No observation metadata is inferred from GPU values or export inputs.
+    if (reference.device.type=="cuda" and reference.dtype==torch.float32
+            and torch.is_grad_enabled() and reference.shape[0]>=256
+            and not torch.onnx.is_in_onnx_export()):
+        binding = _TRAINING_PACKED_ENTITY_PLAN.get()
+        if binding is not None:
+            plan,owner = binding
+            if (isinstance(plan,Mapping) and owner is not None
+                    and not owner.requires_grad and owner.shape==(reference.shape[0],1)
+                    and "features" in plan.get("full",{})):
+                return _slot_limit("self_weapons",BEES_WEAPON_SLOTS)
+    return BEES_WEAPON_SLOTS
+
+
 def _cpu_inference_plan_active():
     binding = _TRAINING_PACKED_ENTITY_PLAN.get()
     return bool(binding is not None and isinstance(binding[0], Mapping)
@@ -2809,6 +2825,15 @@ class _MaskedScalarPool(nn.Module):
         if singleton is not None:
             return singleton
 
+        if (entities.device.type=="cuda" and entities.shape[1]==1
+                and entities.dtype==presence.dtype==torch.float32
+                and not torch.onnx.is_in_onnx_export()
+                and type(self.score) is nn.Linear and not presence.requires_grad):
+            mask = presence[:,0].clamp(0.0,1.0)
+            result = entities[:,0]*(mask/mask.clamp_min(1.0e-6)).unsqueeze(1)
+            if torch.is_grad_enabled():
+                result = _SingletonAttentionValue.apply(result,*self.score.parameters())
+            return result
         scores = self.score(entities).squeeze(2)
         return _fixed_masked_pool(entities, scores, presence)
 
@@ -3145,6 +3170,22 @@ class BeesStructuredObservationEncoder(nn.Module):
                 # need a dense layout to preserve the reference softmax,
                 # including its denominator clamp and masked score bias.
                 score = self.entity_weapon_pool.score
+                if pool_slots==1:
+                    # The dense softmax over one slot is exactly one.
+                    # Retain the sparse path's zero-weight semantics for
+                    # excluded slots and graph sentinels.
+                    rows = torch.div(safe,ENTITY_WEAPON_COUNT,rounding_mode="floor")
+                    mask = flat_presence.reshape(-1,ENTITY_WEAPON_COUNT)[:,0]
+                    weights = mask/mask.clamp_min(1.0e-6)
+                    first = safe.remainder(ENTITY_WEAPON_COUNT)==0
+                    if active_padded:
+                        first = first & valid
+                    selected_weights = weights.index_select(0,rows).masked_fill(~first,0.0)
+                    pooled = flat.new_zeros((batch*entity_count,WEAPON_COMMON_EMBED))
+                    pooled = pooled.index_add(0,rows,active_embedding*selected_weights.unsqueeze(1))
+                    if torch.is_grad_enabled():
+                        pooled = _SingletonAttentionValue.apply(pooled,*score.parameters())
+                    return result(pooled)
                 logits = _bucket_linear(active_embedding, score.weight).reshape(-1)
                 if active_padded:
                     logits = logits.masked_fill(~valid, 0.0)
@@ -3713,6 +3754,11 @@ class BeesStructuredObservationEncoder(nn.Module):
         weapon_raw = (features["self_weapons"] if features is not None else raw[
             :, SELF_WEAPON_START:SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE
         ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE))
+        full_weapon_raw = weapon_raw
+        weapon_limit = (_learner_self_weapon_limit(raw) if features is not None
+                        else BEES_WEAPON_SLOTS)
+        if weapon_limit<BEES_WEAPON_SLOTS:
+            weapon_raw = weapon_raw[:,:weapon_limit]
         self_common_embedding = None
         graph_padded = bool(scope_plan.get("graph_padded", False))
 
@@ -4030,14 +4076,20 @@ class BeesStructuredObservationEncoder(nn.Module):
         # dense and compact paths, exactly like the existing weapon features.
         command_tail = (features["fixed"][:, -RESERVED_SIZE:] if features is not None
                         else raw[:, RESERVED_START:RESERVED_START + RESERVED_SIZE])
-        command_state = command_tail[:, :3 * BEES_WEAPON_SLOTS].reshape(-1, BEES_WEAPON_SLOTS, 3)
+        command_state = command_tail[:, :3 * BEES_WEAPON_SLOTS].reshape(
+            -1,BEES_WEAPON_SLOTS,3)[:,:weapon_limit]
         weapon_embeddings = self._encode_self_weapons(
             weapon_raw,
             weapon_raw,
             common_embedding=self_common_embedding,
             command_state=command_state,
         )
-        weapon_presence = torch.clamp(weapon_raw[:, :, 0], 0.0, 1.0)
+        if weapon_limit<BEES_WEAPON_SLOTS:
+            weapon_embeddings = torch.nn.functional.pad(
+                weapon_embeddings,(0,0,0,BEES_WEAPON_SLOTS-weapon_limit))
+        # Preserve the full masked softmax and five-slot policy ABI. The
+        # omitted embeddings are exactly the zeros the old MLP produced.
+        weapon_presence = torch.clamp(full_weapon_raw[:,:,0],0.0,1.0)
         weapon_pool = self.self_weapon_pool(
             self_embedding,
             weapon_embeddings,
@@ -4705,9 +4757,15 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 learner_linear(shared_input, global_weight, global_bias)
                 .split((2, 4, 5, 7), dim=1)
             )
-            weapon_local = learner_linear(
-                weapon_embeddings, local_weight
-            )
+            weapon_limit = _learner_self_weapon_limit(inputs)
+            local_embeddings = (weapon_embeddings[:,:weapon_limit]
+                                if weapon_limit<BEES_WEAPON_SLOTS else weapon_embeddings)
+            weapon_local = learner_linear(local_embeddings,local_weight)
+            if weapon_limit<BEES_WEAPON_SLOTS:
+                # The omitted bias-free local projections are zero.
+                # Global logits still supply every inactive action branch.
+                weapon_local = torch.nn.functional.pad(
+                    weapon_local,(0,0,0,BEES_WEAPON_SLOTS-weapon_limit))
             location, concentration, change, fire = (
                 weapon_local + weapon_global.unsqueeze(1)
             ).split((2, 1, 2, 2), dim=2)

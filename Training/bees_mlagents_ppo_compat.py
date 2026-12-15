@@ -1342,6 +1342,8 @@ def _structured_training_slot_limits(
     add_extra(extra_observations)
 
     return {
+        # Bootstrap and stock rows have not supplied the compact zero proof.
+        "self_weapons": BEES_WEAPON_SLOTS,
         "allies": max(1, min(ALLY_COUNT, highest["allies"])),
         "enemies": max(1, min(ENEMY_COUNT, highest["enemies"])),
         "entity_weapons": max(
@@ -5595,6 +5597,44 @@ def _poca_all_first_scalars_present(pool):
     return True
 
 
+def _poca_self_weapon_limit(pool):
+    """Conservative exact zero-suffix bound on the immutable physical pool."""
+    import numpy as np
+    from bees_poca_compact_observations import BLOCK
+    from bees_mlagents_structured_policy import (
+        SELF_WEAPON_START, SELF_WEAPON_SIZE, RESERVED_START,
+    )
+
+    limit = 1
+    for backing in getattr(pool,"pools",(pool,)):
+        local = getattr(backing,"_bees_self_weapon_limit",None)
+        if local is None:
+            if backing.device.type!="cpu":
+                return BEES_WEAPON_SLOTS
+            positions = backing.positions
+            values = backing.values.detach().numpy()[:len(positions)]
+            occupied = np.zeros(BEES_WEAPON_SLOTS,dtype=np.bool_)
+            # Inspect only stored blocks intersecting these narrow fields.
+            # Missing blocks are zero, including signed zero for masking.
+            for start,width in ((SELF_WEAPON_START,SELF_WEAPON_SIZE),(RESERVED_START,3)):
+                stop = start+width*BEES_WEAPON_SLOTS
+                for block in range(start//BLOCK,(stop-1)//BLOCK+1):
+                    lo,hi = max(start,block*BLOCK),min(stop,(block+1)*BLOCK)
+                    selected = values[positions==block,lo-block*BLOCK:hi-block*BLOCK]
+                    if len(selected):
+                        columns = np.flatnonzero(np.any(selected!=0,axis=0))+lo-start
+                        occupied[columns//width] = True
+                if occupied[-1]:
+                    break
+            active = np.flatnonzero(occupied)
+            local = max(1,int(active[-1])+1) if len(active) else 1
+            backing._bees_self_weapon_limit = local
+        limit = max(limit,local)
+        if limit==BEES_WEAPON_SLOTS:
+            break
+    return limit
+
+
 def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None,
                                 workspace=None, prepared_features=None):
     """Derive all sidecar metadata from consumed columns and occupied blocks."""
@@ -5609,6 +5649,7 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
         prepared_features = _poca_compact_features(
             lambda rows,columns:pool.cpu_gather(rows,columns,lookup),[len(pool)],[count])[0]
     presence,limits,movement,faction = prepared_features
+    limits["self_weapons"] = _poca_self_weapon_limit(pool)
     weapons = WeaponSetIndex.build([(pool,None)],presence,
                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
     # A decoded group plan may borrow the entire sealed frame. Keep only
@@ -5787,6 +5828,10 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
         limits = {name:slot_limits(mask) for name,mask in masks.items()
                   if name!="parent"}
         limits["entity_weapons"] = slot_limits(flags[selected])
+        # A physical backing can cover several logical cohorts; the
+        # conservative bound is shared, not recomputed per trajectory.
+        limits["self_weapons"] = np.full(len(records),_poca_self_weapon_limit(backing),
+                                         dtype=np.int32)
         normalize = bool(policy.network_settings.normalize)
         first_scalars_present = _poca_all_first_scalars_present(backing)
         fallback_lookup = None
@@ -6834,7 +6879,8 @@ def _poca_fixed_columns(cache, *, static=False):
 
 def _poca_fixed_source(cache):
     fixed = {**_poca_fixed_columns(cache), **{
-        key:cache[key] for key in ("groupmate_counts","faction_values","slot_limits","row_work")
+        key:cache[key] for key in ("groupmate_counts","faction_values","slot_limits","row_work",
+                                   "compact_observations_staged")
         if key in cache}}
     admitted = cache.get("_admitted_scalar_pack")
     if admitted is not None:
@@ -9111,24 +9157,17 @@ def _select_poca_update_tensor_cache(
         else 0
     )
     selected_faction = cache["faction_values"][indices]
-    bee_weight = np.clip(
-        (selected_faction.astype(np.float32, copy=False) + 1.0) * 0.5,
-        0.0,
-        1.0,
-    )
-    faction_rows = {
-        "bee": np.flatnonzero(bee_weight >= 1.0).astype(
-            np.int64,
-            copy=False,
-        ),
-        "human": np.flatnonzero(bee_weight <= 0.0).astype(
-            np.int64,
-            copy=False,
-        ),
-        "mixed": np.flatnonzero(
-            (bee_weight > 0.0) & (bee_weight < 1.0)
-        ).astype(np.int64, copy=False),
-    }
+    # The current actor uses the faction bit as an ordinary feature.
+    # Native batches need only the existing graph eligibility predicate.
+    faction_rows = None
+    if not cache.get("compact_observations_staged"):
+        bee_weight = np.clip(
+            (selected_faction.astype(np.float32,copy=False)+1.0)*0.5,0.0,1.0)
+        faction_rows = {
+            "bee":np.flatnonzero(bee_weight>=1.0),
+            "human":np.flatnonzero(bee_weight<=0.0),
+            "mixed":np.flatnonzero((bee_weight>0.0)&(bee_weight<1.0)),
+        }
 
     actor_plan = dedup_plan = None
     if (
@@ -9260,6 +9299,9 @@ def _select_poca_update_tensor_cache(
         "groupmate_counts": selected_groupmate_counts,
         "row_work": None if cache.get("row_work") is None else cache["row_work"][indices],
         "faction_rows": faction_rows,
+        "graph_faction_present": (any(len(rows) for rows in faction_rows.values())
+                                  if faction_rows is not None else
+                                  bool(np.any(~np.isnan(selected_faction)))),
         "slot_limits": cache["slot_limits"],
     }
 
@@ -12020,6 +12062,8 @@ def _poca_cuda_graph_minibatch_eligible(cached) -> bool:
     """The shared-faction actor has no faction-dependent parameters."""
     if not _POCA_OPTIMIZATIONS.cuda_graphs or cached is None:
         return False
+    if "graph_faction_present" in cached:
+        return cached["graph_faction_present"]
     rows = cached.get("faction_rows")
     return isinstance(rows, dict) and any(
         len(rows.get(name, ())) for name in ("bee", "human", "mixed")
