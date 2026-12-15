@@ -1907,11 +1907,12 @@ def main(argv=None):
     elif _TORCH_THREAD_COUNT != args.torch_threads:
         raise ValueError("resident learner cannot change Torch thread counts")
     import yaml
+    from bees_native_poca_update import native_poca_update_policy
     from mlagents.trainers.settings import TorchSettings
     from mlagents.trainers.torch_entities.networks import SimpleActor
     from mlagents.torch_utils import set_torch_config
     from bees_mlagents_ppo_compat import (
-        native_poca_optimizer_type, native_poca_update_policy,
+        native_poca_optimizer_type,
     )
     from native_poca_round import (
         NativePocaPolicy,
