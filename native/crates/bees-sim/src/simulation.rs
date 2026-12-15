@@ -1198,10 +1198,20 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         if workers == 1 {
             let decisions = &mut self.window_action_buffers[0];
             let mut part = ParallelWindow::default();
-            run_partition(
-                rules, dt, sample, &mut self.worlds, steps, decide, decisions,
-                &mut part,
+            let outcome = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| run_partition(
+                    rules, dt, sample, &mut self.worlds, steps, decide,
+                    decisions, &mut part,
+                )),
             );
+            if outcome.is_err() {
+                for world in &mut self.worlds {
+                    world.failed = true;
+                    part.failed_worlds.push(StepError::WorkerPanicked {
+                        id: world.id,
+                    });
+                }
+            }
             part.worker_loads.push(ParallelWorkerMeasurements::from_report(
                 self.worlds.len(), &part.measurements, started.elapsed(),
             ));
