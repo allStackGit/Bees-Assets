@@ -2366,7 +2366,10 @@ def _complete_poca_trajectory(
         StatsAggregationMethod,
     )
     from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
-    from bees_native_poca_optimizer import native_poca_lambda_return
+    from bees_native_poca_optimizer import (
+        native_poca_lambda_return,
+        native_poca_lambda_return_inplace,
+    )
     from bees_native_poca_buffer import NativePocaBuffer
     from bees_native_poca_optimizer import NativePocaExtrinsicRewardProvider
 
@@ -2452,13 +2455,25 @@ def _complete_poca_trajectory(
             dtype=np.float32,
         )
 
-        lambd_returns = native_poca_lambda_return(
-            rewards=local_rewards,
-            value_estimates=v_estimates,
-            gamma=reward_signals[name].gamma,
-            lambd=lambd,
-            value_next=value_next[name],
-        )
+        if native_buffer:
+            # np.asarray above owns a writable copy of the rollout predictions;
+            # reuse it for returns while preserving the original buffer field
+            # needed by PPO's clipped value loss.
+            lambd_returns = native_poca_lambda_return_inplace(
+                rewards=local_rewards,
+                value_estimates=v_estimates,
+                gamma=reward_signals[name].gamma,
+                lambd=lambd,
+                value_next=value_next[name],
+            )
+        else:
+            lambd_returns = native_poca_lambda_return(
+                rewards=local_rewards,
+                value_estimates=v_estimates,
+                gamma=reward_signals[name].gamma,
+                lambd=lambd,
+                value_next=value_next[name],
+            )
         local_advantage = (
             np.asarray(lambd_returns)
             - np.asarray(baseline_estimate)
