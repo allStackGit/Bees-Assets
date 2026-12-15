@@ -56,7 +56,13 @@ pub(super) fn complete_committed_recording(run: &Path)
     if !metadata.file_type().is_file() || metadata.len() > 16 * 1024 * 1024 {
         return Err(invalid("native completed receipt is not an immutable regular file").into());
     }
-    let summary: Value = serde_json::from_reader(File::open(&summary_path)?)?;
+    let mut summary_bytes = Vec::new();
+    File::open(&summary_path)?.take(MAX_TRACE_RECORD_BYTES + 1)
+        .read_to_end(&mut summary_bytes)?;
+    if summary_bytes.len() as u64 > MAX_TRACE_RECORD_BYTES {
+        return Err(invalid("native terminal receipt exceeds maximum size").into());
+    }
+    let summary: Value = serde_json::from_slice(&summary_bytes)?;
     if summary["kind"] != "run_final" {
         return Err(invalid("native terminal receipt is not a run_final").into());
     }
