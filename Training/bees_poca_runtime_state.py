@@ -373,8 +373,12 @@ def _poca_available_ram_bytes():
             cgroup_headroom if available is None
             else min(available, cgroup_headroom)
         )
-    job_object_name = os.environ.get("EXPERIMENT_HUB_JOB_OBJECT_NAME")
-    if not job_object_name:
+    # Job Objects exist only on Windows. Hub job identifiers can also be
+    # present on Linux, where the cgroup headroom above is authoritative.
+    job_object_name = (
+        os.environ.get("EXPERIMENT_HUB_JOB_OBJECT_NAME") if os.name == "nt" else None
+    )
+    if os.name == "nt" and not job_object_name:
         job_id = os.environ.get("EXPERIMENT_HUB_JOB_ID")
         if job_id:
             job_object_name = (
