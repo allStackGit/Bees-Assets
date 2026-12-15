@@ -6136,6 +6136,7 @@ class _PocaStagedActionStorage:
             self.weight_tensor = weights
             self.tensors = tensors
             self.counts = np.empty(capacity,dtype=np.int32)
+            self.policy_mass = np.empty(capacity,dtype=np.float32)
             self.weights = weights.numpy()
             self.columns = {key:tensor.numpy() for key,tensor in tensors.items()}
 
@@ -6194,6 +6195,11 @@ class _PocaStagedActionStorage:
         np.add(self.counts[first:end],1.0,out=weights,dtype=np.float32)
         np.reciprocal(weights,out=weights)
         weights *= self.columns[BufferKey.MASKS][first:end]
+        # Every dimension of a logical row has the same sample weight.
+        # Reduce the immutable activity mask once, not once per PPO epoch.
+        row_mass = self.policy_mass[first:end]
+        np.sum(mask.numpy(),axis=1,dtype=np.float32,out=row_mass)
+        row_mass *= weights
         # Publish only after every column is complete. The original
         # action chunk now owns views of these same final columns, including
         # for a partial admission or stock fallback. No duplicate focal
@@ -6564,6 +6570,9 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
         **prepared_metadata,
         "dimension_mask": dimension_mask,
         "sample_weights": sample_weights,
+        "_bees_loss_mass_cpu": ((action_span[0].weights[action_span[1]],
+                                action_span[0].policy_mass[action_span[1]])
+                               if action_span is not None and prepared is not None else None),
         "size": size,
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
@@ -8879,6 +8888,7 @@ def _select_poca_update_tensor_cache(
     non_blocking: bool = False,
     groupmate_obs_override=None,
     defer_observations=False,
+    defer_group_actions=False,
     forward_plan=None,
 ):
     """Gather one shuffled PPO minibatch from the materialized cache."""
@@ -8972,7 +8982,12 @@ def _select_poca_update_tensor_cache(
     group_actions = []
     packed_group_actions = None
     compact_actions = cache.get("compact_group_actions")
-    if compact_actions is not None and max_groupmates:
+    # The ordinary compact contract owns both numerical group columns.
+    # Only the dual caller can defer them; mixed/legacy layouts stay eager.
+    group_actions_deferred = bool(defer_group_actions and compact_actions is not None
+                                  and not cache["group_continuous"] and not cache["group_discrete"]
+                                  and max_groupmates)
+    if compact_actions is not None and max_groupmates and not group_actions_deferred:
         lookup = compact_actions["lookup"]
         group_count = min(max_groupmates,len(lookup))
         continuous,discrete = _poca_select_compact_group_actions(
@@ -9013,6 +9028,13 @@ def _select_poca_update_tensor_cache(
             )
         )
 
+    loss_mass = cache.get("_bees_loss_mass_cpu") if defer_group_actions else None
+    if loss_mass is not None:
+        # Read only two narrow immutable columns on the host. Accumulate
+        # in FP64 and round once to the FP32 objective dtype.
+        loss_mass = torch.from_numpy(np.asarray([
+            column[indices].sum(dtype=np.float64) for column in loss_mass
+        ],dtype=np.float32))
     return {
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
@@ -9023,6 +9045,8 @@ def _select_poca_update_tensor_cache(
         "groupmate_actions": group_actions,
         # Deferred dual shards have not built their dedup plan yet.
         "packed_group_actions": packed_group_actions if defer_observations else None,
+        "group_actions_deferred":group_actions_deferred,
+        "dual_loss_mass":loss_mass,
         "action_masks": take(cache["action_masks"]),
         "loss_masks": take(cache["loss_masks"]),
         "advantages": take(cache["advantages"]),
@@ -10495,7 +10519,8 @@ def _poca_dual_device_forward(
                 if fixed_source is not None:
                     local_fixed = _select_poca_update_tensor_cache(
                         fixed_source,forward_source[1][start:end],device_override=device,
-                        non_blocking=True,defer_observations=True)
+                        non_blocking=True,defer_observations=True,
+                        defer_group_actions=cached.get("group_actions_deferred",False))
             _POCA_GROUP_BATCH_STATE.valid_rows = (
                 _poca_groupmate_valid_row_indices(cached["groupmate_counts"][start:end])
                 if forward_source is not None else
@@ -10529,6 +10554,18 @@ def _poca_dual_device_forward(
                     # construct a cohort-wide intermediate action tensor.
                     fixed = (forward_source[0].get("_cpu_group_fixed",shared_group_fixed)
                              if device.index == 1 else shared_group_fixed)
+                    selected_actions,packed_actions = _poca_shared_group_actions(
+                        fixed,forward_source[1][start:end],len(groups),device)
+                    if dedup is not None:
+                        dedup["trajectory_action_tensors"] = packed_actions
+                elif cached is not None and cached.get("group_actions_deferred"):
+                    # The complete minibatch never expands its indexed group
+                    # actions on GPU 0. Each shard reads only its own members
+                    # from the same immutable table, using local residency
+                    # or the authoritative CPU source when available.
+                    fixed = forward_source[0]
+                    if secondary_shard:
+                        fixed = fixed.get("_dual_fixed_cache") or fixed.get("_cpu_fixed_source") or fixed
                     selected_actions,packed_actions = _poca_shared_group_actions(
                         fixed,forward_source[1][start:end],len(groups),device)
                     if dedup is not None:
@@ -14200,13 +14237,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def _schedule_poca_next_cache(trainer):
         """Incrementally register the next FIFO update on the existing CPU lanes."""
         plan = getattr(trainer,"_bees_poca_next_cache",None)
-        if _poca_profile_pending() or trainer.update_buffer.num_experiences:
-            # Do not extend a preview after admission begins. Both a full
-            # cache and a registered prefix remain useful if their exact
-            # FIFO identities survive the eventual frozen-buffer handoff.
+        if plan is False or _poca_profile_pending():
             return
-        if plan is False:
-            return
+        accepted = trainer.update_buffer.num_experiences
         prior_parts,prior_actions,prior_rows = (),(),0
         prior_metadata = registered = None
         if plan:
@@ -14223,13 +14256,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 registered = plan[2].result()
         # Stock POCA 1.1.0 requires size > buffer_size.
         target = int(trainer.hyperparameters.buffer_size)+1
-        ready_rows = trainer._bees_poca_staged_experiences
+        ready_rows = accepted+trainer._bees_poca_staged_experiences
         full = ready_rows>=target
         active = getattr(trainer,"_bees_poca_update_future",None)
         if not full:
             # Register closed preparation cohorts while the previous model
             # is busy, not on every individual trajectory or empty poll.
-            if (active is None or active.done()
+            if (accepted or active is None or active.done()
                     or ready_rows-prior_rows<POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
                     or (prior_rows and registered is None)):
                 return
@@ -14250,9 +14283,25 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if (cpus<8 or available is None
                 or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+2*1024**3):
             return
-        # The ready deque only grows while the previous optimizer owns
-        # the model. Extend partial registration from its new suffix;
-        # scan and verify the entire exact FIFO only at final admission.
+        admitted_parts,admitted_actions = (),()
+        if accepted:
+            buffer = trainer.update_buffer
+            if not isinstance(buffer,_PocaPreparedUpdateBuffer) or buffer._stock is not None:
+                return
+            chunks = buffer._bees_observation_chunks
+            if (chunks is None or chunks.rows!=accepted or not chunks.defer_registration
+                    or len(chunks.chunks)!=len(buffer._bees_action_chunks)):
+                return
+            admitted_parts,admitted_actions = chunks.chunks,buffer._bees_action_chunks
+            if any("fingerprints" not in part or "weapons" not in part
+                   or part["rows"]!=action[0]
+                   or (part["groups"].shape[1] and part.get("wire_identities") is None)
+                   for part,action in zip(admitted_parts,admitted_actions)):
+                return
+        # Before admission, extend closed registered cohorts by their suffix.
+        # After admission begins, the authoritative prefix and the remaining
+        # ready deque together identify the same full numerical preview.
+        # The final frozen-buffer identity check still governs ownership.
         staged = trainer._bees_poca_staged_trajectories
         continuing = not full and registered is not None
         parts,actions = [],[]
@@ -14262,10 +14311,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             presence_widths = dict(presence_widths)
             records = islice(staged,len(prior_parts),None)
         else:
-            rows = pool_rows = group_width = 0
+            parts = list(admitted_parts)
+            actions = list(admitted_actions)
+            rows = accepted
+            pool_rows = sum(len(part["pool"]) for part in parts)
+            group_width = max((part["groups"].shape[1] for part in parts),default=0)
             presence_widths = {}
+            for part in parts:
+                for name,mask in part["presence"].items():
+                    presence_widths[name] = max(presence_widths.get(name,0),
+                                                mask.shape[1]*mask.dtype.itemsize)
             records = iter(staged)
         for trajectory,buffer in records:
+            if rows>=target:
+                break
             part = getattr(buffer,"_bees_prepared_observations",None)
             action = getattr(buffer,"_bees_prepared_actions",None)
             count = len(trajectory.steps)
@@ -14833,7 +14892,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         capacity = target+horizon
         row_bytes = (BEES_CONTINUOUS_ACTIONS*8 + len(BEES_DISCRETE_BRANCHES)*12
                      + sum(BEES_DISCRETE_BRANCHES)*4 + 9
-                     + (BEES_CONTINUOUS_ACTIONS+len(BEES_DISCRETE_BRANCHES))*4)
+                     + (BEES_CONTINUOUS_ACTIONS+len(BEES_DISCRETE_BRANCHES))*4 + 4)
         if (available is None or capacity*row_bytes>256*1024**2
                 or available<POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+1024**3):
             trainer._bees_staged_action_storage = None
@@ -17642,11 +17701,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and dimension_mask.shape[0] == loss_masks.numel() == sample_weights.numel()
             ):
                 with torch.no_grad():
-                    row_weights = loss_masks.to(sample_weights.dtype) * sample_weights
-                    # Compute denominators once from the full logical batch,
-                    # including inactive action dimensions and group weighting.
-                    mean_mass = row_weights.float().sum()
-                    policy_mass = (row_weights.unsqueeze(-1) * dimension_mask).sum()
+                    loss_mass = cached.get("dual_loss_mass")
+                    if loss_mass is not None:
+                        mean_mass,policy_mass = loss_mass.unbind()
+                    else:
+                        # Non-native buffers retain the exact ordinary
+                        # reduction over the complete logical minibatch.
+                        row_weights = loss_masks.to(sample_weights.dtype) * sample_weights
+                        mean_mass = row_weights.float().sum()
+                        policy_mass = (row_weights.unsqueeze(-1) * dimension_mask).sum()
                 self.optimizer.zero_grad(set_to_none=True)
                 graph_coefficients = (_poca_graph_coefficients(old_log_probs, decay_eps, decay_bet)
                                       if _POCA_OPTIMIZATIONS.cuda_graphs else None)
@@ -17768,6 +17831,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     cached["current_obs"] = current_obs
                     cached["groupmate_obs"] = groupmate_obs
                     cached["observations_deferred"] = False
+                if cached.get("group_actions_deferred"):
+                    groupmate_actions,_ = _poca_shared_group_actions(
+                        _POCA_UPDATE_CACHE_STATE.cache,_POCA_UPDATE_CACHE_STATE.indices,
+                        len(groupmate_obs),act_masks.device)
+                    cached["groupmate_actions"] = groupmate_actions
+                    cached["group_actions_deferred"] = False
         elif actor_update and gradient_noise_probe is None:
             parallel_forward = _poca_parallel_forward(
                 self,
@@ -18125,6 +18194,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 tensor_cache, indices,
                 device_override=next(self.policy.actor.parameters()).device,
                 defer_observations=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
+                defer_group_actions=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
                 forward_plan=getattr(_POCA_UPDATE_CACHE_STATE, "primary_prefetched_plan", None),
             )
             _POCA_UPDATE_CACHE_STATE.minibatch = cached
