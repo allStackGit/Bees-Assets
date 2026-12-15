@@ -7169,9 +7169,20 @@ def _prepare_poca_static_lookahead(optimizer, source,
         # The optimizer still joins the worker before taking GPU ownership.
         if cpu_ready is not None:
             cpu_ready.set_result(cache)
-        if active_update is not None and not active_update.done():
-            _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
-                                           build_lookup=build_lookup,active_update=active_update)
+        if (cache is not None and active_update is not None and not active_update.done()
+                and preload_device is not None and workspace is not None
+                and sys.platform.startswith("linux") and preload_device.type=="cuda"):
+            # CPU registration usually finishes before the preceding PPO
+            # update opens its GPU-admission gate. Do not permanently miss
+            # the one allowed preload merely because CPU preparation won
+            # that race. The existing optimizer-ready event also wakes on
+            # update failure; it does not hold a GPU lease or the GIL.
+            ready = getattr(active_update,"_bees_optimizer_ready",None)
+            if ready is not None:
+                ready.wait()
+            if not active_update.done():
+                _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
+                                               build_lookup=build_lookup,active_update=active_update)
         if cache is not None:
             # Keep the existing GPU preload and critic-ready milestones ahead
             # of CPU-only advantage normalization. The full-update future
