@@ -314,14 +314,13 @@ class NativePocaTrajectory:
         return buffer
 
 
-def process_native_poca_trajectory_batch(trainer, trajectories):
-    """Process multiple short feed-forward trajectories with shared critic passes."""
-
+def prepare_native_poca_trajectory_batch(trajectories):
+    """Materialize CPU fields without accessing or modifying learner state."""
     import time
     from bees_learner_stall_diagnostics import learner_stage
-    from bees_mlagents_ppo_compat import _process_prepared_poca_trajectory_batch
 
     prepare_started = time.perf_counter()
+    prepare_cpu_started = time.thread_time()
     with learner_stage("trajectory.to_poca_buffer"):
         buffers = []
         for trajectory in trajectories:
@@ -329,7 +328,19 @@ def process_native_poca_trajectory_batch(trainer, trajectories):
             # The buffer owns the required rows now. Release each trajectory's
             # step wrappers before materializing the next one.
             trajectory.release_step_storage()
-    materialize_seconds = time.perf_counter() - prepare_started
+    return (
+        buffers,
+        time.perf_counter() - prepare_started,
+        time.thread_time() - prepare_cpu_started,
+    )
+
+
+def process_prepared_native_poca_trajectory_batch(
+    trainer, trajectories, buffers, materialize_seconds,
+):
+    """Apply prepared trajectories in order on the learner thread."""
+    from bees_mlagents_ppo_compat import _process_prepared_poca_trajectory_batch
+
     _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
     # The prepared helper reports model-side preparation separately. Preserve visibility
     # into raw trajectory materialization without putting it back on the critical GPU path.
