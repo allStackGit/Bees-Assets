@@ -51,7 +51,12 @@ def _poca_move_cache_tensors(value, device):
             return tuple(visit(child) for child in item)
         return item
 
-    return visit(value)
+    try:
+        return visit(value)
+    finally:
+        # The recursive visitor closes over itself. Do not let its cycle
+        # retain device tensors until Python's next cyclic collection.
+        moved.clear()
 
 
 def _select_poca_update_tensor_cache(

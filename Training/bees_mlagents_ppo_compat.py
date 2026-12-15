@@ -2941,6 +2941,10 @@ def _promote_poca_update_tensor_cache(cache):
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
             raise
+        promoted = None
+    if promoted is None:
+        # Release the failed traversal's traceback before asking CUDA to
+        # reclaim cached blocks from partially promoted tensors.
         torch.cuda.empty_cache()
         print(
             "[Bees PPO timing] GPU tensor cache promotion skipped after CUDA OOM; "
