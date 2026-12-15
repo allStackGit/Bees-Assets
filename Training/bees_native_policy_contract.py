@@ -47,6 +47,24 @@ class NativeBeesNetworkSettings:
     deterministic: bool = False
 
 
+def native_checkpoint_deterministic(checkpoint):
+    """Read the sampling mode, defaulting older checkpoints to the original mode."""
+    value = checkpoint.get("NativePolicyDeterministic", False)
+    if type(value) is not bool:
+        raise ValueError("native checkpoint sampling mode must be a boolean")
+    return value
+
+
+def native_checkpoint_state(modules, deterministic):
+    """Include sampling behavior alongside the tensor state that does not encode it."""
+    if type(deterministic) is not bool:
+        raise ValueError("native checkpoint sampling mode must be a boolean")
+    return {
+        **{name: module.state_dict() for name, module in modules.items()},
+        "NativePolicyDeterministic": deterministic,
+    }
+
+
 def _is_bees_action_spec(action_spec):
     return (
         action_spec is not None

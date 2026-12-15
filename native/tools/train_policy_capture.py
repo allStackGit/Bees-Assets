@@ -1933,7 +1933,7 @@ def main(argv=None):
     import yaml
     from bees_native_poca_update import native_poca_update_policy
     from bees_native_actor import NativeBeesActor
-    from bees_native_policy_contract import NativeBeesBehaviorSpec
+    from bees_native_policy_contract import NativeBeesBehaviorSpec, native_checkpoint_state
     from bees_native_critic import NativePocaValueNetwork
     from bees_native_poca_optimizer import create_native_poca_optimizer_type
     from bees_native_poca_update import masked_poca_update
@@ -2502,7 +2502,7 @@ def main(argv=None):
     publish_immutable_optimizer_artifact(
         next_checkpoint,
         lambda stream: torch.save(
-            {name: module.state_dict() for name, module in modules.items()},
+            native_checkpoint_state(modules, native_settings.network_settings.deterministic),
             stream,
         ),
         binary=True,

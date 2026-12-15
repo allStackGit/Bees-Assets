@@ -413,17 +413,21 @@ class MlagentsPolicy:
         if training_path not in sys.path:
             sys.path.insert(0, training_path)
         from bees_native_actor import NativeBeesActor
-        from bees_native_policy_contract import NativeBeesBehaviorSpec, NativeBeesNetworkSettings
+        from bees_native_policy_contract import (
+            NativeBeesBehaviorSpec, NativeBeesNetworkSettings, native_checkpoint_deterministic,
+        )
 
         spec = NativeBeesBehaviorSpec()
         self.torch = torch
         self.device = torch.device(config.get("device", "cpu"))
+        checkpoint = torch.load(model_file, map_location="cpu", weights_only=True)
         self.actor = NativeBeesActor(
             observation_specs=spec.observation_specs,
-            network_settings=NativeBeesNetworkSettings(),
+            network_settings=NativeBeesNetworkSettings(
+                deterministic=native_checkpoint_deterministic(checkpoint),
+            ),
             action_spec=spec.action_spec,
         ).to(self.device)
-        checkpoint = torch.load(model_file, map_location="cpu", weights_only=True)
         self.actor.load_state_dict(checkpoint["Policy"], strict=True)
         self.actor.eval()
         self.input_staging = DeviceInferenceInputs(torch, self.device)

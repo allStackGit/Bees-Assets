@@ -374,7 +374,11 @@ class NativePocaRound:
 
     def load_checkpoint(self, behavior_spec, checkpoint):
         """Initialize this round's resident policy and optimizer from weights."""
+        from bees_native_policy_contract import native_checkpoint_deterministic
+
         policy = self.create_policy(behavior_spec)
+        if native_checkpoint_deterministic(checkpoint) != policy.network_settings.deterministic:
+            raise ValueError("native checkpoint sampling mode differs from the learner configuration")
         policy_modules = policy.get_modules()
         missing_policy_modules = policy_modules.keys() - checkpoint.keys()
         if missing_policy_modules:

@@ -231,7 +231,9 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     import yaml
     from bees_native_actor import NativeBeesActor
     from bees_native_critic import NativePocaValueNetwork
-    from bees_native_policy_contract import NativeBeesBehaviorSpec, configure_native_device
+    from bees_native_policy_contract import (
+        NativeBeesBehaviorSpec, configure_native_device, native_checkpoint_state,
+    )
     from bees_native_poca_optimizer import create_native_poca_optimizer_type
     from bees_native_poca_update import masked_poca_update
 
@@ -340,7 +342,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         raise RuntimeError("native MA-POCA bootstrap did not create its policy module")
     checkpoint = output / "checkpoint.pt"
     with checkpoint.open("xb") as file:
-        torch.save({name: module.state_dict() for name, module in modules.items()}, file)
+        torch.save(native_checkpoint_state(modules, network.deterministic), file)
         file.flush()
         os.fsync(file.fileno())
 
