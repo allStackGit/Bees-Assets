@@ -3316,6 +3316,7 @@ def _select_poca_update_tensor_cache(
     non_blocking: bool = False,
     pin_cpu_output: bool = False,
     groupmate_obs_override=None,
+    current_obs_override=None,
 ):
     """Gather one shuffled PPO minibatch from the materialized cache."""
 
@@ -3402,7 +3403,11 @@ def _select_poca_update_tensor_cache(
         ).astype(np.int64, copy=False),
     }
 
-    current_obs = [take(tensor) for tensor in cache["current_obs"]]
+    current_obs = (
+        current_obs_override
+        if current_obs_override is not None
+        else [take(tensor) for tensor in cache["current_obs"]]
+    )
     groupmate_obs = (
         groupmate_obs_override
         if groupmate_obs_override is not None
@@ -4234,6 +4239,107 @@ def _poca_build_observation_dedup_plan(cached):
     }
 
 
+def _poca_shared_focal_canonical_rows(cache):
+    """Index exact focal-row duplicates once for a shared packed group cache."""
+    import hashlib
+    import numpy as np
+    from bees_native_structure import EPISODE_PROGRESS_INDEX, FACTION_INDEX
+
+    focal = cache.get("current_obs", ())
+    groups = cache.get("groupmate_obs")
+    if (cache.get("factorized_group_obs", False) or
+            len(focal) != 1 or focal[0].device.type != "cpu" or
+            str(focal[0].dtype) != "torch.float32" or not focal[0].is_contiguous() or
+            focal[0].ndim != 2 or focal[0].shape[1] != BEES_OBSERVATION_SIZE or
+            not isinstance(groups, _PocaPackedGroupObs) or len(groups.fields) != 1):
+        return None
+    if not any(position is not None for position in groups.fields[0]):
+        return None
+    if any(position is not None and position.values is not focal[0]
+           for position in groups.fields[0]):
+        return None
+    rows = focal[0].detach().numpy().view(np.uint32)
+    canonical = np.empty(len(rows), dtype=np.int64)
+    candidates = {}
+    for index, row in enumerate(rows):
+        key = (int(row[0]), int(row[EPISODE_PROGRESS_INDEX]), int(row[FACTION_INDEX]))
+        matches = candidates.setdefault(key, [])
+        if isinstance(matches, list) and len(matches) >= 8:
+            # Crowded headers can otherwise make a full-update scan
+            # quadratic. Hash full rows only for these buckets.
+            hashed = {}
+            for candidate in matches:
+                digest = hashlib.blake2b(rows[candidate], digest_size=16).digest()
+                hashed.setdefault(digest, []).append(candidate)
+            candidates[key] = matches = hashed
+        if isinstance(matches, dict):
+            digest = hashlib.blake2b(row, digest_size=16).digest()
+            bucket = matches.setdefault(digest, [])
+        else:
+            bucket = matches
+        for candidate in bucket:
+            if np.array_equal(row, rows[candidate]):
+                canonical[index] = candidate
+                break
+        else:
+            canonical[index] = index
+            bucket.append(index)
+    return canonical
+
+
+def _poca_shared_focal_dedup_plan(cache, canonical, indices):
+    """Build the same minibatch encoding map using preverified shared rows."""
+    import numpy as np
+    import torch
+
+    indices = np.asarray(indices, dtype=np.int64)
+    counts = cache["groupmate_counts"][indices]
+    if not counts.size or not np.any(counts):
+        return None
+    unique_rows = []
+    local_ids = {}
+
+    def intern(global_row):
+        representative = int(canonical[global_row])
+        local = local_ids.get(representative)
+        if local is None:
+            local = len(unique_rows)
+            local_ids[representative] = local
+            unique_rows.append(representative)
+        return local
+
+    current_inverse = np.fromiter(
+        (intern(int(row)) for row in indices), dtype=np.int64, count=len(indices),
+    )
+    group_inverse = []
+    input_rows = len(indices)
+    for position_index in range(int(counts.max())):
+        position = cache["groupmate_obs"].fields[0][position_index]
+        valid = np.flatnonzero(counts > position_index)
+        if position is None:
+            raise ValueError("shared POCA group cache is missing a populated position")
+        group_rows = position.lookup[indices[valid]]
+        if np.any(group_rows < 0) or np.any(group_rows >= len(canonical)):
+            raise ValueError("shared POCA group cache has an invalid focal row")
+        inverse = np.fromiter(
+            (intern(int(row)) for row in group_rows), dtype=np.int64, count=len(valid),
+        )
+        group_inverse.append(torch.from_numpy(inverse))
+        input_rows += len(valid)
+    saved_rows = input_rows - len(unique_rows)
+    if saved_rows < POCA_DEDUP_MIN_SAVED_ROWS:
+        return None
+    focal = cache["current_obs"][0]
+    return {
+        "unique_obs": [focal.index_select(0, torch.tensor(unique_rows, dtype=torch.long))],
+        "current_inverse": torch.from_numpy(current_inverse),
+        "group_inverse": group_inverse,
+        "input_rows": int(input_rows),
+        "unique_rows": len(unique_rows),
+        "saved_rows": int(saved_rows),
+    }
+
+
 def _poca_transform_selected_minibatch(value, tensor_transform):
     """Apply one tensor transform while preserving AgentAction/container shape."""
 
@@ -4749,6 +4855,10 @@ class _PocaCpuMinibatchPreparer:
             and self.device.type == "cuda"
             and torch.cuda.is_available()
         )
+        self.shared_focal_rows = (
+            _poca_shared_focal_canonical_rows(self.group_source)
+            if self.enabled else None
+        )
         if self.enabled:
             # Selection, deduplication and pinning can temporarily coexist.
             # Estimate from full-width observations and reserve headroom for
@@ -4798,8 +4908,10 @@ class _PocaCpuMinibatchPreparer:
         )
         selection_seconds = time.perf_counter() - started
         dedup_started = time.perf_counter()
-        dedup_plan = _poca_build_observation_dedup_plan(
-            observation_source
+        dedup_plan = (
+            _poca_shared_focal_dedup_plan(self.group_source, self.shared_focal_rows, indices)
+            if self.shared_focal_rows is not None
+            else _poca_build_observation_dedup_plan(observation_source)
         )
         dedup_seconds = time.perf_counter() - dedup_started
         packing_started = time.perf_counter()
@@ -4837,6 +4949,7 @@ class _PocaCpuMinibatchPreparer:
                 non_blocking=False,
                 pin_cpu_output=True,
                 groupmate_obs_override=[],
+                current_obs_override=observation_source["current_obs"],
             )
             selected["prepared_groupmate_obs"] = (
                 observation_source["prepared_groupmate_obs"]
