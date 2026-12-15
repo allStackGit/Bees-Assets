@@ -632,6 +632,17 @@ def verify_bundle(path, job, orders):
     source_run_bytes, source = read_unique_json_document(source_run)
     if hashlib.sha256(source_run_bytes).hexdigest() != orders["source_run_config_sha256"]:
         raise ValueError("distributed source run changed after work-order issuance")
+    contract_version = orders.get("source_run_contract_version")
+    if "source_run_contract_sha256" in orders:
+        if contract_version not in (None, 2):
+            raise ValueError("distributed work order has an unsupported source contract version")
+        current_contract = native_source_contract_sha256(
+            source_run,
+            include_allocation=contract_version is None,
+            source_document=source,
+        )
+        if current_contract != orders["source_run_contract_sha256"]:
+            raise ValueError("distributed source gameplay contract differs from its work order")
     start = job["world_start"]
     count = job["world_count"]
     authored = source.get("levels")
