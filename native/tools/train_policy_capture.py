@@ -1938,6 +1938,8 @@ def synchronized_native_model_digest(modules, torch):
     using type/length delimiters and stable key ordering. This runs once
     after training, never during a hot minibatch.
     """
+    import math
+
     digest = hashlib.sha256()
 
     def tagged_header(tag, length):
@@ -1980,6 +1982,10 @@ def synchronized_native_model_digest(modules, torch):
             chunk_elements = max(1, (8 * 1024 * 1024) // item_size)
             for block in tensor_blocks(value, chunk_elements):
                 cpu = block.to(device="cpu")
+                if (cpu.is_floating_point() or cpu.is_complex()) and not bool(
+                    torch.isfinite(cpu).all().item()
+                ):
+                    raise ValueError("native learner produced non-finite checkpoint state")
                 digest.update(memoryview(cpu.view(torch.uint8).numpy()))
         elif isinstance(value, dict):
             tagged(b"D", str(len(value)).encode())
@@ -1998,6 +2004,8 @@ def synchronized_native_model_digest(modules, torch):
         elif isinstance(value, int):
             tagged(b"I", str(value).encode())
         elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("native learner produced non-finite checkpoint state")
             tagged(b"F", value.hex().encode())
         elif isinstance(value, str):
             tagged(b"U", value.encode("utf-8"))
@@ -2656,22 +2664,27 @@ def main(argv=None):
     if not source_unchanged:
         raise ValueError("native learner implementation changed during the update")
     modules = trainer.checkpoint_modules()
-    finite_state = native_checkpoint_is_finite(
+    if learner_workers == 1 and not native_checkpoint_is_finite(
         {name: module.state_dict() for name, module in modules.items()}, torch,
-    )
-    if learner_workers == 1 and not finite_state:
+    ):
         raise ValueError("native learner produced non-finite checkpoint state")
     next_model_consensus_sha = None
     if learner_workers > 1:
         # Every rank must produce identical model and Adam checkpoint state.
         # Check only at the round boundary; the packed gradients remain
         # the sole synchronization path inside each PPO minibatch.
-        own_digest = synchronized_native_model_digest(modules, torch) if finite_state else None
-        model_digests = [None] * learner_workers
-        torch.distributed.all_gather_object(model_digests, own_digest)
-        if any(digest is None for digest in model_digests):
-            raise ValueError("native learner produced non-finite checkpoint state")
-        if len(set(model_digests)) != 1:
+        try:
+            own_digest = synchronized_native_model_digest(modules, torch)
+            local_consensus = (own_digest, None)
+        except Exception as error:
+            own_digest = None
+            local_consensus = (None, f"{type(error).__name__}: {error}"[:1000])
+        consensus = [None] * learner_workers
+        torch.distributed.all_gather_object(consensus, local_consensus)
+        errors = [error for _, error in consensus if error is not None]
+        if errors:
+            raise ValueError("native checkpoint consensus failed: " + errors[0])
+        if len({digest for digest, _ in consensus}) != 1:
             raise ValueError("native GPU learners disagree on final synchronized checkpoint state")
         next_model_consensus_sha = own_digest
         torch.distributed.barrier()
