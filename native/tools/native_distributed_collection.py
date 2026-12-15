@@ -40,7 +40,14 @@ def load_unique_json(data):
             value[key] = item
         return value
 
-    return json.loads(data, object_pairs_hook=object_from_pairs)
+    def reject_nonstandard_number(value):
+        raise ValueError(f"nonstandard JSON numeric constant: {value}")
+
+    return json.loads(
+        data,
+        object_pairs_hook=object_from_pairs,
+        parse_constant=reject_nonstandard_number,
+    )
 
 
 # Shared by local collectors, archive imports, and learner collection barriers.
