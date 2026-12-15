@@ -1385,28 +1385,37 @@ where
     // Reuse action memory and result buffers across every world claimed
     // by this worker; do not allocate a new report for each queue claim.
     for world in worlds {
-        if world.failed {
-            report.skipped_failed_worlds += 1;
-            continue;
-        }
-        if rules.is_complete(world) {
-            report.completed_worlds += 1;
-            continue;
-        }
-        for _ in 0..steps {
-            decisions.clear();
-            decide(world, decisions);
-            if let Err(error) = step_one(
-                rules, dt, sample_every, world, decisions.as_slice(),
-                &mut report.measurements, true,
-            ) {
-                report.failed_worlds.push(error);
-                break;
+        // A callback can partially mutate this world before unwinding.
+        // Keep the unwind boundary around this world so other arenas can
+        // continue and their completed measurements remain available.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if world.failed {
+                report.skipped_failed_worlds += 1;
+                return;
             }
             if rules.is_complete(world) {
                 report.completed_worlds += 1;
-                break;
+                return;
             }
+            for _ in 0..steps {
+                decisions.clear();
+                decide(world, decisions);
+                if let Err(error) = step_one(
+                    rules, dt, sample_every, world, decisions.as_slice(),
+                    &mut report.measurements, true,
+                ) {
+                    report.failed_worlds.push(error);
+                    break;
+                }
+                if rules.is_complete(world) {
+                    report.completed_worlds += 1;
+                    break;
+                }
+            }
+        }));
+        if outcome.is_err() {
+            world.failed = true;
+            report.failed_worlds.push(StepError::WorkerPanicked { id: world.id });
         }
     }
 }
