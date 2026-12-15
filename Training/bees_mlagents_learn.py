@@ -1893,6 +1893,11 @@ def _handle_model_snapshot_request(trainer, request_path: Path, response_path: P
 
     if not request_path.is_file():
         return False
+    # Observe and diagnostic exports must see one completed, published model.
+    # Do not stall PPO to serve a snapshot; leave the request for the next
+    # trainer-thread boundary after the asynchronous update is finalized.
+    if getattr(trainer, "_bees_poca_update_future", None) is not None:
+        return False
     try:
         request = json.loads(request_path.read_text(encoding="utf-8-sig"))
         if not isinstance(request, dict):
