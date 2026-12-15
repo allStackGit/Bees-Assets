@@ -401,10 +401,14 @@ def native_poca_global_loss_scales(poca_optimizer, denominators):
     device = parameters[0].device
     backend = distributed.get_backend()
     collective_device = torch.device("cpu") if backend == "gloo" else device
+    # All loss denominators are produced on the optimizer device. Pack them
+    # before a Gloo host transfer so four scalar copies do not each
+    # synchronize the accelerator stream.
+    if any(value.device != device for value in denominators):
+        raise RuntimeError("native POCA loss denominators span optimizer devices")
     local = torch.stack([
-        value.detach().to(device=collective_device, dtype=torch.float32)
-        for value in denominators
-    ])
+        value.detach().to(dtype=torch.float32) for value in denominators
+    ]).to(device=collective_device)
     global_denominators = local.clone()
     distributed.all_reduce(
         global_denominators,
