@@ -2366,6 +2366,33 @@ def main(argv=None):
                     partitions=partitions, pins=input_pins,
                 )
             )
+        if args.learner_nodes > 1:
+            # Compare the issued input identities before allocating the model
+            # or decoding captures. The later ingestion check still verifies
+            # the actual bytes, including unpinned direct inputs.
+            preflight = {
+                "runtime": learner_source_sha,
+                "config": trainer_config_sha,
+                "checkpoint": input_sha,
+                "manifest": primary_manifest_sha,
+                "learner_slot": args.learner_slot,
+                "refresh_opponent_slot": args.refresh_opponent_slot,
+                "group": args.learner_group_id,
+                "nodes": args.learner_nodes,
+                "gpus_per_node": args.learner_gpus,
+                "inputs": [
+                    (input_pins.get(capture), input_pins.get(journal), manifests[path][1])
+                    for capture, journal, path in inputs
+                ],
+            }
+            preflight_sha = hashlib.sha256(json.dumps(
+                preflight, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+    if args.learner_nodes > 1:
+        preflight_reports = [None] * learner_workers
+        torch.distributed.all_gather_object(preflight_reports, preflight_sha)
+        if len(set(preflight_reports)) != 1:
+            raise ValueError("native learner machines disagree on issued inputs")
     # Trainer workspaces are machine-local, including on non-publishing
     # nodes. Only global rank zero owns the durable checkpoint/manifest.
     with native_distributed_stage(torch, learner_workers, "output preparation"):
