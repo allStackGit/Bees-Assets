@@ -93,6 +93,9 @@ dependencies = [
 [[package]]
 name = "bees-private-permissions"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "bees-sim"

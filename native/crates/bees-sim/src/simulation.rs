@@ -573,7 +573,7 @@ pub struct Simulation<S, R: GameRules<S>> {
     physics_worker_aggregates: Vec<(Measurements, usize, Duration)>,
     // Rayon fold outcomes retain their collection allocation across ticks.
     physics_worker_outcomes: Vec<(
-        Option<usize>, Measurements, usize, Vec<(usize, R::Error)>, Duration,
+        Option<usize>, Measurements, usize, Vec<(usize, StepError<R::Error>)>, Duration,
     )>,
 }
 
@@ -1062,9 +1062,10 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         // This stays exclusively on the shared physics path: game and
         // training cannot drift into different collision implementations.
         let outcome_buffer = &mut self.physics_worker_outcomes;
+        outcome_buffer.clear();
         let outcome_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.install(|| {
-                self.worlds.par_iter_mut().zip(actions.par_iter())
+                let outcomes = self.worlds.par_iter_mut().zip(actions.par_iter())
                     .zip(active_worlds.par_iter()).enumerate()
                     .filter_map(|(index, ((world, action), active))| {
                         if !*active || serialized_indices.binary_search(&index).is_ok() {
@@ -1089,8 +1090,8 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                         },
                     )
                     .map(|(worker, measurements, arenas, failures, started)|
-                        (worker, measurements, arenas, failures, started.elapsed()))
-                    .collect_into_vec(outcome_buffer)
+                        (worker, measurements, arenas, failures, started.elapsed()));
+                outcome_buffer.par_extend(outcomes);
             })
         }));
         match outcome_result {

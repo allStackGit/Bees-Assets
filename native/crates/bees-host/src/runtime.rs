@@ -15,7 +15,7 @@ use bees_gameplay::level_host::{
     NativeRuntimeStatus,
 };
 use bees_gameplay::level_rules::{
-    NativeLevelRewardMetadata, NativeLevelRules, NativeLevelState,
+    NativeLevelCommandContext, NativeLevelRewardMetadata, NativeLevelRules, NativeLevelState,
     NativeLevelWorldRecoveryCheckpoint, NativeLevelRecoveryError,
     checkpoint_native_level_world,
 };
@@ -355,7 +355,11 @@ pub enum HostRecoveryError {
 /// Accepts actual authored Level metadata and a loaded, real inference
 /// backend. Its one notification sink must commit accepted notifications
 /// durably before returning Ok to the shared Level driver.
-pub struct NativeHostRuntime<M, A, B, S> {
+pub struct NativeHostRuntime<M, A, B, S>
+where
+    M: NativeLevelRewardMetadata + NativeLevelCommandContext,
+    A: FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError>,
+{
     simulation: Simulation<NativeLevelState<M, A>, NativeLevelRules>,
     driver: NativeLevelBatchDriver,
     model: B,

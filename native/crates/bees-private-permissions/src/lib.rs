@@ -9,6 +9,55 @@
 
 use std::{io, path::Path};
 
+/// Publish a completed entry without replacing an existing destination.
+#[cfg(target_os = "linux")]
+pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = |value: &Path| CString::new(value.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"));
+    let source_path = path(source)?;
+    let target_path = path(target)?;
+    // SAFETY: the C strings remain valid for the duration of the syscall.
+    let result = unsafe {
+        libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, source_path.as_ptr(),
+            libc::AT_FDCWD, target_path.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if result == 0 { return Ok(()); }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) &&
+        fs::symlink_metadata(source)?.file_type().is_file()
+    {
+        return fs::hard_link(source, target);
+    }
+    Err(error)
+}
+
+/// Move a file with explicit Windows replacement and write-through flags.
+#[cfg(windows)]
+pub fn move_file_windows(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let source = wide_path(source)?;
+    let target = wide_path(target)?;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    // SAFETY: both paths are valid null-terminated buffers during the call.
+    let moved = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) };
+    if moved != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Protect an existing private credential file from inherited Windows ACLs.
 pub fn protect_private_file(path: &Path) -> io::Result<()> {
     #[cfg(windows)]

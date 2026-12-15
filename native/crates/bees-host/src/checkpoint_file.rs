@@ -463,36 +463,13 @@ pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
-    move_file_windows(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    bees_private_permissions::move_file_windows(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
 }
 
 /// Publish a fully synced entry without replacing an existing destination.
 #[cfg(target_os = "linux")]
 pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = |value: &Path| CString::new(value.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"));
-    let source_path = path(source)?;
-    let target_path = path(target)?;
-    // SAFETY: both C strings remain valid for the duration of the syscall.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2, libc::AT_FDCWD, source_path.as_ptr(),
-            libc::AT_FDCWD, target_path.as_ptr(), libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 { return Ok(()); }
-    let error = io::Error::last_os_error();
-    // Older kernels or filesystems may lack renameat2. A hard link still
-    // provides create-only publication for regular checkpoint files.
-    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) &&
-        fs::symlink_metadata(source)?.file_type().is_file()
-    {
-        return fs::hard_link(source, target);
-    }
-    Err(error)
+    bees_private_permissions::publish_new_entry(source, target)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -503,7 +480,7 @@ pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
 #[cfg(windows)]
 pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
     // Omit MOVEFILE_REPLACE_EXISTING to retain create-only publication.
-    move_file_windows(source, target, MOVEFILE_WRITE_THROUGH)
+    bees_private_permissions::move_file_windows(source, target, MOVEFILE_WRITE_THROUGH)
 }
 
 #[cfg(windows)]
@@ -516,34 +493,6 @@ fn remove_temporary_file(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
-}
-
-#[cfg(windows)]
-fn move_file_windows(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"));
-        }
-        wide.push(0);
-        Ok(wide)
-    };
-    let source = wide_path(source)?;
-    let target = wide_path(target)?;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-
-    // SAFETY: both buffers are valid, null-terminated UTF-16 paths for the
-    // duration of the call.
-    let moved = unsafe {
-        MoveFileExW(source.as_ptr(), target.as_ptr(), flags)
-    };
-    if moved != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 fn create_unique_temporary_file(
