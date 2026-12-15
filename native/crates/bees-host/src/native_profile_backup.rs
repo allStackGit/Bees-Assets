@@ -72,25 +72,34 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         validate_portable_path(&path)?;
         register_portable_path(&mut portable_paths, &path)?;
 
-        // Estimate the exact JSON envelope before reading or base64-encoding
-        // this file. Most files are unchanged; credential sanitization below
-        // is checked again against its actual serialized size.
-        let original_entry_bytes = serialized_backup_file_size(
-            &path, usize::try_from(metadata.len())
+        // Settings are already snapshotted and will be sanitized. Use the
+        // sanitized size for preflight so removed credentials cannot cause
+        // an otherwise valid portable backup to exceed the size limit.
+        let sanitized_settings = if is_profile_settings_path(&relative) {
+            let bytes = settings.get(&relative)
+                .ok_or_else(|| invalid("multiplayer settings appeared during profile export"))?;
+            Some(sanitize_multiplayer_settings(&archive_relative, bytes)?)
+        } else {
+            None
+        };
+        // Bound allocation before reading or base64-encoding ordinary files.
+        let content_len = match &sanitized_settings {
+            Some(bytes) => bytes.len(),
+            None => usize::try_from(metadata.len())
                 .map_err(|_| invalid("native profile file size overflow"))?,
+        };
+        let preflight_entry_bytes = serialized_backup_file_size(
+            &path, content_len,
         )?;
         let separator_bytes = if files.is_empty() { 0 } else { 1 };
         if estimated_json_bytes.checked_add(separator_bytes)
-            .and_then(|size| size.checked_add(original_entry_bytes))
+            .and_then(|size| size.checked_add(preflight_entry_bytes))
             .is_none_or(|size| size > MAX_BACKUP_BYTES)
         {
             return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
         }
-        let bytes = if is_profile_settings_path(&relative) {
-            // Use the same settings bytes that determined which credential
-            // paths to omit, even if the settings change during export.
-            settings.get(&relative).cloned()
-                .ok_or_else(|| invalid("multiplayer settings appeared during profile export"))?
+        let contents = if let Some(bytes) = sanitized_settings {
+            bytes
         } else {
             let (opened_metadata, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
                 &source_path, MAX_FILE_BYTES, "native profile file",
@@ -98,11 +107,6 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
             if opened_metadata.len() != metadata.len() || bytes.len() as u64 != metadata.len() {
                 return Err(invalid("native profile changed while it was being read"));
             }
-            bytes
-        };
-        let contents = if is_profile_settings_path(&archive_relative) {
-            sanitize_multiplayer_settings(&archive_relative, &bytes)?
-        } else {
             bytes
         };
         let entry_bytes = serialized_backup_file_size(&path, contents.len())?;
