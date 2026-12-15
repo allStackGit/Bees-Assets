@@ -402,23 +402,62 @@ class OnnxPolicy:
         return continuous, discrete
 
 
+def _unpack_native_action_outputs(packed, continuous_width, discrete_width, sampled_width):
+    continuous_end = continuous_width
+    discrete_end = continuous_end + discrete_width
+    continuous = packed[:, :continuous_end]
+    discrete = packed[:, continuous_end:discrete_end].astype(np.int64)
+    if sampled_width is None:
+        return continuous, discrete, None, None
+    sampled_end = discrete_end + sampled_width
+    return continuous, discrete, packed[:, discrete_end:sampled_end], packed[:, sampled_end:]
+
+
+def _pack_native_action_outputs(torch, applied, sampled, log_probs):
+    continuous, discrete = applied.continuous, applied.discrete
+    fields = [continuous, discrete.to(dtype=continuous.dtype)]
+    if sampled is not None:
+        fields.extend((sampled, log_probs))
+    return torch.cat(fields, dim=1)
+
+
+class _QueuedNativeReadback:
+    """Own a pinned destination until its device-stream copy completes."""
+
+    def __init__(self, torch, applied, sampled, log_probs):
+        continuous, discrete = applied.continuous, applied.discrete
+        self.widths = (continuous.shape[1], discrete.shape[1],
+                       None if sampled is None else sampled.shape[1])
+        self.packed = _pack_native_action_outputs(torch, applied, sampled, log_probs)
+        self.host = self.ready = None
+        # Bound locked memory per in-flight route. If the host cannot pin
+        # memory, the caller retains the ordinary synchronous readback path.
+        if self.packed.numel() * self.packed.element_size() > 64 << 20:
+            return
+        try:
+            self.host = torch.empty(self.packed.shape, dtype=self.packed.dtype,
+                                    device="cpu", pin_memory=True)
+        except (RuntimeError, MemoryError):
+            return
+        with torch.cuda.device(continuous.device):
+            self.host.copy_(self.packed, non_blocking=True)
+            self.ready = torch.cuda.Event()
+            self.ready.record(torch.cuda.current_stream(continuous.device))
+
+    def finish(self):
+        self.ready.synchronize()
+        return _unpack_native_action_outputs(self.host.numpy(), *self.widths)
+
+
 def native_action_outputs_to_numpy(torch, applied, sampled=None, log_probs=None):
     """Download a GPU batch in one transfer, retaining the wire field types."""
     continuous, discrete = applied.continuous, applied.discrete
     if continuous.device.type == "cuda":
-        fields = [continuous, discrete.to(dtype=continuous.dtype)]
-        if sampled is not None:
-            fields.extend((sampled, log_probs))
-        packed = torch.cat(fields, dim=1).detach().cpu().numpy()
-        continuous_width = continuous.shape[1]
-        discrete_end = continuous_width + discrete.shape[1]
-        applied_continuous = packed[:, :continuous_width]
-        applied_discrete = packed[:, continuous_width:discrete_end].astype(np.int64)
-        if sampled is None:
-            return applied_continuous, applied_discrete, None, None
-        sampled_end = discrete_end + sampled.shape[1]
-        return (applied_continuous, applied_discrete,
-                packed[:, discrete_end:sampled_end], packed[:, sampled_end:])
+        packed = _pack_native_action_outputs(torch, applied, sampled, log_probs).detach().cpu().numpy()
+        return _unpack_native_action_outputs(
+            packed, continuous.shape[1], discrete.shape[1],
+            None if sampled is None else sampled.shape[1],
+        )
 
     def array(tensor):
         return tensor.detach().cpu().numpy()
@@ -461,7 +500,7 @@ class MlagentsPolicy:
         pending = self.enqueue(observations, allowed, capture_behavior)
         return self.finish(pending, capture_behavior, behavior_output, behavior_indices)
 
-    def enqueue(self, observations, allowed, capture_behavior):
+    def enqueue(self, observations, allowed, capture_behavior, *, queue_readback=False):
         """Queue one forward while retaining its host inputs until readback."""
         torch = self.torch
         observations, allowed = self.input_staging.prepare(observations, allowed)
@@ -469,19 +508,26 @@ class MlagentsPolicy:
         with torch.inference_mode():
             if not capture_behavior:
                 applied = self.actor.get_applied_action([observations], masks=allowed)
-                return applied, None, None, host_inputs, observations.shape[0]
-            action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
-            return (stats["env_action"], action.continuous_tensor,
-                    stats["log_probs"].flatten(), host_inputs, observations.shape[0])
+                sampled = probabilities = None
+            else:
+                action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
+                applied, sampled = stats["env_action"], action.continuous_tensor
+                probabilities = stats["log_probs"].flatten()
+            readback = None
+            if queue_readback and applied.continuous.device.type == "cuda":
+                candidate = _QueuedNativeReadback(torch, applied, sampled, probabilities)
+                if candidate.ready is not None:
+                    readback = candidate
+            return applied, sampled, probabilities, host_inputs, observations.shape[0], readback
 
     def finish(self, pending, capture_behavior, behavior_output=None,
                behavior_indices=slice(None)):
         torch = self.torch
-        applied, sampled, probabilities, host_inputs, rows = pending
+        applied, sampled, probabilities, host_inputs, rows, readback = pending
         with torch.inference_mode():
-            continuous, discrete, sampled_continuous, log_probs = native_action_outputs_to_numpy(
-                torch, applied, sampled, probabilities,
-            )
+            outputs = (readback.finish() if readback is not None else
+                       native_action_outputs_to_numpy(torch, applied, sampled, probabilities))
+            continuous, discrete, sampled_continuous, log_probs = outputs
         self.input_staging.release_host_inputs()
         if not capture_behavior:
             return continuous, discrete
@@ -972,7 +1018,7 @@ def collect_predictions(
                 sub_obs, sub_mask = observations[indices], allowed[indices]
                 count = len(indices)
             deferred[identity] = (
-                indices, count, model.enqueue(sub_obs, sub_mask, capture_behavior),
+                indices, count, model.enqueue(sub_obs, sub_mask, capture_behavior, queue_readback=True),
             )
             del sub_obs, sub_mask
 
