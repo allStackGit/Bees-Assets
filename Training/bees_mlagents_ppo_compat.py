@@ -10264,7 +10264,7 @@ def _poca_dual_device_forward(
         pcopy.wait_stream(torch.cuda.current_stream(primary))
         scopy.wait_stream(torch.cuda.current_stream(secondary))
 
-    def refresh_replica():
+    def refresh_replica(source_ready=None):
         nonlocal state,pairs
         if transfer_streams is None:
             return
@@ -10274,7 +10274,8 @@ def _poca_dual_device_forward(
         # non-peer ROCm D2H fence no longer precedes primary preparation.
         with torch.inference_mode(owner_inference),torch.set_grad_enabled(owner_grad):
             with torch.cuda.stream(pcopy),torch.cuda.stream(scopy),torch.cuda.device(secondary):
-                state,pairs = exchange.state(shard,secondary,defer_names=deferred)
+                state,pairs = exchange.state(shard,secondary,defer_names=deferred,
+                                             source_ready=source_ready)
 
     def finish_replica_transfer():
         if transfer_streams is not None:
@@ -10354,23 +10355,9 @@ def _poca_dual_device_forward(
             body._current_max_agents.copy_(torch.maximum(body._current_max_agents,maximum))
 
     try:
-        if independent_preparation:
-            # The source snapshot must precede any in-place mutation in
-            # the primary forward. Its independent secondary observation
-            # preparation does not have that dependency.
-            snapshot = executor.submit(refresh_replica)
-            try:
-                prepared[0],_ = prepare_shard(0,split,primary,torch.cuda.current_stream(primary))
-            except BaseException:
-                try:
-                    snapshot.result()
-                except BaseException:
-                    pass
-                raise
-            snapshot.result()
-        else:
+        if not independent_preparation:
             prepare_inputs()
-        finish_replica_transfer()
+            finish_replica_transfer()
         if state is not None and known_maximum is None:
             # Uncertified observations retain the exact device-side mask
             # reduction and the post-reduction scalar refresh.
@@ -10596,9 +10583,9 @@ def _poca_dual_device_forward(
         # Never perform that substitution on modules used by the primary shard.
         # Copy module structure once, sharing original tensor objects only as
         # inert placeholders; the actual secondary forward uses fresh replicas.
-        if state is None:
+        if state is None and not independent_preparation:
             with torch.cuda.device(secondary):
-                state, pairs = exchange.state(shard, secondary)
+                state,pairs = exchange.state(shard,secondary)
         if pairs:
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, None)
 
@@ -10626,8 +10613,12 @@ def _poca_dual_device_forward(
                 # backward that is about to be submitted concurrently.
                 exchange_stream.wait_stream(primary_stream)
 
-            counter_names = ("graph_replays", "dual_graph_replays",
-                             "graph_layout_skips", "graph_memory_skips")
+            counter_names = ("graph_replays","dual_graph_replays",
+                             "graph_layout_skips","graph_memory_skips")
+            source_ready = None
+            if independent_preparation:
+                from concurrent.futures import Future
+                source_ready = Future()
 
             def submit_secondary():
                 # Autograd/inference modes, streams and structured metadata
@@ -10639,7 +10630,22 @@ def _poca_dual_device_forward(
                 with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
                     with torch.cuda.stream(exchange_stream or primary_stream), torch.cuda.stream(secondary_stream):
                         if independent_preparation:
+                            pcopy,scopy = transfer_streams
+
+                            def publish_snapshot():
+                                # Same-device event, recorded after all
+                                # parameter reads and before host staging.
+                                event = torch.cuda.Event()
+                                event.record(pcopy)
+                                source_ready.set_result(event)
+                            try:
+                                refresh_replica(publish_snapshot)
+                            except BaseException as exc:
+                                if not source_ready.done():
+                                    source_ready.set_exception(exc)
+                                raise
                             prepared[split],_ = prepare_shard(split,size,secondary,secondary_stream)
+                            secondary_stream.wait_stream(scopy)
                         output = run(split,size,secondary,True,replica,state)
                 increments = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) - count
                                    for name, count in zip(counter_names, before))
@@ -10647,7 +10653,13 @@ def _poca_dual_device_forward(
 
             future = executor.submit(submit_secondary)
             try:
-                left = run(0, split, primary, False)
+                if independent_preparation:
+                    prepared[0],_ = prepare_shard(0,split,primary,primary_stream)
+                    # Wait for event publication, not DMA completion. The
+                    # primary's own stream orders its forward after the
+                    # authoritative snapshot while GPU 1 continues loading.
+                    primary_stream.wait_event(source_ready.result())
+                left = run(0,split,primary,False)
             except BaseException:
                 # Do not release the GPU lease or start an OOM fallback while
                 # another thread is still submitting work to the old graph.
@@ -10727,6 +10739,9 @@ def _poca_dual_device_forward(
         # device lease while the exchange stream still has outstanding work.
         if exchange_stream is not None:
             exchange_stream.synchronize()
+        if independent_preparation:
+            for stream in transfer_streams:
+                stream.synchronize()
         raise
     finally:
         _POCA_GROUP_BATCH_STATE.valid_rows = valid_rows
