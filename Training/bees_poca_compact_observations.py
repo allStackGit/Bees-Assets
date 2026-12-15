@@ -126,6 +126,11 @@ def _resident_buffer(storage, name, shape, dtype, device):
             or tensor.shape[1:] != tuple(shape[1:]) or len(tensor) < shape[0]
             or len(tensor) > max(shape[0], shape[0]*5//4)):
         tensor = storage[name] = torch.empty(shape, dtype=dtype, device=device)
+    elif device.type=="cuda":
+        # Reused backing may have been allocated on another stream. The
+        # completed-update barrier protects writes from old readers;
+        # record the new producer as well for exceptional/OOM retirement.
+        tensor.record_stream(torch.cuda.current_stream(device))
     return tensor[:shape[0]]
 
 
