@@ -230,12 +230,10 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     import torch
     import yaml
     from bees_native_actor import NativeBeesActor
-    from bees_native_critic import NativePocaValueNetwork
     from bees_native_policy_contract import (
         NativeBeesBehaviorSpec, configure_native_device, native_checkpoint_state,
     )
-    from bees_native_poca_optimizer import create_native_poca_optimizer_type
-    from bees_native_poca_update import masked_poca_update
+    from bees_native_poca_optimizer import NativePocaOptimizer
 
     configure_native_device("cpu")
     document = yaml.safe_load(trainer_config.read_text(encoding="utf-8"))
@@ -333,8 +331,7 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         {"conditional_sigma": False, "tanh_squash": False},
         "cpu",
     )
-    optimizer_type = create_native_poca_optimizer_type(NativePocaValueNetwork, masked_poca_update)
-    optimizer = optimizer_type(
+    optimizer = NativePocaOptimizer(
         policy, native_settings.optimizer_config,
     )
     modules = {**policy.get_modules(), **optimizer.get_modules()}

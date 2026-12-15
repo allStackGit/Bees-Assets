@@ -2091,9 +2091,7 @@ def main(argv=None):
     from bees_native_poca_update import native_poca_update_policy
     from bees_native_actor import NativeBeesActor
     from bees_native_policy_contract import NativeBeesBehaviorSpec, native_checkpoint_state
-    from bees_native_critic import NativePocaValueNetwork
-    from bees_native_poca_optimizer import create_native_poca_optimizer_type
-    from bees_native_poca_update import masked_poca_update
+    from bees_native_poca_optimizer import NativePocaOptimizer
     from native_poca_round import (
         NativePocaPolicy,
         NativePocaRound,
@@ -2250,10 +2248,8 @@ def main(argv=None):
             device,
         )
 
-    optimizer_type = create_native_poca_optimizer_type(NativePocaValueNetwork, masked_poca_update)
-
     def optimizer_factory(policy):
-        return optimizer_type(policy, native_optimizer_config)
+        return NativePocaOptimizer(policy, native_optimizer_config)
 
     if reuse_resident:
         trainer = resident["trainer"]

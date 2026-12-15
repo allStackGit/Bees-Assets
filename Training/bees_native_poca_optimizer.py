@@ -988,11 +988,12 @@ class NativePocaDecayedValue:
         raise ValueError(f"unsupported native POCA schedule: {self.schedule}")
 
 
-def create_native_poca_optimizer_type(critic_type, update_impl):
-    """Bind the preserved POCA math to the native learner-owned optimizer."""
+class NativePocaOptimizer:
+    """Own the native critic, Adam state, schedules and PPO update."""
 
-    def initialize(self, policy, settings):
+    def __init__(self, policy, settings):
         import torch
+        from bees_native_critic import NativePocaValueNetwork
 
         if settings.behavioral_cloning is not None:
             raise ValueError("native POCA does not support behavioral cloning")
@@ -1010,7 +1011,7 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
             provider = NativePocaExtrinsicRewardProvider(signal_settings)
             self.reward_signals[signal_name] = provider
         self.stream_names = list(self.reward_signals)
-        self._critic = critic_type(
+        self._critic = NativePocaValueNetwork(
             self.stream_names,
             policy.behavior_spec.observation_specs,
             network_settings=settings.network_settings,
@@ -1060,15 +1061,11 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
             update_stats.update(provider.update(batch))
         return update_stats
 
-    return type(
-        "NativePocaOptimizer",
-        (),
-        {
-            "__module__": __name__,
-            "__init__": initialize,
-            "update": update_impl,
-            "get_modules": get_modules,
-            "update_reward_signals": update_reward_signals,
-            "critic": property(lambda self: self._critic),
-        },
-    )
+    @property
+    def critic(self):
+        return self._critic
+
+    def update(self, batch, num_sequences):
+        from bees_native_poca_update import masked_poca_update
+
+        return masked_poca_update(self, batch, num_sequences)

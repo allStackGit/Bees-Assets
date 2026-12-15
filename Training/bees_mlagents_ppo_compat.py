@@ -5690,13 +5690,9 @@ def install_inactive_continuous_action_masking(
         )
         POCATrainer._update_policy = weighted_poca_update_policy
 
-    from bees_native_critic import NativePocaValueNetwork
-    from bees_native_poca_optimizer import create_native_poca_optimizer_type
+    from bees_native_poca_optimizer import NativePocaOptimizer
 
-    _NATIVE_POCA_OPTIMIZER_TYPE = create_native_poca_optimizer_type(
-        NativePocaValueNetwork,
-        masked_poca_update,
-    )
+    _NATIVE_POCA_OPTIMIZER_TYPE = NativePocaOptimizer
     if trainer_hooks:
         POCATrainer.advance = batched_poca_advance
         POCATrainer.save_model = pipelined_poca_save_model
