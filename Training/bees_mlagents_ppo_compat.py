@@ -3767,6 +3767,7 @@ class _PocaCpuMinibatchPreparer:
             _poca_shared_focal_dedup_plan(
                 self.group_source, self.shared_focal_rows, indices,
                 include_focal_indices=resident_focal,
+                pin_unique=True,
             )
             if self.shared_focal_rows is not None
             else _poca_build_observation_dedup_plan(observation_source)
@@ -3800,9 +3801,8 @@ class _PocaCpuMinibatchPreparer:
                 )
             )
             if resident_focal:
-                # The full focal cache is already on the device. Keep only
-                # row indices for transfer after CPU packing has inspected
-                # the observations.
+                # The CPU rows were needed for the packing plan. The
+                # consumer now gathers values from the resident cache.
                 del dedup_plan["unique_obs"]
         if self.full_minibatch:
             selected = _select_poca_update_tensor_cache(

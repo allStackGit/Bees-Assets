@@ -1202,7 +1202,9 @@ def _poca_shared_focal_canonical_rows(cache):
     return canonical
 
 
-def _poca_shared_focal_dedup_plan(cache, canonical, indices, *, include_focal_indices=False):
+def _poca_shared_focal_dedup_plan(
+    cache, canonical, indices, *, include_focal_indices=False, pin_unique=False,
+):
     """Build the same minibatch encoding map using preverified shared rows."""
     import numpy as np
     import torch
@@ -1244,15 +1246,24 @@ def _poca_shared_focal_dedup_plan(cache, canonical, indices, *, include_focal_in
     saved_rows = input_rows - len(unique_rows)
     if saved_rows < POCA_DEDUP_MIN_SAVED_ROWS:
         return None
-    focal = cache["current_obs"][0]
     plan = {
-        "unique_obs": [focal.index_select(0, torch.tensor(unique_rows, dtype=torch.long))],
         "current_inverse": torch.from_numpy(current_inverse),
         "group_inverse": group_inverse,
         "input_rows": int(input_rows),
         "unique_rows": len(unique_rows),
         "saved_rows": int(saved_rows),
     }
+    unique_indices = torch.tensor(unique_rows, dtype=torch.long)
+    focal = cache["current_obs"][0]
+    if pin_unique and not include_focal_indices and focal.device.type == "cpu":
+        unique = torch.empty(
+            (len(unique_indices), *focal.shape[1:]), dtype=focal.dtype,
+            device="cpu", pin_memory=True,
+        )
+        torch.index_select(focal, 0, unique_indices, out=unique)
+    else:
+        unique = focal.index_select(0, unique_indices)
+    plan["unique_obs"] = [unique]
     if include_focal_indices:
-        plan["focal_indices"] = torch.tensor(unique_rows, dtype=torch.long)
+        plan["focal_indices"] = unique_indices
     return plan
