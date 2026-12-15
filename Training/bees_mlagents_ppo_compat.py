@@ -3718,8 +3718,12 @@ class _PocaPreparedUpdateBuffer:
                     except RuntimeError:
                         pass
                 if self._target_tensor is None:
-                    self._target_tensor = torch.empty(shape,dtype=torch.float32,device="cpu")
-                self._target_storage = self._target_tensor.numpy()
+                    # Preserve the old NumPy allocation/fallback contract
+                    # if pinning is unavailable or this is a CPU job.
+                    self._target_storage = np.empty(shape,dtype=np.float32)
+                    self._target_tensor = torch.from_numpy(self._target_storage)
+                else:
+                    self._target_storage = self._target_tensor.numpy()
                 if old is not None:
                     self._target_storage[:len(keys), :before] = old[:len(keys), :before]
             if finalized_targets is not None:
