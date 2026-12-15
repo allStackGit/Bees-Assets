@@ -10,8 +10,8 @@
 //! acknowledgement. Forward every non-setup frame to the native host's
 //! receive_frame, where the canonical StoreCommands ledger is persisted.
 
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 use bees_hivemind::protocol::{
     GetStrategyRequest, GetTargetingRequest, StoreCommandsRequest,
@@ -30,6 +30,18 @@ use crate::durable_connection::{
 };
 
 const MAX_SERVER_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+// Return to the worker's command queue even if the peer continuously sends
+// control frames. Application frames still return immediately.
+const MAX_CONTROL_FRAMES_PER_POLL: usize = 32;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn underlying_tcp(stream: &MaybeTlsStream<TcpStream>) -> Result<&TcpStream, HiveMindSocketError> {
+    match stream {
+        MaybeTlsStream::Plain(stream) => Ok(stream),
+        MaybeTlsStream::Rustls(stream) => Ok(&stream.sock),
+        _ => Err(HiveMindSocketError::InvalidEndpoint),
+    }
+}
 const SUBPROTOCOL: &str = "game";
 
 /// O(1) connection-level counters; sampled between rollout/network windows,
@@ -344,9 +356,6 @@ impl NativeHiveMindSocket {
             Some("ws") => return Err(HiveMindSocketError::InsecureEndpointForbidden),
             _ => return Err(HiveMindSocketError::InvalidEndpoint),
         };
-        request.headers_mut().insert(
-            SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(SUBPROTOCOL),
-        );
         // Never follow an HTTP redirect to a different origin or to
         // plaintext ws:// after initially demanding authenticated WSS.
         // WebSocketConfig is non-exhaustive: initialize from Default and
@@ -355,8 +364,50 @@ impl NativeHiveMindSocket {
         let mut config = tungstenite::protocol::WebSocketConfig::default();
         config.max_frame_size = Some(MAX_SERVER_MESSAGE_BYTES);
         config.max_message_size = Some(MAX_SERVER_MESSAGE_BYTES);
-        let (socket, response) =
-            tungstenite::client::connect_with_config(request, Some(config), 0)?;
+        // Resolve once, then share a bounded connection budget across the
+        // returned addresses. Socket timeouts also cover TLS/HTTP handshake
+        // I/O before the worker installs its normal polling timeouts.
+        let host = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+        let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+        let addresses: Vec<_> = (host, port).to_socket_addrs()
+            .map_err(tungstenite::Error::Io)?.collect();
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(SUBPROTOCOL),
+        );
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut last_error = None;
+        let mut stream = None;
+        let address_count = addresses.len();
+        for (index, address) in addresses.into_iter().enumerate() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break; };
+            // Leave time for later addresses when the first route is down.
+            let attempts_left = u32::try_from(address_count - index).unwrap_or(u32::MAX);
+            let attempt_timeout = remaining / attempts_left;
+            if attempt_timeout.is_zero() { break; }
+            match TcpStream::connect_timeout(&address, attempt_timeout) {
+                Ok(connected) => { stream = Some(connected); break; }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let stream = stream.ok_or_else(|| HiveMindSocketError::Transport(tungstenite::Error::Io(
+            last_error.unwrap_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::TimedOut, "no address connected before the deadline",
+            )),
+        )))?;
+        stream.set_nodelay(true).map_err(tungstenite::Error::Io)?;
+        stream.set_read_timeout(Some(CONNECT_TIMEOUT)).map_err(tungstenite::Error::Io)?;
+        stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(tungstenite::Error::Io)?;
+        let (socket, response) = tungstenite::client_tls_with_config(
+            request, stream, Some(config), None,
+        ).map_err(|error| match error {
+            tungstenite::HandshakeError::Failure(error) => error,
+            tungstenite::HandshakeError::Interrupted(_) => tungstenite::Error::Io(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "WebSocket handshake timed out"),
+            ),
+        })?;
+        let tcp = underlying_tcp(socket.get_ref())?;
+        tcp.set_read_timeout(None).map_err(tungstenite::Error::Io)?;
+        tcp.set_write_timeout(None).map_err(tungstenite::Error::Io)?;
         let confirmed = response.headers().get(SEC_WEBSOCKET_PROTOCOL)
             .and_then(|value| value.to_str().ok());
         if confirmed != Some(SUBPROTOCOL) {
@@ -512,11 +563,7 @@ impl NativeHiveMindSocket {
     /// Bound worker read/write waits; timeout preserves tungstenite's partial
     /// receive state. The caller must still treat failed writes as ambiguous.
     pub(crate) fn set_io_timeout(&self, read: Duration, write: Duration) -> Result<(), HiveMindSocketError> {
-        let tcp = match self.socket.get_ref() {
-            MaybeTlsStream::Plain(stream) => stream,
-            MaybeTlsStream::Rustls(stream) => &stream.sock,
-            _ => return Err(HiveMindSocketError::InvalidEndpoint),
-        };
+        let tcp = underlying_tcp(self.socket.get_ref())?;
         tcp.set_read_timeout(Some(read)).map_err(tungstenite::Error::Io)?;
         tcp.set_write_timeout(Some(write)).map_err(tungstenite::Error::Io)?;
         Ok(())
@@ -597,7 +644,7 @@ impl NativeHiveMindSocket {
     /// None is an idle read timeout, not a disconnect or a retry trigger.
     pub(crate) fn poll_event(&mut self) -> Result<Option<HiveMindSocketEvent>, HiveMindSocketError> {
         self.check_available()?;
-        loop {
+        for _ in 0..MAX_CONTROL_FRAMES_PER_POLL {
             let message = match self.socket.read() {
                 Ok(message) => message,
                 Err(tungstenite::Error::Io(ref error)) if matches!(error.kind(),
@@ -692,6 +739,7 @@ impl NativeHiveMindSocket {
                 request_hash: response.hash, message_type: response.message_type, frame,
             }));
         }
+        Ok(None)
     }
 
     /// Call DurableHiveMindConnection::retire_socket after loss, retaining
