@@ -238,6 +238,7 @@ class NativePocaPreallocatedField:
     """Fixed-capacity scalar/small-vector storage or row references for one PPO field."""
 
     SMALL_NUMERIC_ROW_ELEMENTS = 32
+    SHUFFLE_SCRATCH_LIMIT_BYTES = 8 << 20
 
     __slots__ = ("_rows", "_capacity", "_length", "_borrowed", "padding_value")
 
@@ -559,12 +560,24 @@ class NativePocaPreallocatedField:
         self._length = count
         return output
 
-    def shuffle_sequences(self, order, sequence_length):
-        """Reorder complete sequence blocks using one sequence of scratch."""
+    def shuffle_sequences(self, order, sequence_length, *, row_indices=None):
+        """Reorder sequence blocks, using bounded scratch for numeric fields."""
         sequence_length = _validate_native_poca_sequence_length(sequence_length)
         selected = len(order) * sequence_length
         if selected > self._length:
             raise ValueError("native PPO shuffle exceeds its available rows")
+
+        if selected and self._rows.dtype.kind in "biuf" and (
+                self._rows[:selected].nbytes <= self.SHUFFLE_SCRATCH_LIMIT_BYTES):
+            import numpy as np
+
+            if row_indices is None:
+                row_indices = _native_poca_sequence_indices(order, sequence_length)
+            # Keep the original allocation, including any borrowed storage.
+            # take() completes before the destination is overwritten.
+            self._rows[:selected] = np.take(self._rows, row_indices, axis=0)
+            self._length = selected
+            return
 
         # `order` is a permutation of whole sequences. Rotate each cycle
         # in place instead of copying every active row into a second
@@ -1546,7 +1559,12 @@ class NativePocaBuffer(MutableMapping):
         for key in keys:
             field = self[key]
             if isinstance(field, NativePocaPreallocatedField):
-                field.shuffle_sequences(order, sequence_length)
+                if (field._rows.dtype.kind in "biuf" and len(order) and
+                        field._rows[:len(order) * sequence_length].nbytes <=
+                        field.SHUFFLE_SCRATCH_LIMIT_BYTES):
+                    if row_indices is None:
+                        row_indices = _native_poca_sequence_indices(order, sequence_length)
+                field.shuffle_sequences(order, sequence_length, row_indices=row_indices)
                 continue
             if isinstance(field, NativePocaSegmentedField):
                 schema = field._numeric_segment_schema()
