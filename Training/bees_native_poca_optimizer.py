@@ -731,7 +731,11 @@ def native_poca_complete_trajectory(
         trainer._append_to_update_buffer(buffer)
     else:
         append_native_buffer(buffer)
-        buffer.reset_agent()
+        # Feed-forward NativePocaBuffer fields are copied into preallocated
+        # update storage. Recurrent updates retain sequence views into these
+        # source fields, so clearing them here would invalidate the segments.
+        if getattr(trainer, "sequence_length", None) is None:
+            buffer.reset_agent()
 
     if trajectory.done_reached:
         complete_episode = getattr(trainer, "complete_episode", None)
