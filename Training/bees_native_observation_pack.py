@@ -1617,15 +1617,10 @@ def pack_scalar_blocks(table, rows, *, max_bytes, require_savings, segment_ends=
     return True,(offsets,positions,values)
 
 
-def compact_block_gatherer(pools, owners, rows, ids, offsets):
-    """Create one native gather descriptor, reused across bounded GPU slabs."""
-    native=_library()
-    if native is None:
+def compact_block_sources(pools):
+    """Register immutable physical observation storage once per logical pool."""
+    if _library() is None:
         return None
-    owners=np.require(owners,dtype=np.int32,requirements=["C","A"])
-    rows=np.require(rows,dtype=np.int32,requirements=["C","A"])
-    ids=np.require(ids,dtype=np.int64,requirements=["C","A"])
-    offsets=np.require(offsets,dtype=np.int64,requirements=["C","A"])
     if any(pool.device.type!="cpu" or pool.offsets.dtype!=np.int64
            or not pool.offsets.flags.c_contiguous or not pool.offsets.flags.aligned
            or pool.positions.dtype!=np.uint16 or not pool.positions.flags.c_contiguous
@@ -1636,6 +1631,25 @@ def compact_block_gatherer(pools, owners, rows, ids, offsets):
     source_offsets=(_PTR*len(pools))(*(pool.offsets.ctypes.data for pool in pools))
     source_positions=(_PTR*len(pools))(*(pool.positions.ctypes.data for pool in pools))
     source_values=(_PTR*len(pools))(*(pool.values.data_ptr() for pool in pools))
+    return pools,counts,source_offsets,source_positions,source_values
+
+
+def compact_block_gatherer(pools, owners, rows, ids, offsets, *, sources=None):
+    """Bind selected logical rows to immutable physical storage."""
+    native=_library()
+    if native is None:
+        return None
+    if sources is None:
+        sources=compact_block_sources(pools)
+    if sources is None:
+        return None
+    backing,counts,source_offsets,source_positions,source_values=sources
+    if backing is not pools:
+        raise ValueError("Compact gather sources do not own the requested physical pools.")
+    owners=np.require(owners,dtype=np.int32,requirements=["C","A"])
+    rows=np.require(rows,dtype=np.int32,requirements=["C","A"])
+    ids=np.require(ids,dtype=np.int64,requirements=["C","A"])
+    offsets=np.require(offsets,dtype=np.int64,requirements=["C","A"])
 
     def gather(first,last,positions,values):
         # The closure holds the source storage alive until the synchronous

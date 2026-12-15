@@ -2645,6 +2645,45 @@ def _poca_prepare_group_action_batch(buffers):
     return tuple(result)
 
 
+def _poca_select_compact_group_actions(compact, ids, maximum, device, *, non_blocking=False):
+    """Both consumers select exact group rows from the same indexed table."""
+    from mlagents.torch_utils import torch
+
+    selected = compact["lookup"][:maximum].index_select(1,ids)
+    flat = selected.reshape(-1).to(dtype=torch.long)
+    def gather(key):
+        table = compact[key]
+        result = table.index_select(0,flat.to(device=table.device)).reshape(maximum,len(ids),-1)
+        if (non_blocking and result.device.type=="cpu" and device.type=="cuda"
+                and not result.is_pinned()):
+            result = result.pin_memory()
+        return transfer_tensor(result,device,non_blocking=non_blocking)
+    return gather("continuous"),gather("discrete")
+
+
+def _poca_shared_group_actions(fixed, indices, maximum, device):
+    """Read the prepared PPO group-action table for a critic cohort."""
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.torch_entities.agent_action import AgentAction
+
+    if not maximum:
+        return [], []
+    compact = fixed.get("compact_group_actions")
+    if compact is not None:
+        ids = torch.as_tensor(indices,dtype=torch.long,device=compact["lookup"].device)
+        continuous,discrete = _poca_select_compact_group_actions(compact,ids,maximum,device)
+    else:
+        def gather(values):
+            ids = torch.as_tensor(indices,dtype=torch.long,device=values[0].device)
+            selected = torch.stack([value.index_select(0,ids) for value in values[:maximum]])
+            return transfer_tensor(selected,device)
+        continuous = gather(fixed["group_continuous"])
+        discrete = gather(fixed["group_discrete"])
+    actions = [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
+               for c,d in zip(continuous,discrete)]
+    return actions,[continuous,discrete]
+
+
 def _poca_group_actions_from_arrays(arrays,*,device,start=0,stop=None,maximum=None,packed=None):
     """Move prepared numerical rows directly to their consuming device.
 
@@ -3163,6 +3202,11 @@ def _evaluate_poca_trajectory_batch(
     forward_plans = (prepared_value_input["forward_plans"]
                      if prepared_value_input is not None and compact_source is not None
                      and compact_source is prepared_value_input["source"] else None)
+    shared_indices = (prepared_value_input.get("shared_indices")
+                        if prepared_value_input is not None
+                        and compact_source is not None
+                        and compact_source is prepared_value_input["source"]
+                        else None)
     if compact_source is None and merged is None:
         merged = require_merged()
     if compact_source is None and current_observations_cpu is None:
@@ -3207,24 +3251,29 @@ def _evaluate_poca_trajectory_batch(
                 current_observations_cpu, normalized_device_inputs = (
                     _poca_normalize_trajectory_for_value(
                         trainer, prepared_current_parts, prepared_current_limits,
-                        current_observations_cpu, prepared_value_input,compact_source))
+                        current_observations_cpu, prepared_value_input,
+                        None if shared_indices is not None else compact_source))
             from mlagents.torch_utils import default_device
             direct_group_arrays = prepared_group_actions if current_counts.any() else None
             groupmate_actions = ([] if not current_counts.any() else
-                                 None if direct_group_arrays is not None else
+                                 None if direct_group_arrays is not None or shared_indices is not None else
                                  AgentAction.group_from_buffer(merged))
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             primary_device = next(trainer.optimizer.critic.parameters()).device
             normalized_current = (normalized_device_inputs or {}).get((primary_device, torch.float32))
             with learner_stage("trajectory.dual_device_values"):
-                shared_values = _poca_try_dual_values(
+                shared_values = (None if shared_indices is not None else _poca_try_dual_values(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
                     current_counts, slot_limits, packed_groups=current_packed,
                     primary_observations=normalized_current, compact_source=compact_source,
-                    forward_plans=forward_plans,group_action_arrays=direct_group_arrays)
+                    forward_plans=forward_plans,group_action_arrays=direct_group_arrays))
             packed_group_actions = []
-            if shared_values is None and direct_group_arrays is not None:
+            if shared_indices is not None:
+                groupmate_actions,packed_group_actions = _poca_shared_group_actions(
+                    prepared_value_input["shared_fixed"],shared_indices,
+                    int(current_counts.max(initial=0)),primary_device)
+            elif shared_values is None and direct_group_arrays is not None:
                 # Retain the original transferred position-major tensors,
                 # not another stacked copy of their AgentAction views.
                 groupmate_actions = _poca_group_actions_from_arrays(
@@ -3235,7 +3284,8 @@ def _evaluate_poca_trajectory_batch(
             elif compact_source is not None:
                 with learner_stage("trajectory.current_observations"):
                     current_obs, groupmate_obs, plan, dedup = _poca_dual_forward_inputs(
-                        compact_source, np.arange(size, dtype=np.int64),
+                        compact_source, (np.arange(size,dtype=np.int64)
+                                         if shared_indices is None else shared_indices),
                         primary_device,plan=None if forward_plans is None else forward_plans["full"],
                         group_action_arrays=direct_group_arrays)
                     if dedup is not None:
@@ -3795,6 +3845,14 @@ class _PocaPreparedUpdateBuffer:
                         if offset != cursor + count:
                             raise ValueError("Unexpected native PPO target row count")
                     cursor += count
+            # Once committed, the per-trajectory fallback descriptors
+            # reference the same final target allocation as the optimizer.
+            cursor = before
+            for _,(count,fixed,_),_ in records:
+                stop = cursor+count
+                for index,key in enumerate(keys):
+                    fixed[key] = self._target_storage[index,cursor:stop]
+                cursor = stop
             self._target_rows = end
         except (KeyError, ValueError, MemoryError):
             # The retained records remain the exact compatibility source.
@@ -4237,8 +4295,10 @@ def _poca_merge_focal_moments(parts, *, source=None):
         pool = source["current_obs"][0]
         moments = pool.focal_moments(sum(part["rows"] for part in parts))
         return None if moments is None else np.stack(moments)
-    # Compatibility path: reduce one part at a time without retaining
-    # its statistics throughout the staged trajectory's lifetime.
+    # A canonical cohort already owns the exact focal prefix. Reduce it
+    # once, rather than invoking the physical-block reducer per trajectory.
+    from bees_poca_compact_observations import complete_native_observation_cohorts
+    parts = complete_native_observation_cohorts(parts)
     count = 0
     mean = np.zeros(BEES_OBSERVATION_SIZE,dtype=np.float64)
     m2 = np.zeros_like(mean)
@@ -4433,6 +4493,72 @@ def _poca_normalize_trajectory_for_value(trainer, parts, prepared_current_limits
     return current_observations_cpu, normalization_inputs
 
 
+def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only, share,
+                              staging_budget=0):
+    import numpy as np
+    # No live model or device state is read on this worker.
+    counts = _poca_prepared_group_counts(parts, sum(part["rows"] for part in parts))
+    group_actions = (((),()) if not counts.any() else
+                     _poca_prepare_group_action_batch(buffers)) if critic_only else None
+    source = _poca_staged_value_source(parts,counts,limits)
+    # The prepared compact critic reads the same numerical source
+    # directly. No merged AgentBuffer is necessary when rewards and
+    # group actions have already been finalized by preparation.
+    merged = (None if critic_only and source is not None
+              and group_actions is not None
+              and all(getattr(buffer,"_bees_prepared_mc",None) is not None
+                      for buffer in buffers)
+              else _merge_agent_buffers(buffers,critic_only=critic_only,
+                                        prepared_group_actions=group_actions))
+    plans = None
+    if source is not None:
+        from mlagents.torch_utils import torch
+        from bees_poca_device_exchange import secondary_row_count
+        from bees_poca_compact_observations import SegmentedCompactObservationPool
+        indices = np.arange(len(counts),dtype=np.int64)
+        primary = torch.device("cuda",0)
+        rows = secondary_row_count(counts,share)
+        full = dual = None
+        # The source and all row metadata are independent of placement.
+        # Prepare only the requested placement. If GPU admission later
+        # changes it, the forward path builds the necessary replacement
+        # from this same source rather than eagerly preparing both.
+        selections = ((indices[:-rows],primary),
+                      (indices[-rows:],torch.device("cuda",1))) if rows else ((indices,primary),)
+        built = []
+        for ids,device in selections:
+            snapshot = _poca_dual_plan_source(source,ids,device,
+                group_action_arrays=group_actions if not share else None)
+            plan = _poca_dual_input_plan(snapshot)
+            # The direct compact forward would gather this same union
+            # into pinned storage on the learner thread. Do that single
+            # gather here instead; the forward consumes it unchanged.
+            # Avoid speculative copies for legacy/non-direct plans.
+            dedup = plan["dedup"]
+            # A borrowed GPU can reject placement at consumption time.
+            # Leave those plans metadata-only, and avoid an extra gather
+            # when an already contiguous pool can transfer directly.
+            if (not share and staging_budget > 0
+                    and isinstance(source["current_obs"][0],SegmentedCompactObservationPool)
+                    and plan["actor"] is not None
+                    and (not counts[ids].any() or
+                         (snapshot[10] and dedup is not None
+                          and dedup["packed_entity_plan"] is not None))):
+                staging_budget -= _poca_stage_dual_plan_cpu(
+                    plan,snapshot,staging_budget)
+            built.append(plan)
+        if rows:
+            dual = tuple(built)
+        else:
+            full = built[0]
+        plans = {"full":full,"secondary_rows":rows,"dual":dual}
+    return {"merged": merged, "counts": counts, "limits": limits,
+            "source": source, "forward_plans": plans,
+            "moments": _poca_merge_focal_moments(parts,source=source),
+            "valid_rows": _poca_groupmate_valid_row_indices(counts),
+            "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
+            "group_actions":group_actions}
+
 def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, prepared_value_input=None):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
@@ -4442,6 +4568,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
 
     batch_started = time.perf_counter()
     prepare_started = batch_started
+    experiences = sum(buffer.num_experiences for buffer in buffers)
     prepared_current_limits = None
     parts = [getattr(buffer, "_bees_prepared_observations", None) for buffer in buffers]
     if parts and all(part is not None and part["rows"] == buffer.num_experiences
@@ -4458,6 +4585,20 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
                        and all(type(provider) is ExtrinsicRewardProvider
                                and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                                for provider in trainer.optimizer.reward_signals.values()))
+        if (prepared_value_input is None and critic_only
+                and all(getattr(buffer,"_bees_prepared_mc",None) is not None
+                        for buffer in buffers)):
+            # A missed CPU lookahead must not restore the aggregate vendor
+            # buffer and independently rebuild its compact critic input.
+            body = trainer.optimizer.critic.network_body
+            if (next(trainer.optimizer.critic.parameters()).device.type=="cuda"
+                    and getattr(body.observation_encoder,"_bees",False)
+                    and len(getattr(body.observation_encoder,"processors",()))==1):
+                from bees_hub_live_metrics import secondary_learner_share
+                share = (secondary_learner_share()
+                         if _poca_secondary_retry_ready(trainer.optimizer) else 0)
+                prepared_value_input = _prepare_poca_value_input(
+                    trajectories,buffers,parts,prepared_current_limits,True,share)
         if prepared_value_input is not None:
             prepared_group_actions = prepared_value_input["group_actions"]
             merged = prepared_value_input["merged"]
@@ -4579,7 +4720,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
     complete_seconds = time.perf_counter() - complete_started
     _record_poca_trajectory_batch_timing(
         trajectories=len(trajectories),
-        experiences=merged.num_experiences,
+        experiences=experiences,
         prepare_seconds=prepare_seconds,
         evaluate_seconds=evaluate_seconds,
         complete_seconds=complete_seconds,
@@ -5853,30 +5994,60 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, 
 class _PocaStagedActionStorage:
     """Bounded final numerical columns, filled by existing FIFO staging workers."""
     def __init__(self, capacity):
-        import numpy as np
-        from mlagents.trainers.buffer import BufferKey
-
         self.capacity = capacity
         self.cursor = 0
-        continuous = BEES_CONTINUOUS_ACTIONS
-        discrete = len(BEES_DISCRETE_BRANCHES)
-        self.log_probs = np.empty((capacity,continuous+discrete),dtype=np.float32)
-        self.counts = np.empty(capacity,dtype=np.int32)
-        self.weights = np.empty(capacity,dtype=np.float32)
-        self.columns = {
-            BufferKey.CONTINUOUS_ACTION:np.empty((capacity,continuous),dtype=np.float32),
-            BufferKey.DISCRETE_ACTION:np.empty((capacity,discrete),dtype=np.int64),
-            BufferKey.ACTION_MASK:np.empty((capacity,sum(BEES_DISCRETE_BRANCHES)),dtype=np.float32),
-            BufferKey.MASKS:np.empty(capacity,dtype=np.bool_),
-            BufferKey.CONTINUOUS_LOG_PROBS:self.log_probs[:,:continuous],
-            BufferKey.DISCRETE_LOG_PROBS:self.log_probs[:,continuous:],
-        }
+        self._allocation_lock = threading.Lock()
+        self.columns = None
+
+    def _allocate(self):
+        if self.columns is not None:
+            return
+        import numpy as np
+        from mlagents.trainers.buffer import BufferKey
+        from mlagents.torch_utils import torch
+
+        with self._allocation_lock:
+            if self.columns is not None:
+                return
+            capacity = self.capacity
+            continuous = BEES_CONTINUOUS_ACTIONS
+            discrete = len(BEES_DISCRETE_BRANCHES)
+
+            def empty(shape,dtype):
+                # Reusable pinned allocations are owned by PyTorch, so
+                # device transfers and allocator lifetime share one contract.
+                if sys.platform.startswith("linux"):
+                    try:
+                        return torch.empty(shape,dtype=dtype,device="cpu",pin_memory=True)
+                    except RuntimeError:
+                        pass
+                numpy_dtype = {torch.float32:np.float32,torch.long:np.int64,
+                               torch.bool:np.bool_}[dtype]
+                return torch.from_numpy(np.empty(shape,dtype=numpy_dtype))
+
+            log_probs = empty((capacity,continuous+discrete),torch.float32)
+            weights = empty(capacity,torch.float32)
+            tensors = {
+                BufferKey.CONTINUOUS_ACTION:empty((capacity,continuous),torch.float32),
+                BufferKey.DISCRETE_ACTION:empty((capacity,discrete),torch.long),
+                BufferKey.ACTION_MASK:empty((capacity,sum(BEES_DISCRETE_BRANCHES)),torch.float32),
+                BufferKey.MASKS:empty(capacity,torch.bool),
+                BufferKey.CONTINUOUS_LOG_PROBS:log_probs[:,:continuous],
+                BufferKey.DISCRETE_LOG_PROBS:log_probs[:,continuous:],
+            }
+            self.log_tensor = log_probs
+            self.weight_tensor = weights
+            self.tensors = tensors
+            self.counts = np.empty(capacity,dtype=np.int32)
+            self.weights = weights.numpy()
+            self.columns = {key:tensor.numpy() for key,tensor in tensors.items()}
 
     def write(self, records):
         import numpy as np
         from mlagents.trainers.buffer import BufferKey
         from bees_poca_compact_observations import complete_native_observation_cohorts
 
+        self._allocate()
         first = records[0][0]
         end = records[-1][0]+records[-1][1][0]
         for key,destination in self.columns.items():
@@ -5909,9 +6080,14 @@ class _PocaStagedActionStorage:
         np.add(self.counts[first:end],1.0,out=weights,dtype=np.float32)
         np.reciprocal(weights,out=weights)
         weights *= self.columns[BufferKey.MASKS][first:end]
-        # Publish only after every column is complete. Keep the exact
-        # original source for freshness holes and vendor fallback.
-        for offset,_,part in records:
+        # Publish only after every column is complete. The original
+        # action chunk now owns views of these same final columns, including
+        # for a partial admission or stock fallback. No duplicate focal
+        # action payload survives in the optimizer's retained records.
+        for offset,action,part in records:
+            stop = offset+action[0]
+            for key,destination in self.columns.items():
+                action[1][key] = destination[offset:stop]
             part["_bees_staged_actions"] = (self,offset)
 
 
@@ -6029,7 +6205,7 @@ def _poca_update_field_tensor(buffer, chunks, size, key, dtype):
 
 
 def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
-                                    prepared_loss_masks=None, observation_future=None):
+                                    prepared_loss_masks=None, lookahead=False):
     """Assemble the immutable observation/action cache, without critic targets."""
 
     import numpy as np
@@ -6065,7 +6241,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
     factorized_group_obs = bool(
         getattr(optimizer, "_bees_factorized_poca", False)
     )
-    lookahead = observation_future is not None
+    observation_future = None
     def observation_cache(prefinished=None):
         prepared = (None if factorized_group_obs or
                     tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)
@@ -6137,7 +6313,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
             if action_span is not None:
                 storage,rows = action_span
                 if key in storage.columns:
-                    return torch.from_numpy(storage.columns[key][rows])
+                    return storage.tensors[key][rows]
             return _poca_update_field_tensor(buffer,chunks,size,key,dtype)
 
         with learner_stage("ppo.cache.actions_and_masks"):
@@ -6151,7 +6327,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
             )
             action_masks = field_tensor(BufferKey.ACTION_MASK, torch.float32)
             loss_masks = (field_tensor(BufferKey.MASKS, torch.bool)
-                          if prepared_loss_masks is None else
+                          if prepared_loss_masks is None or action_span is not None else
                           _poca_cpu_tensor(prepared_loss_masks,torch.bool))
             log_keys = [key for key in (BufferKey.CONTINUOUS_LOG_PROBS,
                                          BufferKey.DISCRETE_LOG_PROBS) if key in buffer]
@@ -6159,7 +6335,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
                 return None
             if action_span is not None and len(log_keys)==2:
                 storage,rows = action_span
-                old_log_probs = torch.from_numpy(storage.log_probs[rows])
+                old_log_probs = storage.log_tensor[rows]
             elif (len(log_keys)==2 and chunks
                     and all(all(key in part[1] for key in log_keys) for part in chunks)
                     and all(array.ndim==2 for part in chunks for key in log_keys
@@ -6260,7 +6436,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
         movement_activity=movement_tensor, discrete_actions=discrete_actions,
         communication_activity=torch.from_numpy((groupmate_counts>0).astype(np.float32)),
     )
-    sample_weights = (torch.from_numpy(action_span[0].weights[action_span[1]])
+    sample_weights = (action_span[0].weight_tensor[action_span[1]]
                       if action_span is not None else torch.from_numpy(
                           1.0/np.maximum(np.asarray(groupmate_counts,dtype=np.float32)+1.0,1.0)
                       ) * loss_masks.to(action_masks.dtype))
@@ -6383,7 +6559,8 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
     # normalization weights remain on the host until the final critic pass.
     fixed = {key:cache[key] for key in (
         "continuous_actions","discrete_actions","action_masks","loss_masks",
-        "old_log_probs","dimension_mask","group_continuous","group_discrete")
+        "old_log_probs","dimension_mask","group_continuous","group_discrete",
+        "compact_group_actions")
         if key in cache}
     fixed_bytes = _poca_tensor_cache_nbytes(fixed)
     with torch.cuda.device(device):
@@ -6409,7 +6586,7 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device)
-                resident_fixed = _poca_move_cache_tensors(fixed,device)
+                resident_fixed = _poca_move_cache_tensors(fixed,device,non_blocking=True)
                 if (build_lookup and type(resident) is CompactObservationPool
                         and cache.get("_dual_focal_presence") is not None
                         and _poca_dual_options_compatible()):
@@ -6425,14 +6602,20 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
               flush=True)
 
 
-def _prepare_poca_static_lookahead(optimizer, source, observation_future,
+def _prepare_poca_static_lookahead(optimizer, source,
                                    preload_device=None, workspace=None, batch_size=0,
                                    active_update=None, build_lookup=False):
     """Assemble immutable numerical fields and overlap observation residency."""
+    import numpy as np
     started = time.perf_counter()
     try:
-        cache = _build_poca_static_tensor_cache(optimizer,source,
-                                                observation_future=observation_future)
+        # The same FIFO offsets govern critic access and final PPO
+        # admission. Construct once, before the builder detaches chunks.
+        offsets = np.cumsum([0,*[part["rows"] for part in
+                                 source._bees_observation_chunks.chunks]],dtype=np.int64)
+        cache = _build_poca_static_tensor_cache(optimizer,source,lookahead=True)
+        if cache is not None:
+            cache["_bees_prefix_offsets"] = offsets
         if active_update is not None and not active_update.done():
             _preload_poca_observation_pool(cache,preload_device,workspace,batch_size,
                                            build_lookup=build_lookup,active_update=active_update)
@@ -6443,14 +6626,6 @@ def _prepare_poca_static_lookahead(optimizer, source, observation_future,
     except (MemoryError, RuntimeError) as exc:
         print(f"[Bees PPO lookahead] compact preparation unavailable: {exc}",flush=True)
         return None
-    finally:
-        # Keep both preparation lanes accounted for until their work retires.
-        from concurrent.futures import CancelledError
-        if not observation_future.cancel():
-            try:
-                observation_future.result()
-            except (CancelledError, MemoryError, RuntimeError):
-                pass
 
 
 def _poca_select_observation_rows(pool, ids, device, *, non_blocking=False):
@@ -6612,7 +6787,7 @@ def _poca_promote_cache(cache,device,*,critic_spans=None):
     return promoted
 
 
-def _poca_move_cache_tensors(value, device):
+def _poca_move_cache_tensors(value, device, *, non_blocking=False):
     """Recursively move tensor storage, leaving numpy metadata on CPU."""
 
     from mlagents.torch_utils import torch
@@ -6620,22 +6795,17 @@ def _poca_move_cache_tensors(value, device):
     if isinstance(value, CompactObservationPool):
         return value.to(device)
     if isinstance(value, torch.Tensor):
-        return transfer_tensor(value, device)
+        return transfer_tensor(value, device, non_blocking=(
+            non_blocking and value.device.type=="cpu" and value.is_pinned()))
     if isinstance(value, dict):
-        return {
-            key: _poca_move_cache_tensors(child, device)
-            for key, child in value.items()
-        }
+        return {key:_poca_move_cache_tensors(child,device,non_blocking=non_blocking)
+                for key,child in value.items()}
     if isinstance(value, list):
-        return [
-            _poca_move_cache_tensors(child, device)
-            for child in value
-        ]
+        return [_poca_move_cache_tensors(child,device,non_blocking=non_blocking)
+                for child in value]
     if isinstance(value, tuple):
-        return tuple(
-            _poca_move_cache_tensors(child, device)
-            for child in value
-        )
+        return tuple(_poca_move_cache_tensors(child,device,non_blocking=non_blocking)
+                     for child in value)
     return value
 
 
@@ -6701,6 +6871,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # as bytes requiring admission or retain them after a CPU fallback.
     critic_spans = cache.pop("_critic_value_spans",None)
     preload = cache.pop("_preloaded_static_inputs",None)
+    cache.pop("_bees_critic_consumer_stream",None)
+    cache.pop("_bees_prefix_offsets",None)
     preloaded,preloaded_fixed,preloaded_fixed_bytes = (
         preload if preload is not None else (None,{},0))
     # Drop the tuple reference too, so rejected previews can free storage.
@@ -8456,17 +8628,9 @@ def _select_poca_update_tensor_cache(
     if compact_actions is not None and max_groupmates:
         lookup = compact_actions["lookup"]
         group_count = min(max_groupmates,len(lookup))
-        selected = lookup[:group_count].index_select(1,index_on(lookup.device))
-        flat = selected.reshape(-1).to(dtype=torch.long)
-        def gather(key):
-            table = compact_actions[key]
-            ids = flat.to(device=table.device)
-            result = table.index_select(0,ids).reshape(group_count,len(indices),-1)
-            if (non_blocking and result.device.type=="cpu" and device.type=="cuda"
-                    and not result.is_pinned()):
-                result = result.pin_memory()
-            return transfer_tensor(result,device,non_blocking=non_blocking)
-        continuous,discrete = gather("continuous"),gather("discrete")
+        continuous,discrete = _poca_select_compact_group_actions(
+            compact_actions,index_on(lookup.device),group_count,device,
+            non_blocking=non_blocking)
         group_actions = [AgentAction(c,[d[...,i] for i in range(d.shape[-1])])
                          for c,d in zip(continuous,discrete)]
         if dedup_plan is not None and not (cache["group_continuous"] or cache["group_discrete"]):
@@ -13469,92 +13633,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         steps = [step for step in (summary, save) if step > trainer.get_step]
         return min(steps) if steps else None
 
-    def _prepare_poca_value_input(trajectories, buffers, parts, limits, critic_only, share,
-                                  staging_budget=0):
-        import numpy as np
-        # No live model or device state is read on this worker.
-        counts = _poca_prepared_group_counts(parts, sum(part["rows"] for part in parts))
-        group_actions = (_poca_prepare_group_action_batch(buffers) if critic_only else None)
-        source = _poca_staged_value_source(parts,counts,limits)
-        # The prepared compact critic reads the same numerical source
-        # directly. No merged AgentBuffer is necessary when rewards and
-        # group actions have already been finalized by preparation.
-        merged = (None if critic_only and source is not None
-                  and group_actions is not None
-                  and all(getattr(buffer,"_bees_prepared_mc",None) is not None
-                          for buffer in buffers)
-                  else _merge_agent_buffers(buffers,critic_only=critic_only,
-                                            prepared_group_actions=group_actions))
-        plans = None
-        if source is not None:
-            from mlagents.torch_utils import torch
-            from bees_poca_device_exchange import secondary_row_count
-            from bees_poca_compact_observations import SegmentedCompactObservationPool
-            indices = np.arange(len(counts),dtype=np.int64)
-            primary = torch.device("cuda",0)
-            rows = secondary_row_count(counts,share)
-            full = dual = None
-            # The source and all row metadata are independent of placement.
-            # Prepare only the requested placement. If GPU admission later
-            # changes it, the forward path builds the necessary replacement
-            # from this same source rather than eagerly preparing both.
-            selections = ((indices[:-rows],primary),
-                          (indices[-rows:],torch.device("cuda",1))) if rows else ((indices,primary),)
-            built = []
-            for ids,device in selections:
-                snapshot = _poca_dual_plan_source(source,ids,device,
-                    group_action_arrays=group_actions if not share else None)
-                plan = _poca_dual_input_plan(snapshot)
-                # The direct compact forward would gather this same union
-                # into pinned storage on the learner thread. Do that single
-                # gather here instead; the forward consumes it unchanged.
-                # Avoid speculative copies for legacy/non-direct plans.
-                dedup = plan["dedup"]
-                # A borrowed GPU can reject placement at consumption time.
-                # Leave those plans metadata-only, and avoid an extra gather
-                # when an already contiguous pool can transfer directly.
-                if (not share and staging_budget > 0
-                        and isinstance(source["current_obs"][0],SegmentedCompactObservationPool)
-                        and plan["actor"] is not None
-                        and (not counts[ids].any() or
-                             (snapshot[10] and dedup is not None
-                              and dedup["packed_entity_plan"] is not None))):
-                    staging_budget -= _poca_stage_dual_plan_cpu(
-                        plan,snapshot,staging_budget)
-                built.append(plan)
-            if rows:
-                dual = tuple(built)
-            else:
-                full = built[0]
-            plans = {"full":full,"secondary_rows":rows,"dual":dual}
-        return {"merged": merged, "counts": counts, "limits": limits,
-                "source": source, "forward_plans": plans,
-                "moments": _poca_merge_focal_moments(parts,source=source),
-                "valid_rows": _poca_groupmate_valid_row_indices(counts),
-                "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
-                "group_actions":group_actions}
-
     def _poca_next_cache_lanes(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if not plan:
             return 0
-        lanes = int(not plan[2].done())+int(not plan[3].done())
+        # The one worker may use the bounded observation CPU lane.
+        lanes = 0 if plan[2].done() else 2
         if not lanes and plan[0] is None:
-            # Retired previews can own a complete compact update in their
-            # future results. Drop them once both readers have finished.
+            # Release the retired numerical batch once its worker finishes.
             trainer._bees_poca_next_cache = None
         return lanes
 
     def _retire_poca_next_cache(trainer, plan):
         """Release an unusable preview, retaining only outstanding lane ownership."""
-        _,_,prepared_future,union = plan
+        _,_,prepared_future = plan
         prepared_future.cancel()
-        # A running numerical worker may be waiting for the union.
-        if prepared_future.cancelled():
-            union.cancel()
         trainer._bees_poca_next_cache = (
-            (None,None,prepared_future,union)
-            if not prepared_future.done() or not union.done() else None
+            (None,None,prepared_future) if not prepared_future.done() else None
         )
 
     def _invalidate_poca_next_cache(trainer):
@@ -13641,7 +13736,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         executor = getattr(trainer,"_bees_poca_stage_executor",None)
         if executor is None:
             executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
-        union = executor.submit(_prepare_poca_observation_union,source._bees_observation_chunks)
         from bees_hub_live_metrics import secondary_learner_share
         # The existing lookahead worker uses the active update's admission
         # gate. Dedicated-device eager execution and retained graph replay
@@ -13651,14 +13745,157 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                           if active is not None and not active.done()
                           and not secondary_learner_share() else None)
         workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
-        future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union,
+        future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,
                                  preload_device,workspace,int(trainer.hyperparameters.batch_size),active,
                                  trainer.hyperparameters.num_epoch>1)
         # Retain the transfer ownership on the existing future. A stale
         # preview can be retired on the CPU, but its GPU allocation must
         # finish before a different optimizer starts measuring/capturing.
         future._bees_preload_gate = getattr(active,"_bees_preload_gate",None)
-        trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
+        trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
+
+    def _ready_poca_shared_cache(trainer):
+        from bees_hub_live_metrics import secondary_learner_share
+        plan = getattr(trainer,"_bees_poca_next_cache",None)
+        if (not plan or plan[0] is None or not plan[2].done()
+                or plan[2].cancelled() or secondary_learner_share()):
+            return None
+        cache = plan[2].result()
+        if cache is None or not cache.get("compact_observations_staged"):
+            return None
+        return plan,cache
+
+    def _shared_poca_value_input(trainer, trajectories, buffers):
+        """Consume the upcoming optimizer's exact prepared immutable rows."""
+        import numpy as np
+        from mlagents.torch_utils import torch
+        from bees_poca_compact_observations import CompactObservationPool
+
+        ready = _ready_poca_shared_cache(trainer)
+        if ready is None or not buffers:
+            return None
+        from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
+        body = trainer.optimizer.critic.network_body
+        if (type(body) is not MultiAgentNetworkBody
+                or not getattr(body.observation_encoder,"_bees",False)
+                or not hasattr(body,"_current_max_agents")
+                or len(getattr(body.observation_encoder,"processors",()))!=1
+                or set(trainer.optimizer.reward_signals)!={"extrinsic"}
+                or trainer.optimizer.reward_signals["extrinsic"].gamma!=1.0
+                or trainer.hyperparameters.lambd!=1.0):
+            return None
+        plan,cache = ready
+        if any(getattr(buffer,"_bees_prepared_mc",None) is None for buffer in buffers):
+            return None
+        parts = [getattr(buffer,"_bees_prepared_observations",None) for buffer in buffers]
+        actions = [getattr(buffer,"_bees_prepared_actions",None) for buffer in buffers]
+        if any(part is None for part in parts) or any(action is None for action in actions):
+            return None
+        target = trainer.update_buffer
+        before = target.num_experiences
+        position = 0
+        if before:
+            if not isinstance(target,_PocaPreparedUpdateBuffer) or target._stock is not None:
+                return None
+            chunks = target._bees_observation_chunks
+            if chunks is None or chunks.rows!=before:
+                return None
+            position = len(chunks.chunks)
+            if not position or position>len(plan[0]) or chunks.chunks[-1] is not plan[0][position-1]:
+                return None
+        end = position+len(parts)
+        if (end>len(plan[0])
+                or not all(a is b for a,b in zip(parts,plan[0][position:end]))
+                or not all(a is b for a,b in zip(actions,plan[1][position:end]))):
+            return None
+        size = sum(part["rows"] for part in parts)
+        offsets = cache["_bees_prefix_offsets"]
+        if (not size or before!=offsets[position] or before+size!=offsets[end]
+                or before+size>cache["size"]):
+            return None
+        bootstrap = _poca_observed_bootstrap_members(trajectories)
+        if bootstrap is None:
+            return None
+        limits = {key:max(part["limits"][key] for part in parts)
+                  for key in parts[0]["limits"]}
+        device = next(trainer.optimizer.critic.parameters()).device
+        preload = cache.get("_preloaded_static_inputs")
+        if (preload is not None and type(preload[0]) is CompactObservationPool
+                and preload[0].device==device
+                and preload[0]._device_offsets is not None
+                and preload[0]._device_positions is not None):
+            pool,fixed,_ = preload
+        else:
+            # The complete CPU union is equally authoritative. Gather only
+            # the current critic's selected compact rows, not a second union.
+            pool,fixed = cache["current_obs"][0],cache
+        group = cache["groupmate_obs"]
+        if (not isinstance(pool,CompactObservationPool)
+                or (pool.device.type!="cpu" and pool.device!=device)
+                or not isinstance(group,_PocaPackedGroupObs) or group.focal_ids is None
+                or cache.get("_dual_focal_presence") is None
+                or not all(entry is None or entry.presence is not None
+                           for field in group.fields for entry in field)):
+            return None
+        indices = np.arange(before,before+size,dtype=np.int64)
+        counts = cache["groupmate_counts"][before:before+size]
+        if not np.array_equal(counts,_poca_prepared_group_counts(parts,size)):
+            return None
+        maximum = int(counts.max(initial=0))
+        if maximum:
+            from mlagents.trainers.buffer import BufferKey
+            compact = fixed.get("compact_group_actions")
+            if compact is None:
+                if (len(fixed.get("group_continuous",()))<maximum
+                        or len(fixed.get("group_discrete",()))<maximum):
+                    return None
+                cursor = 0
+                for rows,_,grouped in actions:
+                    stop = cursor+rows
+                    for key in (BufferKey.GROUP_CONTINUOUS_ACTION,
+                                BufferKey.GROUP_DISCRETE_ACTION):
+                        group_action = grouped.get(key)
+                        if (not isinstance(group_action,_PocaIndexedGroupChunk)
+                                or not np.array_equal(group_action.lengths,counts[cursor:stop])):
+                            # Empty groups use an empty tuple in native chunks.
+                            if not (isinstance(group_action,tuple) and not group_action
+                                    and not counts[cursor:stop].any()):
+                                return None
+                    cursor = stop
+        # Narrow to exactly the cohort's existing structured slot limits.
+        # Every selected focal and group row keeps its original global ID.
+        def narrow(presence):
+            return {name:mask[:,:limits.get(name,mask.shape[1])]
+                    for name,mask in presence.items()}
+        fields = tuple(tuple(None if entry is None else _PocaPackedGroupPosition(
+            entry.lookup,pool,narrow(entry.presence)) for entry in field[:maximum])
+            for field in group.fields)
+        source = {
+            "current_obs":[pool],"groupmate_counts":cache["groupmate_counts"],
+            "_dual_focal_presence":narrow(cache["_dual_focal_presence"]),
+            "groupmate_obs":_PocaPackedGroupObs(fields,group.nbytes,
+                input_rows=group.input_rows,unique_rows=group.unique_rows,focal_ids=group.focal_ids),
+            "compact_group_actions":fixed.get("compact_group_actions"),
+        }
+        # A completed device preload is immutable; record its consumer
+        # before any later freshness rejection can release the backing.
+        stream = torch.cuda.current_stream(device)
+        if pool.device==device and cache.get("_bees_critic_consumer_stream")!=stream:
+            for tensor in (pool.values,pool._device_offsets,pool._device_positions,
+                           getattr(pool,"_resident_feature_lookup",None)):
+                if tensor is not None:
+                    tensor.record_stream(stream)
+            def record(tensor):
+                if tensor.device.type=="cuda":
+                    tensor.record_stream(stream)
+                return tensor
+            _poca_transform_selected_minibatch(fixed,record)
+            cache["_bees_critic_consumer_stream"] = stream
+        return {"merged":None,"counts":counts,"limits":limits,"source":source,
+                "forward_plans":None,"moments":None,
+                "valid_rows":_poca_groupmate_valid_row_indices(counts),
+                "bootstrap_members":bootstrap,"group_actions":None,
+                "shared_indices":indices,"shared_fixed":fixed}
 
     def _schedule_poca_value_input(trainer, step, boundary):
         """Prepare up to two closed FIFO critic cohorts on spare CPU lanes."""
@@ -13676,6 +13913,29 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             pending = trainer._bees_poca_value_input = deque()
         if not staged or len(pending)>=2:
             return
+        ready = _ready_poca_shared_cache(trainer)
+        if ready is not None:
+            plan,cache = ready
+            # Skip redundant critic preparation only while this exact
+            # next batch covers the remaining FIFO prefix. Once it ends,
+            # normal staging resumes without a separate mode flag.
+            target = trainer.update_buffer
+            before = target.num_experiences
+            chunks = getattr(target,"_bees_observation_chunks",None)
+            position = len(chunks.chunks) if chunks is not None else 0
+            offsets = cache["_bees_prefix_offsets"]
+            if (position<len(plan[0]) and before==offsets[position]
+                    and (not position or chunks.chunks[-1] is plan[0][position-1])):
+                # During a cohort flush, staged already starts after the
+                # cohort being admitted. Use the projected owner step,
+                # not the still-unmodified update buffer cursor.
+                from bisect import bisect_left
+                projected = before+max(0,step-trainer.get_step)
+                position = bisect_left(offsets,projected,lo=position)
+                if (position<len(plan[0]) and offsets[position]==projected
+                        and getattr(staged[0][1],"_bees_prepared_observations",None)
+                            is plan[0][position]):
+                    return
 
         # Existing plans are a prefix of the ready deque. Never schedule
         # past a bookkeeping boundary or an unsupported trajectory.
@@ -14185,9 +14445,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     # projected step before filling trajectory workers.
                     _stage_poca_trajectories(trainer,value_step=next_step,
                                              value_boundary=boundary)
+                shared_input = _shared_poca_value_input(trainer,trajectories,buffers)
+                if shared_input is not None and prepared_value_input is not None:
+                    # A critic plan may have finished before the complete
+                    # shared batch was ready. Its sufficient statistics
+                    # are still exact for this same admitted cohort.
+                    shared_input["moments"] = prepared_value_input["moments"]
                 _process_prepared_poca_trajectory_batch(
                     trainer, trajectories, buffers,
-                    prepared_value_input=prepared_value_input,
+                    prepared_value_input=(shared_input if shared_input is not None
+                                          else prepared_value_input),
                 )
             pending = []
             pending_experiences = 0
@@ -14302,7 +14569,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         trainer._bees_poca_next_cache = None
         if plan:
-            parts,actions,prepared_future,union = plan
+            parts,actions,prepared_future = plan
             observations = getattr(frozen_buffer,"_bees_observation_chunks",None)
             actual_actions = getattr(frozen_buffer,"_bees_action_chunks",None)
             if (parts is not None and isinstance(frozen_buffer,_PocaPreparedUpdateBuffer)
@@ -14313,8 +14580,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     and all(a is b for a,b in zip(parts,observations.chunks))
                     and all(a is b for a,b in zip(actions,actual_actions))):
                 frozen_buffer._bees_prepared_update_future = prepared_future
-                if not prepared_future.done() or not union.done():
-                    trainer._bees_poca_next_cache = (None,None,prepared_future,union)
+                if not prepared_future.done():
+                    trainer._bees_poca_next_cache = (None,None,prepared_future)
             else:
                 _retire_poca_next_cache(trainer,plan)
                 preload_gate = getattr(prepared_future,"_bees_preload_gate",None)
@@ -14323,9 +14590,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     # its gate. Join only a GPU transfer that actually
                     # started; ordinary stale CPU work stays asynchronous.
                     from concurrent.futures import wait
-                    wait((prepared_future,union))
+                    wait((prepared_future,))
                     trainer._bees_poca_next_cache = None
-                    prepared_future = union = plan = None
+                    prepared_future = plan = None
                 if parts is not None:
                     print("[Bees PPO lookahead] accepted prefix changed; using normal preparation",flush=True)
         trainer.update_buffer = AgentBuffer()

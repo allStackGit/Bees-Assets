@@ -1118,6 +1118,8 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         selected = slice(start,stop)
         result = type(self).__new__(type(self))
         result.pools = self.pools
+        if hasattr(self,"_native_block_sources"):
+            result._native_block_sources = self._native_block_sources
         result.width = self.width
         result.blocks = self.blocks
         result.source = self.source[selected]
@@ -1163,9 +1165,15 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         values = torch.empty((len(positions)+1,BLOCK),dtype=torch.float32,
                              device=target,pin_memory=pin and target.type=="cpu")
         values[-1].zero_()
-        from bees_native_observation_pack import compact_block_gatherer
-        native_gather = compact_block_gatherer(
-            self.pools,self.source,self.rows,ids,offsets)
+        from bees_native_observation_pack import compact_block_gatherer,compact_block_sources
+        # The shared critic/PPO source can span hundreds of physical upload
+        # tables. Their pointers are immutable, so never rebuild the entire
+        # physical source descriptor for each selected critic/minibatch.
+        if not hasattr(self,"_native_block_sources"):
+            self._native_block_sources = compact_block_sources(self.pools)
+        native_gather = (None if self._native_block_sources is None else
+                         compact_block_gatherer(self.pools,self.source,self.rows,ids,offsets,
+                                                sources=self._native_block_sources))
 
         def gather(first,last,destination_values):
             if native_gather is not None:
