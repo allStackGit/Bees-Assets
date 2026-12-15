@@ -17,7 +17,7 @@ from native_game_registration import register_playable
 from native_session_selection import _playable_run, freeze_playable_physics, copy_playable_asset
 from native_training_artifacts import (
     atomic_json, file_sha256, read_json_snapshot, sync_directory, publish_new_directory,
-    publish_verified_snapshot, read_bounded_snapshot,
+    publish_verified_snapshot, read_bounded_snapshot, session_lock,
 )
 from package_policy_manifest import verify_package
 
@@ -102,9 +102,7 @@ def resolve_deployment(root, pointer=None):
 
 
 def deployment_lock(root):
-    # Use the same crash-released OS lock for every pointer writer. Import
-    # lazily because the session controller also imports deployment helpers.
-    from train_policy_session import session_lock
+    # Deployment and training use the same crash-released writer lock.
     return session_lock(root)
 
 

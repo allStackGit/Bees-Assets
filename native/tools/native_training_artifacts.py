@@ -16,6 +16,32 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+@contextmanager
+def session_lock(root):
+    """Acquire the shared crash-released writer lock for a native directory."""
+    with (Path(root) / ".session.lock").open("a+b") as stream:
+        stream.seek(0)
+        if not stream.read(1):
+            stream.seek(0)
+            stream.write(b"1")
+            stream.flush()
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
 def load_unique_json(data):
     """Parse native artifact JSON without ambiguous or non-finite values."""
     def object_from_pairs(pairs):

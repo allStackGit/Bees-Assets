@@ -10,7 +10,7 @@ import argparse
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -35,6 +35,7 @@ if __name__ == "__main__":
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from native_windows_rollout_job import owned_process_signals, start_windows_owned_process
 from native_training_artifacts import (atomic_json, check_learner, file_sha256,
+                                       session_lock,
                                        publish_new_file, sync_directory,
                                        native_input_dependencies,
                                        learner_runtime_sha256,
@@ -544,33 +545,6 @@ class SessionRolloutBinary:
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-@contextmanager
-def session_lock(root):
-    # Native flock / locking are released automatically if the controller
-    # crashes. No stale PID files or second session authority are introduced.
-    with (root / ".session.lock").open("a+b") as stream:
-        stream.seek(0)
-        if not stream.read(1):
-            stream.seek(0)
-            stream.write(b"1")
-            stream.flush()
-        stream.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            yield
-        finally:
-            stream.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def scheduled_opponent_slot(self_play, round_number):
