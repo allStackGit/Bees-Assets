@@ -2035,12 +2035,26 @@ def launch_round(command, log_path, *, finish_optimizer=False):
         raise subprocess.CalledProcessError(code, command)
 
 
+def resident_learner_exit_code(process):
+    """Observe a Linux service without releasing its process-group ID."""
+    if sys.platform == "linux" and process.returncode is None:
+        status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if status is None:
+            return None
+        return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+    return process.poll()
+
+
 def stop_resident_learner_process(process, job=None):
-    """Reap the service and retire its owned Windows descendants."""
+    """Reap the service and retire its owned descendants."""
     try:
         if process.stdin is not None and not process.stdin.closed:
             process.stdin.close()
-        if process.poll() is None:
+        if sys.platform == "linux" and process.returncode is None:
+            deadline = time.monotonic() + 10
+            while resident_learner_exit_code(process) is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+        elif process.poll() is None:
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -2052,6 +2066,14 @@ def stop_resident_learner_process(process, job=None):
                         process.kill()
                         process.wait()
     finally:
+        if sys.platform == "linux" and process.returncode is None:
+            # The leader remains unreaped until the group is retired, so
+            # its ID cannot be reused by an unrelated process.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
         # Closing the Job Object also retires ranks if the launcher exited
         # first. The process handle alone cannot own those descendants.
         if job is not None:
@@ -2088,7 +2110,7 @@ def start_resident_learner_service(root, python, learner_gpus=1, torch_threads=N
         if os.name == "nt":
             process, job = start_windows_owned_process(command, **options)
         else:
-            process, job = subprocess.Popen(command, **options), None
+            process, job = subprocess.Popen(command, start_new_session=True, **options), None
     try:
         deadline = time.monotonic() + (30 if learner_gpus == 1 else 180)
         while time.monotonic() < deadline:
@@ -2103,7 +2125,7 @@ def start_resident_learner_service(root, python, learner_gpus=1, torch_threads=N
                         len(service["token"]) != 64):
                     raise ValueError("resident learner published an invalid local endpoint")
                 return process, ready_file, job
-            code = process.poll()
+            code = resident_learner_exit_code(process)
             if code is not None:
                 raise subprocess.CalledProcessError(code, command)
             time.sleep(0.05)
@@ -2820,7 +2842,7 @@ def main():
                 # as its original invocation from immutable evaluations.
                 # No extra collectors, learner update or work orders start.
                 break
-            if service_process is not None and service_process.poll() is not None:
+            if service_process is not None and resident_learner_exit_code(service_process) is not None:
                 # Only replace a confirmed exited service between rounds. The
                 # checkpoint is the authority for restoring its learner state.
                 stop_resident_learner_process(service_process, service_job)
