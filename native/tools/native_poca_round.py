@@ -525,6 +525,15 @@ class NativePocaRound:
 
         agent_id = trajectory.agent_id
         reward_signals = self.reward_signals
+        unsupported_signals = [
+            name for name, provider in reward_signals.items()
+            if not isinstance(provider, NativePocaExtrinsicRewardProvider)
+        ]
+        if unsupported_signals:
+            raise RuntimeError(
+                "native POCA cannot complete reward signals "
+                + ", ".join(repr(name) for name in unsupported_signals)
+            )
         for name, values in value_estimates.items():
             trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)].extend(values)
             trajectory_buffer[(RewardPrefix.BASELINES, name)].extend(
@@ -540,17 +549,9 @@ class NativePocaRound:
 
         for name, reward_signal in reward_signals.items():
             reward_field = trajectory_buffer[(RewardPrefix.REWARDS, name)]
-            if isinstance(reward_signal, NativePocaExtrinsicRewardProvider):
-                reward_total = reward_signal.evaluate_into(
-                    trajectory_buffer, reward_field,
-                )
-            else:
-                evaluated = (
-                    reward_signal.evaluate(trajectory_buffer)
-                    * reward_signal.strength
-                )
-                reward_field.extend(evaluated)
-                reward_total = np.sum(evaluated)
+            reward_total = reward_signal.evaluate_into(
+                trajectory_buffer, reward_field,
+            )
             self.collected_rewards[name][agent_id] += reward_total
 
         global_advantages = None
