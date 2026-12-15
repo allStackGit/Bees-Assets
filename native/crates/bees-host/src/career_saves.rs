@@ -73,11 +73,25 @@ pub(super) fn history(base: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
         for entry in fs::read_dir(base.join(RESTARTS))? {
             let entry = entry?;
             let Some(generation) = entry.file_name().to_str().and_then(number) else { continue; };
-            if generation <= active && entry.file_type()?.is_dir() {
+            if generation <= active {
+                if !entry.file_type()?.is_dir() {
+                    return Err(super::invalid("published native career is not a real directory"));
+                }
                 paths.push((generation, entry.path()));
             }
         }
         paths.sort_unstable_by_key(|(generation, _)| *generation);
+        // A published restart advances the pointer by exactly one. Missing
+        // generations would otherwise silently remove matches from career
+        // totals and archived fleet history.
+        for (expected, (generation, _)) in paths.iter().enumerate() {
+            if u64::from(*generation) != expected as u64 {
+                return Err(super::invalid("published native career history is incomplete"));
+            }
+        }
+        if paths.last().map(|(generation, _)| *generation) != Some(active) {
+            return Err(super::invalid("published native career history is incomplete"));
+        }
     }
     Ok(paths)
 }
@@ -163,6 +177,8 @@ pub(super) fn restart(base: &Path) -> io::Result<u32> {
     }
     let _restart = CampaignWriterLease::acquire(&restarts)?;
     let current = active_generation(base)?;
+    // Do not publish another generation over an incomplete archive.
+    history(base)?;
     let root = if current == 0 { base.to_owned() }
         else { restarts.join(generation_name(current)) };
     let _career = CampaignWriterLease::acquire(&root)?;
