@@ -3346,9 +3346,11 @@ class _LocalPublicationWriter:
 
 
 class _LocalPublicationReader:
-    def __init__(self,data):
+    def __init__(self,data,*,admission_only=False,verified=False):
         import numpy as np
         self.np = np
+        self.admission_only = admission_only
+        self.verified = verified
         self.dtypes = _local_publication_dtypes()[0]
         self.data = memoryview(data.metadata)
         self.pos = len(_LOCAL_NUMERIC_MAGIC)
@@ -3480,12 +3482,16 @@ class _LocalPublicationReader:
         code,width = self.u8(),self.u32()
         if code==1:
             offsets,positions,values = (self.array() for _ in range(3))
-            value = _BlockObservationTable(width,offsets,positions,values,self.metadata())
+            constructor = (_restore_verified_block_observation_table if self.verified
+                           else _BlockObservationTable)
+            value = constructor(width,offsets,positions,values,self.metadata())
         elif code==2 and not physical:
             parts = tuple(self.table(physical=True) for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
             value = _SegmentedObservationTable(width,parts,self.array(),self.array())
         elif code==3 and not physical:
-            value = _TypedObservationTable(width,self.array(),self.array(),self.array())
+            constructor = (_restore_verified_observation_table if self.verified
+                           else _TypedObservationTable)
+            value = constructor(width,self.array(),self.array(),self.array())
         else:
             raise ValueError("Invalid local observation table kind.")
         self.tables[index] = value
@@ -3505,11 +3511,14 @@ class _LocalPublicationReader:
     def row(self):
         if not self.flag():
             return None
-        return self.table().row(self.u32())
+        table,index = self.table(),self.u32()
+        if self.admission_only:
+            return _admit_typed_observation(table,index)
+        return table.row(index)
 
     def action_array(self):
         value = self.array()
-        if self.network and value is not None:
+        if self.network and not self.admission_only and value is not None:
             # A small action slice must not retain an entire remote
             # observation slab. Preserve deduplication of team tables.
             key = id(value)
@@ -3522,13 +3531,18 @@ class _LocalPublicationReader:
         code = self.u8()
         state = {"padding_value":self.scalar()}
         if code==1:
-            return _restore_learner_typed_action_field(field_type,state,self.action_array(),self.action_array())
+            restore = (_admit_typed_action_field if self.admission_only
+                       else _restore_learner_typed_action_field)
+            return restore(field_type,state,self.action_array(),self.action_array())
         if code==2:
             arrays = tuple(self.action_array() for _ in range(self.count(_MAX_SCATTER_EXTENTS)))
-            return _restore_learner_chunked_action_field(field_type,state,arrays)
+            restore = (_admit_chunked_action_field if self.admission_only
+                       else _restore_learner_chunked_action_field)
+            return restore(field_type,state,arrays)
         if code==3:
-            return _restore_local_indexed_group_action_field(
-                field_type,state,self.action_array(),self.action_array(),self.action_array())
+            restore = (_validate_indexed_group_action if self.admission_only
+                       else _restore_local_indexed_group_action_field)
+            return restore(field_type,state,self.action_array(),self.action_array(),self.action_array())
         if code==6 and not self.network and key in (keys[11],keys[12]):
             table,indices,lengths = self.action_table(),self.array(),self.array()
             expected = self.np.dtype(self.np.float32 if key==keys[11] else self.np.int64)
@@ -3539,8 +3553,13 @@ class _LocalPublicationReader:
             table,indices,lengths = self.table(),self.array(),self.array()
             if self.flag():
                 state["_bees_group_plan"] = self.array(),self.array()
-            return _restore_owned_compact_observation_field(field_type,state,table,indices,lengths)
+            if self.admission_only:
+                return _admit_typed_observation_field(field_type,state,table,indices,lengths)
+            return _restore_owned_compact_observation_field(
+                field_type,state,table,indices,lengths,verified=self.verified)
         if code==5 and key in (keys[1],*keys[11:]):
+            if self.admission_only:
+                return _AdmissionActionField(rows,())
             if key!=keys[1]:
                 # Empty teams have the same ragged numerical ABI as fleets.
                 # A stock empty list field mixed into an indexed action
@@ -3640,11 +3659,11 @@ def _encode_local_numeric_publication(payload,reductions,storage,*,network=False
         return fallback(str(error))
 
 
-def _decode_local_numeric_publication(data):
+def _decode_local_numeric_publication(data,*,admission_only=False,verified=False):
     from mlagents.trainers.buffer import AgentBuffer,AgentBufferField
     if len(data.metadata)>_LOCAL_MANIFEST_LIMIT:
         raise ValueError("Local numerical manifest exceeds its ABI.")
-    reader = _LocalPublicationReader(data)
+    reader = _LocalPublicationReader(data,admission_only=admission_only,verified=verified)
     try:
         payload = reader.mapping()
         if "trajectories" in payload:
@@ -3802,14 +3821,14 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
     # original serialized frame to the learner.
     import io
 
-    if admission_only and (own_buffers or not preserve_compact):
+    if admission_only and (own_buffers or verified_local or not preserve_compact):
         raise ValueError("Admission-only trajectory decoding cannot own learner buffers.")
 
     scatter = isinstance(data,LocalScatterFrame)
     if scatter and not borrow_local:
         raise ValueError("Scatter frames require direct learner ingress.")
     if (verified_local or borrow_local) and (
-            admission_only or own_buffers or not preserve_compact
+            own_buffers or not preserve_compact
             or (not scatter and memoryview(data).readonly)):
         raise ValueError("Local decoding requires an owned writable buffer.")
     # Borrowed admission storage has not been validated yet. Keep all
@@ -3872,7 +3891,11 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
 
     if scatter:
         if data.metadata.startswith(_LOCAL_NUMERIC_MAGIC):
-            return _decode_local_numeric_publication(data)
+            return _decode_local_numeric_publication(
+                data,admission_only=admission_only,verified=verified_local)
+        # Legacy scatter fields deliberately retain their existing borrowed
+        # action ownership; the verified numerical path needs no such copies.
+        verified_local = False
         external = iter(data.buffers)
         value = loads(data.metadata,buffers=external)
         if next(external,None) is not None:
@@ -3923,7 +3946,9 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False,
         metadata = view[table_end:data_start]
         if bytes(metadata[:len(_LOCAL_NUMERIC_MAGIC)]) != _LOCAL_NUMERIC_MAGIC:
             raise ValueError("Invalid numerical WAN manifest.")
-        return _decode_local_numeric_publication(_NumericalWireView(metadata,external))
+        return _decode_local_numeric_publication(
+            _NumericalWireView(metadata,external),
+            admission_only=admission_only,verified=verified_local)
     value = loads(view[table_end:data_start], buffers=external)
     if next(external, None) is not None:
         raise ValueError("Unused external buffers in WAN trajectory frame.")
