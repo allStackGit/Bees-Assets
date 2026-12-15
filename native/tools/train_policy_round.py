@@ -1392,21 +1392,34 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
             else:
                 with connection:
                     connection.settimeout(None)
-                    connection.sendall(json.dumps({
+                    request = json.dumps({
                         "argv": train_command[2:],
                         "token": service["token"],
                         "log_path": str(output / "optimizer.log")
                         if args.stage_diagnostics else None,
-                    }).encode("utf-8") + b"\n")
-                    with connection.makefile("rb") as response_stream:
-                        raw_response = response_stream.readline(1_048_577)
-                if not raw_response.endswith(b"\n") or len(raw_response) > 1_048_576:
-                    raise ValueError("resident learner returned an incomplete response")
-                response = json.loads(raw_response)
-                if response.get("returncode") != 0:
-                    raise subprocess.CalledProcessError(
-                        response.get("returncode", 1), train_command,
-                    )
+                    }).encode("utf-8") + b"\n"
+                    try:
+                        connection.sendall(request)
+                        with connection.makefile("rb") as response_stream:
+                            raw_response = response_stream.readline(1_048_577)
+                        if not raw_response.endswith(b"\n") or len(raw_response) > 1_048_576:
+                            raise ConnectionError("resident learner returned an incomplete response")
+                    except OSError:
+                        # A response can be lost after the learner commits.
+                        # Metrics are published last. The normal verification
+                        # below still checks their identities and both outputs.
+                        if not (learner_dir / "metrics.json").is_file():
+                            raise
+                        print(json.dumps({
+                            "kind": "native_resident_learner_response_lost",
+                            "recovery": "verify_committed_outputs",
+                        }), flush=True)
+                    else:
+                        response = json.loads(raw_response)
+                        if response.get("returncode") != 0:
+                            raise subprocess.CalledProcessError(
+                                response.get("returncode", 1), train_command,
+                            )
         else:
             run_stage(train_command, output / "optimizer.log" if args.stage_diagnostics else None)
     # A successful optimizer subprocess is not enough if source weights or
