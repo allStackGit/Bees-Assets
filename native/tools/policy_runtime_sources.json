@@ -6,6 +6,8 @@
     "native/tools/native_training_artifacts.py"
   ],
   "mlagents": [
+    "Training/bees_cgroup.py",
+    "Training/bees_cpu_budget.py",
     "Training/bees_native_actor.py",
     "Training/bees_native_policy_contract.py",
     "Training/bees_native_structure.py"
