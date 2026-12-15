@@ -7073,8 +7073,12 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
                     if (build_lookup and type(resident) is CompactObservationPool
                             and cache.get("_dual_focal_presence") is not None
                             and _poca_dual_options_compatible()):
-                        remaining,_ = torch.cuda.mem_get_info(device)
-                        resident.prepare_resident_feature_lookup(max(0,remaining-2*reserve))
+                        # The first admission snapshot already reserved
+                        # room for the entire next cache and two workspaces.
+                        # An optional lookup must fit in the remainder;
+                        # avoid a second blocking HIP memory query.
+                        lookup_room = max(0,free-pool.device_bytes-fixed_bytes-2*reserve)
+                        resident.prepare_resident_feature_lookup(lookup_room)
             stream.synchronize()
         except torch.cuda.OutOfMemoryError:
             if stream is not None:
