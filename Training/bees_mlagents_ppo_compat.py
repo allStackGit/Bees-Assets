@@ -7169,9 +7169,13 @@ def _prepare_poca_static_lookahead(optimizer, source,
         # The optimizer still joins the worker before taking GPU ownership.
         if cpu_ready is not None:
             cpu_ready.set_result(cache)
+        if active_update is not None and not active_update.done():
+            _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
+                                           build_lookup=build_lookup,active_update=active_update)
         if cache is not None:
-            # Reuse the immutable rows while the preceding optimizer runs,
-            # without delaying critic readers of the earlier CPU milestone.
+            # Keep the existing GPU preload and critic-ready milestones ahead
+            # of CPU-only advantage normalization. The full-update future
+            # still joins this immutable work before PPO admission.
             from mlagents.trainers.buffer import BufferKey
             chunks = source._bees_action_chunks
             if (chunks and sum(part[0] for part in chunks)==source.num_experiences
@@ -7180,9 +7184,6 @@ def _prepare_poca_static_lookahead(optimizer, source,
                     optimizer.policy,source,write_back=False,
                     groupmate_counts=cache["groupmate_counts"],
                     prepared_weights=cache["sample_weights"].numpy())
-        if active_update is not None and not active_update.done():
-            _preload_poca_observation_pool(optimizer,cache,preload_device,workspace,batch_size,
-                                           build_lookup=build_lookup,active_update=active_update)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
