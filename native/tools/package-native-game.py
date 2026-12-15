@@ -896,22 +896,35 @@ def write_launchers(output: Path, binary_name: str,
             launcher.chmod(0o755)
 
 
+def file_snapshot(metadata):
+    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
+
+
 def create_manifest(
     output: Path, *, include_training: bool = False, audio_paths: list[Path] | None = None,
     dedicated_server: bool = False, original_source: dict | None = None,
     steam_runtime: str | None = None, policy_runtime: bool = False,
-) -> None:
+) -> dict:
     files = []
+    digests = {}
     for path in sorted(output.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"native release contains a symbolic link: {path}")
         if not path.is_file() or path == output / "manifest.json":
             continue
+        before = file_snapshot(path.stat())
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
+        after = file_snapshot(path.stat())
+        if before != after:
+            raise ValueError(f"native release asset changed during inventory: {path}")
+        name = path.relative_to(output).as_posix()
+        digests[name] = digest.hexdigest(), after
         files.append({
-            "path": path.relative_to(output).as_posix(),
-            "bytes": path.stat().st_size,
+            "path": name,
+            "bytes": after[2],
             "sha256": digest.hexdigest(),
         })
     manifest = {
@@ -927,9 +940,12 @@ def create_manifest(
     if audio_paths is not None:
         manifest["presentation_version"] = 2
         manifest["presentation_audio"] = [path.as_posix() for path in audio_paths]
-    (output / "manifest.json").write_text(
+    receipt = output / "manifest.json"
+    receipt.write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
     )
+    digests["manifest.json"] = hashlib.sha256(receipt.read_bytes()).hexdigest(), file_snapshot(receipt.stat())
+    return digests
 
 
 def verify_presentation_assets(directory: Path, manifest: dict, inventory: dict) -> None:
@@ -1275,7 +1291,7 @@ def linux_release_executables(names):
             (name in binaries or name.endswith(".sh"))}
 
 
-def verify_native_package(directory: Path, *, _extracted_digests=None) -> dict:
+def verify_native_package(directory: Path, *, _file_digests=None) -> dict:
     """Verify every released byte and that game/model links are self-contained.
 
     This is a portable transfer-integrity check, not a cryptographic
@@ -1288,7 +1304,13 @@ def verify_native_package(directory: Path, *, _extracted_digests=None) -> dict:
     receipt = directory / "manifest.json"
     if not receipt.is_file() or receipt.is_symlink():
         raise ValueError("native release is missing its completion manifest")
-    manifest = json.loads(receipt.read_text(encoding="utf-8"))
+    manifest_bytes = receipt.read_bytes()
+    if _file_digests is not None:
+        digest, snapshot = _file_digests["manifest.json"]
+        if (hashlib.sha256(manifest_bytes).hexdigest() != digest or
+                file_snapshot(receipt.stat()) != snapshot):
+            raise ValueError("native release manifest changed during verification")
+    manifest = json.loads(manifest_bytes)
     if (not isinstance(manifest, dict) or
             manifest.get("format") != "bees-native-game-package" or
             manifest.get("version") not in (1, 2) or
@@ -1321,7 +1343,7 @@ def verify_native_package(directory: Path, *, _extracted_digests=None) -> dict:
             actual.add(file.relative_to(directory).as_posix())
     if actual != set(expected):
         raise ValueError("native release inventory does not match its files")
-    if _extracted_digests is not None and set(_extracted_digests) != actual | {"manifest.json"}:
+    if _file_digests is not None and set(_file_digests) != actual | {"manifest.json"}:
         raise ValueError("native archive extraction inventory changed")
     if any(f"native/tools/{name}" not in expected for name in RELEASE_TOOL_SOURCES):
         raise ValueError("native release lacks required verification tools")
@@ -1335,18 +1357,18 @@ def verify_native_package(directory: Path, *, _extracted_digests=None) -> dict:
         file = directory / name
         if file.stat().st_size != size:
             raise ValueError(f"native release asset length changed: {name}")
-        if _extracted_digests is None:
+        if _file_digests is None:
             sha = hashlib.sha256()
             with file.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     sha.update(block)
             actual_digest = sha.hexdigest()
         else:
-            # The private extraction already hashed the bytes as they were
-            # written. Check that the extracted file has not since changed.
-            actual_digest, snapshot = _extracted_digests[name]
+            # Private staging or extraction already hashed these bytes.
+            # Check that the file has not since changed.
+            actual_digest, snapshot = _file_digests[name]
             metadata = file.stat()
-            if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns) != snapshot:
+            if file_snapshot(metadata) != snapshot:
                 raise ValueError(f"native extracted asset changed: {name}")
         if actual_digest != digest:
             raise ValueError(f"native release asset hash changed: {name}")
@@ -1674,10 +1696,8 @@ def verify_native_archive(archive: Path) -> dict:
                 metadata = destination.stat()
                 if metadata.st_size != member.file_size:
                     raise ValueError(f"native archive entry length changed: {member.filename}")
-                extracted[member.filename] = (digest.hexdigest(), (
-                    metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
-                ))
-            return verify_native_package(root, _extracted_digests=extracted)
+                extracted[member.filename] = digest.hexdigest(), file_snapshot(metadata)
+            return verify_native_package(root, _file_digests=extracted)
 
 
 def main() -> None:
@@ -1848,7 +1868,7 @@ def main() -> None:
             shutil.copy2(ROOT / "native/tools" / name, clients / name)
         write_launchers(staging, binary.name,
                         server_name if server_binary is not None else None)
-        create_manifest(staging, include_training=args.include_training,
+        file_digests = create_manifest(staging, include_training=args.include_training,
                         audio_paths=[relative for _, relative in audio],
                         dedicated_server=server_binary is not None, original_source=original_source,
                         steam_runtime=steam_runtime[1] if steam_runtime is not None else None,
@@ -1856,7 +1876,7 @@ def main() -> None:
         # A release is only discoverable once all playable scenes, model
         # assets and optional learner/source dependencies have passed the
         # same complete inventory verifier used by a receiving computer.
-        receipt = verify_native_package(staging)
+        receipt = verify_native_package(staging, _file_digests=file_digests)
         if args.original_collection is not None:
             _, finished_source = original_release_collection(args.original_collection)
             if finished_source != original_source:
