@@ -1652,41 +1652,51 @@ def indexed_wire_observation_union(parts):
     base = int(identities.min()) if len(identities) else 0
     span = int(identities.max())-base+1 if len(identities) else 0
     dense = len(identities)>=65536 and span<=min(2*len(identities),2*1024**2)
+    native_result = None
     if dense:
-        identities -= base
-        inverse = identities
-        mapping = np.full(span,size,dtype=np.int64)
+        from bees_native_observation_pack import dense_wire_union
+        native_result = dense_wire_union(
+            identities,ends,np.asarray([parts[i]["rows"] for i in typed],dtype=np.int64),
+            focal_ends[typed],base,span,size)
+    if native_result is not None:
+        resolved,sources = native_result
     else:
-        _,first,inverse = np.unique(identities,return_index=True,return_inverse=True)
-        mapping = np.full(len(first),size,dtype=np.int64)
-    for j,i in enumerate(typed):
-        lo = int(ends[j])
-        count = parts[i]["rows"]
-        np.minimum.at(mapping,inverse[lo:lo+count],
-                      np.arange(focal_ends[i],focal_ends[i+1],dtype=np.int64))
-    if dense:
-        # Only group identities without a focal representative need extras.
-        # Their first occurrence fixes the exact original source order.
-        positions = np.flatnonzero(mapping[inverse]==size)
-        first = np.full(span,len(inverse),dtype=np.int64)
-        np.minimum.at(first,inverse[positions],positions)
-        sources = positions[first[inverse[positions]]==positions]
-        missing = inverse[sources]
-    else:
-        missing = np.flatnonzero(mapping==size)
-        missing = missing[np.argsort(first[missing])]
-        sources = first[missing]
-    mapping[missing] = size+np.arange(len(missing),dtype=np.int64)
+        if dense:
+            identities -= base
+            inverse = identities
+            mapping = np.full(span,size,dtype=np.int64)
+        else:
+            _,first,inverse = np.unique(identities,return_index=True,return_inverse=True)
+            mapping = np.full(len(first),size,dtype=np.int64)
+        for j,i in enumerate(typed):
+            lo = int(ends[j])
+            count = parts[i]["rows"]
+            np.minimum.at(mapping,inverse[lo:lo+count],
+                          np.arange(focal_ends[i],focal_ends[i+1],dtype=np.int64))
+        if dense:
+            # Only group identities without a focal representative need extras.
+            # Their first occurrence fixes the exact original source order.
+            positions = np.flatnonzero(mapping[inverse]==size)
+            first = np.full(span,len(inverse),dtype=np.int64)
+            np.minimum.at(first,inverse[positions],positions)
+            sources = positions[first[inverse[positions]]==positions]
+            missing = inverse[sources]
+        else:
+            missing = np.flatnonzero(mapping==size)
+            missing = missing[np.argsort(first[missing])]
+            sources = first[missing]
+        mapping[missing] = size+np.arange(len(missing),dtype=np.int64)
+        resolved = mapping[inverse]
     cuts = np.searchsorted(sources,ends)
     extras = []
     maps = {}
     for j,i in enumerate(typed):
         lo,hi = int(ends[j]),int(ends[j+1])
-        maps[i] = mapping[inverse[lo:hi]]
+        maps[i] = resolved[lo:hi]
         rows = sources[cuts[j]:cuts[j+1]]-lo
         if len(rows):
             extras.append((i,rows))
-    return maps,extras,size+len(missing)
+    return maps,extras,size+len(sources)
 
 
 class PreparedObservationChunks:
@@ -2056,11 +2066,13 @@ class PreparedObservationChunks:
         # any gathered feature matrix. Keep scattered extras serial.
         direct_copies = [work for work in copies if contiguous(work[1])]
         scattered_copies = [work for work in copies if not contiguous(work[1])]
-        from bees_runtime_capacity import cpu_and_memory
-        cpus,available = cpu_and_memory()
-        workers = min(4,cpus//4,len(direct_copies))
-        if (not segmented and workers>1 and values.nbytes>=64*1024**2
-                and available is not None and available>=256*1024**2):
+        workers = 1
+        available = None
+        if not segmented and values.nbytes>=64*1024**2 and len(direct_copies)>1:
+            from bees_runtime_capacity import cpu_and_memory
+            cpus,available = cpu_and_memory()
+            workers = min(4,cpus//4,len(direct_copies))
+        if workers>1 and available is not None and available>=256*1024**2:
             from bees_runtime_capacity import PocaExecutor
             # Interleave trajectory chunks to balance independent copies;
             # no worker writes the same row or packed-block range.
@@ -2086,16 +2098,18 @@ class PreparedObservationChunks:
 
         maximum = max(part["groups"].shape[1] for part in self.chunks)
         groups = np.full((self.rows,maximum),-1,dtype=np.int32)
-        start = 0
-        for i,part in enumerate(self.chunks):
-            local = part["groups"]
-            dest = groups[start:start+part["rows"],:local.shape[1]]
-            valid = local>=0
-            if i in wire_maps:
-                dest[valid] = wire_maps[i][local[valid]]
-            elif part["canonical"] is not None:
-                dest[valid] = remap[part["canonical"][local[valid]]]
-            start += part["rows"]
+        if maximum:
+            start = 0
+            for i,part in enumerate(self.chunks):
+                local = part["groups"]
+                if local.shape[1]:
+                    dest = groups[start:start+part["rows"],:local.shape[1]]
+                    valid = local>=0
+                    if i in wire_maps:
+                        dest[valid] = wire_maps[i][local[valid]]
+                    elif part["canonical"] is not None:
+                        dest[valid] = remap[part["canonical"][local[valid]]]
+                start += part["rows"]
         # The frozen buffer still owns references into each original pool.
         # Preserve an exact row map so it can use the combined pool too,
         # including its stock fallback and next-observation fields.
