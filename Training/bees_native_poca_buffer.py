@@ -112,6 +112,32 @@ class NativePocaField(list):
         super().append(value)
         self.padding_value = padding_value
 
+    def extend_extrinsic_rewards(
+        self, individual_rewards, groupmate_rewards, group_rewards, strength,
+    ):
+        """Append fused Bees extrinsic rewards without temporary reward arrays."""
+        import numpy as np
+
+        count = len(individual_rewards)
+        if groupmate_rewards is not None and len(groupmate_rewards) != count:
+            raise ValueError("native POCA groupmate rewards do not match trajectory length")
+        if group_rewards is not None and len(group_rewards) != count:
+            raise ValueError("native POCA group rewards do not match trajectory length")
+
+        total = 0.0
+        for index in range(count):
+            reward = np.float32(individual_rewards[index])
+            if groupmate_rewards is not None:
+                reward = np.float32(
+                    reward + np.float32(sum(groupmate_rewards[index]))
+                )
+            if group_rewards is not None:
+                reward = np.float32(reward + np.float32(group_rewards[index]))
+            reward = np.float32(reward * strength)
+            self.append(reward)
+            total += float(reward)
+        return total
+
     def set(self, values):
         self[:] = values
 

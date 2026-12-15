@@ -2367,6 +2367,10 @@ def _complete_poca_trajectory(
     )
     from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
     from bees_native_poca_optimizer import native_poca_lambda_return
+    from bees_native_poca_buffer import NativePocaBuffer
+    from bees_native_poca_optimizer import NativePocaExtrinsicRewardProvider
+
+    native_buffer = isinstance(agent_buffer_trajectory, NativePocaBuffer)
 
     agent_id = trajectory.agent_id
     reward_signals = getattr(trainer, "reward_signals", None)
@@ -2406,14 +2410,25 @@ def _complete_poca_trajectory(
     )
 
     for name, reward_signal in reward_signals.items():
-        evaluate_result = (
-            reward_signal.evaluate(agent_buffer_trajectory)
-            * reward_signal.strength
-        )
-        agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)].extend(
-            evaluate_result
-        )
-        trainer.collected_rewards[name][agent_id] += np.sum(evaluate_result)
+        rewards_field = agent_buffer_trajectory[
+            RewardSignalUtil.rewards_key(name)
+        ]
+        if (
+            native_buffer
+            and isinstance(reward_signal, NativePocaExtrinsicRewardProvider)
+        ):
+            reward_total = reward_signal.evaluate_into(
+                agent_buffer_trajectory,
+                rewards_field,
+            )
+        else:
+            evaluate_result = (
+                reward_signal.evaluate(agent_buffer_trajectory)
+                * reward_signal.strength
+            )
+            rewards_field.extend(evaluate_result)
+            reward_total = np.sum(evaluate_result)
+        trainer.collected_rewards[name][agent_id] += reward_total
 
     # Accumulate the reward-signal mean in one float32 row instead of stacking
     # one full trajectory-sized array per signal.
