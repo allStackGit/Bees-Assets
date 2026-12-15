@@ -5,7 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 from itertools import chain, pairwise
 import json
@@ -1979,68 +1979,23 @@ def _verified_capture_pair(files):
     return tuple(artifact for _, artifact, _, _ in files)
 
 
-def verified_training_inputs(inputs, pins, workers):
-    """Open bounded pairs; hash captures and journals as they are consumed."""
-    def confirm(capture, journal, digests, identities, before):
-        if identities() != before:
-            raise ValueError("native rollout changed during learner ingestion")
-        path = Path(capture.name)
-        for path, digest in ((path, digests[0]), (Path(journal.name), digests[1])):
-            if path in pins and digest.hexdigest() != pins[path]:
-                raise ValueError(f"native rollout artifact differs from its pin: {path}")
-
-    def open_pair(entry):
-        capture, journal, manifest = entry
-        stack = ExitStack()
-        try:
-            capture_stream = stack.enter_context(capture.open("rb"))
-            journal_stream = stack.enter_context(journal.open("rb"))
-            streams = (capture_stream, journal_stream)
-
+def verified_training_inputs(inputs, pins):
+    """Keep each pair open while its bytes are decoded and verified."""
+    for capture_path, journal_path, manifest in inputs:
+        with capture_path.open("rb") as capture, journal_path.open("rb") as journal:
             def identities():
                 return tuple((stat.st_dev, stat.st_ino, stat.st_size,
                               stat.st_mtime_ns, stat.st_ctime_ns)
-                             for stat in (os.fstat(stream.fileno()) for stream in streams))
+                             for stat in (os.fstat(stream.fileno()) for stream in (capture, journal)))
 
             before = identities()
             digests = (hashlib.sha256(), hashlib.sha256())
-            return stack, capture_stream, journal_stream, manifest, digests, identities, before
-        except BaseException:
-            stack.close()
-            raise
-
-    if workers == 1:
-        for entry in inputs:
-            stack, capture, journal, manifest, digests, identities, before = open_pair(entry)
-            with stack:
-                yield capture, journal, manifest, digests
-                confirm(capture, journal, digests, identities, before)
-        return
-
-    pending = deque()
-    entries = iter(inputs)
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bees-input-verify") as pool:
-        try:
-            for _ in range(workers):
-                entry = next(entries, None)
-                if entry is not None:
-                    pending.append(pool.submit(open_pair, entry))
-            while pending:
-                stack, capture, journal, manifest, digests, identities, before = pending.popleft().result()
-                with stack:
-                    entry = next(entries, None)
-                    if entry is not None:
-                        pending.append(pool.submit(open_pair, entry))
-                    yield capture, journal, manifest, digests
-                    confirm(capture, journal, digests, identities, before)
-        finally:
-            # A failed or interrupted ingestion must also close prefetched files.
-            for future in pending:
-                if not future.cancel():
-                    try:
-                        future.result()[0].close()
-                    except Exception:
-                        pass
+            yield capture, journal, manifest, digests
+            if identities() != before:
+                raise ValueError("native rollout changed during learner ingestion")
+            for path, digest in zip((capture_path, journal_path), digests):
+                if path in pins and digest.hexdigest() != pins[path]:
+                    raise ValueError(f"native rollout artifact differs from its pin: {path}")
 
 
 def synchronized_native_model_digest(modules, torch):
@@ -2513,7 +2468,7 @@ def main(argv=None):
             trajectory_ingest_cpu_seconds = 0.0
             consumed_input_digests = []
             for capture, journal, path, digests in verified_training_inputs(
-                inputs, input_pins, 4 if learner_workers == 1 else 1,
+                inputs, input_pins,
             ):
                 manifest, manifest_sha = manifests[path]
                 source = completed_rollouts(
