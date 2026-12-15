@@ -291,6 +291,15 @@ def complete_generations(root, recipe, completed, *, final=False):
         str(root.resolve()).encode("utf-8")).hexdigest()[:24]
     with session_lock(lock):
         checked_plan = False
+        # Existing release receipts are immutable under this session lock.
+        # Read their registry rows together instead of opening one SQLite
+        # connection per historical generation on every round.
+        existing = {
+            index: document(directory / "continual-release.json")
+            for index, (directory, _) in enumerate(completed, 1)
+            if (directory / "continual-release.json").exists()
+        }
+        registered_models = store.get_models(result["model_id"] for result in existing.values())
         for index, (directory, row) in enumerate(completed, 1):
             step += row["learner_metrics"]["optimizer_input_steps"]
             receipt_path = directory / "continual-release.json"
@@ -299,11 +308,17 @@ def complete_generations(root, recipe, completed, *, final=False):
                 continue
             checkpoint_sha = row["next_checkpoint_sha256"]
             if receipt_path.exists():
-                result = document(receipt_path)
+                result = existing.get(index)
+                if result is None:
+                    # A receipt created outside this lock still receives the
+                    # full registry verification.
+                    result = document(receipt_path)
                 if (result["round"] != index or result["checkpoint_sha256"] != checkpoint_sha or
                         result["parent_model_id"] != parent or result["training_step"] != step):
                     raise ValueError("completed native release disagrees with checkpoint lineage")
-                registered = store.get_model(result["model_id"])
+                registered = registered_models.get(result["model_id"])
+                if registered is None:
+                    registered = store.get_model(result["model_id"])
                 if registered["artifact_sha256"] != checkpoint_sha:
                     raise ValueError("released checkpoint differs from the registry")
                 if ("evaluation_summary" in result and

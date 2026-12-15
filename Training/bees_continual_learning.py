@@ -594,6 +594,27 @@ class ContinualLearningStore:
         with self._connect() as db:
             return self._row_dict(self._model_row(db, model_id))
 
+    def get_models(self, model_ids) -> Dict[str, Dict[str, Any]]:
+        """Read a set of registered models using one connection."""
+        ids = tuple(dict.fromkeys(model_ids))
+        if not ids:
+            return {}
+        self._require_initialized()
+        result = {}
+        with self._connect() as db:
+            # Stay below SQLite's variable limit on older Windows builds.
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                for row in db.execute(
+                    f"SELECT * FROM models WHERE model_id IN ({placeholders})", batch,
+                ):
+                    result[row["model_id"]] = self._row_dict(row)
+        for model_id in ids:
+            if model_id not in result:
+                raise ContinualLearningError(f"Unknown model_id: {model_id}")
+        return result
+
     def list_models(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
         self._require_initialized()
         if status is not None and status not in MODEL_STATUSES:
