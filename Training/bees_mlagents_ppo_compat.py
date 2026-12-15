@@ -3770,7 +3770,7 @@ class _PocaCpuMinibatchPreparer:
                 pin_unique=True,
             )
             if self.shared_focal_rows is not None
-            else _poca_build_observation_dedup_plan(observation_source)
+            else _poca_build_observation_dedup_plan(observation_source, pin_unique=True)
         )
         dedup_seconds = time.perf_counter() - dedup_started
         packing_started = time.perf_counter()

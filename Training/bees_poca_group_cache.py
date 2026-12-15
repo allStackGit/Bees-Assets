@@ -994,7 +994,7 @@ def _poca_select_group_prepare_source(source, indices, *, pin_current=False):
     }
 
 
-def _poca_build_observation_dedup_plan(cached):
+def _poca_build_observation_dedup_plan(cached, *, pin_unique=False):
     """Find bit-identical current/group observations off the CUDA critical path.
 
     Episode ship identity + progress + faction form a cheap candidate key. Full
@@ -1002,6 +1002,7 @@ def _poca_build_observation_dedup_plan(cached):
     hash/key collisions cannot change the network's numerical semantics.
     """
 
+    import hashlib
     import numpy as np
     import torch
     from bees_native_structure import (
@@ -1044,13 +1045,28 @@ def _poca_build_observation_dedup_plan(cached):
             int(bits[EPISODE_PROGRESS_INDEX]),
             int(bits[FACTION_INDEX]),
         )
-        for unique_index in candidates.get(key, ()):
+        matches = candidates.setdefault(key, [])
+        if isinstance(matches, list) and len(matches) >= 8:
+            # Dense header buckets can otherwise compare every full row
+            # against every earlier row. Hash candidates only when needed;
+            # byte equality still decides whether rows are shared.
+            hashed = {}
+            for candidate in matches:
+                digest = hashlib.blake2b(
+                    np.ascontiguousarray(unique_bits[candidate]), digest_size=16,
+                ).digest()
+                hashed.setdefault(digest, []).append(candidate)
+            candidates[key] = matches = hashed
+        if isinstance(matches, dict):
+            digest = hashlib.blake2b(np.ascontiguousarray(bits), digest_size=16).digest()
+            matches = matches.setdefault(digest, [])
+        for unique_index in matches:
             if np.array_equal(bits, unique_bits[unique_index]):
                 return unique_index
         unique_index = len(unique_rows)
         unique_rows.append(row)
         unique_bits.append(bits)
-        candidates.setdefault(key, []).append(unique_index)
+        matches.append(unique_index)
         return unique_index
 
     current_inverse = np.empty((current_rows.shape[0],), dtype=np.int64)
@@ -1142,10 +1158,18 @@ def _poca_build_observation_dedup_plan(cached):
     if saved_rows < POCA_DEDUP_MIN_SAVED_ROWS:
         return None
 
+    if pin_unique:
+        unique = torch.empty(
+            (unique_count, *current_rows.shape[1:]), dtype=torch.float32,
+            device="cpu", pin_memory=True,
+        )
+        destination = unique.numpy()
+        for index, row in enumerate(unique_rows):
+            destination[index] = row
+    else:
+        unique = torch.from_numpy(np.stack(unique_rows, axis=0))
     return {
-        "unique_obs": [
-            torch.from_numpy(np.stack(unique_rows, axis=0))
-        ],
+        "unique_obs": [unique],
         "current_inverse": torch.from_numpy(current_inverse),
         "group_inverse": group_inverse,
         "input_rows": int(input_rows),
