@@ -9,7 +9,7 @@ import time
 import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import (
     native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices,
-    _poca_communication_activity,
+    _poca_communication_activity, _POCA_ASYNC_UPDATE_STATE,
 )
 from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
 from bees_poca_group_cache import _PocaPackedGroupObs
@@ -144,7 +144,7 @@ def native_poca_update_policy(self):
     import numpy as np
     from collections import defaultdict
 
-    async_buffer = getattr(compat._POCA_ASYNC_UPDATE_STATE, "buffer", None)
+    async_buffer = getattr(_POCA_ASYNC_UPDATE_STATE, "buffer", None)
     update_buffer = self.update_buffer if async_buffer is None else async_buffer
     buffer_length = update_buffer.num_experiences
     if async_buffer is None:

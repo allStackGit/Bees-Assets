@@ -38,6 +38,7 @@ from bees_poca_runtime_state import (
     POCA_CACHE_MIN_RAM_RESERVE_BYTES, _poca_available_ram_bytes,
     _poca_groupmate_valid_row_indices, _poca_communication_activity,
     _poca_record_timing, _poca_expand_dedup_encoding,
+    _POCA_ASYNC_UPDATE_STATE, run_native_poca_async_update,
 )
 from bees_learner_stall_diagnostics import learner_stage
 from bees_native_policy_contract import (
@@ -185,7 +186,6 @@ _ORIGINAL_PPO_CREATE_OPTIMIZER = None
 _ORIGINAL_PPO_PROCESS_TRAJECTORY = None
 _BC_MASK_STATE = threading.local()
 _POCA_UPDATE_CACHE_STATE = threading.local()
-_POCA_ASYNC_UPDATE_STATE = threading.local()
 _POCA_UPDATE_BUSY_LOCK = threading.Lock()
 _POCA_PROFILE_LOCK = threading.Lock()
 _POCA_PROFILE_CLAIMED = False
@@ -5048,26 +5048,6 @@ def install_inactive_continuous_action_masking(
         )
 
 
-    def _run_poca_async_update(trainer, frozen_buffer):
-        # ML-Agents configures a process-wide preferred device, but PyTorch's temporary
-        # default-device TorchFunctionMode must be entered on the thread that creates
-        # implicit tensors. Do not call torch.set_default_device() here: in PyTorch
-        # 2.1.x that function owns one global DeviceContext and attempts to exit the
-        # trainer thread's context from this worker thread.
-        from bees_native_policy_contract import default_device
-        import torch
-
-        device = default_device()
-        _POCA_ASYNC_UPDATE_STATE.buffer = frozen_buffer
-        try:
-            if getattr(device, "type", None) == "cuda":
-                with torch.cuda.device(device), torch.device(device):
-                    return trainer._update_policy()
-            with torch.device(device):
-                return trainer._update_policy()
-        finally:
-            _POCA_ASYNC_UPDATE_STATE.buffer = None
-
     def _abort_stuck_poca_update(future, started_at):
         if future.done():
             return
@@ -5360,7 +5340,7 @@ def install_inactive_continuous_action_masking(
         # the async optimizer owns the model, so clearing here preserves that boundary.
         trainer.cumulative_returns_since_policy_update.clear()
         future = trainer._bees_poca_update_executor.submit(
-            _run_poca_async_update,
+            run_native_poca_async_update,
             trainer,
             frozen_buffer,
         )

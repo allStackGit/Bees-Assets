@@ -4,12 +4,41 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 from bees_learner_stall_diagnostics import learner_stage
 
 POCA_ENCODER_CHUNK_ROWS = 2048
 _POCA_TIMING_STATE = threading.local()
 _POCA_GROUP_BATCH_STATE = threading.local()
+_POCA_ASYNC_UPDATE_STATE = threading.local()
+
+
+@contextmanager
+def native_poca_update_buffer(buffer):
+    """Bind the frozen rollout to this learner thread for one update."""
+    previous = getattr(_POCA_ASYNC_UPDATE_STATE, "buffer", None)
+    _POCA_ASYNC_UPDATE_STATE.buffer = buffer
+    try:
+        yield
+    finally:
+        _POCA_ASYNC_UPDATE_STATE.buffer = previous
+
+
+def run_native_poca_async_update(trainer, frozen_buffer):
+    """Run an update with the policy device and frozen rollout on this thread."""
+    import torch
+    from bees_native_policy_contract import default_device
+
+    device = default_device()
+    # The device context is thread-local. Setting the global default device
+    # here can exit a context owned by the trainer thread on PyTorch 2.1.
+    with native_poca_update_buffer(frozen_buffer):
+        if getattr(device, "type", None) == "cuda":
+            with torch.cuda.device(device), torch.device(device):
+                return trainer._update_policy()
+        with torch.device(device):
+            return trainer._update_policy()
 
 
 def _poca_record_timing(label, seconds):
