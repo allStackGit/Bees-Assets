@@ -3,6 +3,7 @@
 from bees_native_policy_contract import BEES_OBSERVATION_SIZE
 from bees_poca_runtime_state import (
     _poca_available_ram_bytes, _poca_cpu_tensor, _poca_rank_ram_headroom_bytes,
+    poca_empty_host_tensor, poca_pin_host_tensor,
 )
 
 POCA_PACKED_GROUP_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024
@@ -476,11 +477,9 @@ class _PocaPreparedGroupPosition:
             import torch
 
             indices = torch.as_tensor(self.source_ids, dtype=torch.long)
-            values = torch.empty(
+            values = poca_empty_host_tensor(
                 (len(indices), *self.source_values.shape[1:]),
-                dtype=self.source_values.dtype,
-                device="cpu",
-                pin_memory=True,
+                self.source_values.dtype, pin_memory=True,
             )
             torch.index_select(self.source_values, 0, indices, out=values)
             self._values = values
@@ -607,7 +606,7 @@ def _select_poca_ragged_group_obs(
                         and device.type == "cuda"
                         and not compact_tensor.is_pinned()
                     ):
-                        compact_tensor = compact_tensor.pin_memory()
+                        compact_tensor = poca_pin_host_tensor(compact_tensor)
                     compact_tensor = compact_tensor.to(
                         device=device,
                         non_blocking=non_blocking,
@@ -644,7 +643,7 @@ def _select_poca_ragged_group_obs(
                     and device.type == "cuda"
                     and not compact_tensor.is_pinned()
                 ):
-                    compact_tensor = compact_tensor.pin_memory()
+                    compact_tensor = poca_pin_host_tensor(compact_tensor)
                 compact_tensor = compact_tensor.to(
                     device=device,
                     non_blocking=non_blocking,
@@ -741,11 +740,9 @@ def _poca_prepare_compact_group_obs(
                     values = None
                 else:
                     selected_indices = torch.as_tensor(selected_ids, dtype=torch.long)
-                    values = torch.empty(
+                    values = poca_empty_host_tensor(
                         (len(selected_ids), *source_values.shape[1:]),
-                        dtype=source_values.dtype,
-                        device=torch.device("cpu"),
-                        pin_memory=True,
+                        source_values.dtype, pin_memory=True,
                     )
                     torch.index_select(
                         source_values, 0, selected_indices, out=values,
@@ -967,9 +964,8 @@ def _poca_select_group_prepare_source(source, indices, *, pin_current=False):
             # The CPU preparer subsequently transfers these same focal rows
             # to CUDA. Gather into pinned memory once, retaining its NumPy
             # view for deduplication and packing without another full copy.
-            result = torch.empty(
-                (len(indices), *tensor.shape[1:]), dtype=tensor.dtype,
-                device="cpu", pin_memory=True,
+            result = poca_empty_host_tensor(
+                (len(indices), *tensor.shape[1:]), tensor.dtype, pin_memory=True,
             )
             torch.index_select(tensor, 0, index_tensor, out=result)
             return result
@@ -1156,9 +1152,8 @@ def _poca_build_observation_dedup_plan(cached, *, pin_unique=False):
         return None
 
     if pin_unique:
-        unique = torch.empty(
-            (unique_count, *current_rows.shape[1:]), dtype=torch.float32,
-            device="cpu", pin_memory=True,
+        unique = poca_empty_host_tensor(
+            (unique_count, *current_rows.shape[1:]), torch.float32, pin_memory=True,
         )
         destination = unique.numpy()
         for index, row in enumerate(unique_rows):
@@ -1277,9 +1272,8 @@ def _poca_shared_focal_dedup_plan(
     unique_indices = torch.tensor(unique_rows, dtype=torch.long)
     focal = cache["current_obs"][0]
     if pin_unique and not include_focal_indices and focal.device.type == "cpu":
-        unique = torch.empty(
-            (len(unique_indices), *focal.shape[1:]), dtype=focal.dtype,
-            device="cpu", pin_memory=True,
+        unique = poca_empty_host_tensor(
+            (len(unique_indices), *focal.shape[1:]), focal.dtype, pin_memory=True,
         )
         torch.index_select(focal, 0, unique_indices, out=unique)
     else:

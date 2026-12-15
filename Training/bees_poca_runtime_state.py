@@ -72,6 +72,33 @@ def poca_learner_optimization_options() -> PocaLearnerOptimizationOptions:
 
 
 POCA_ENCODER_CHUNK_ROWS = 2048
+
+
+def poca_empty_host_tensor(shape, dtype, *, pin_memory=False):
+    """Allocate host staging, falling back to pageable memory if pinning fails."""
+    import torch
+
+    if pin_memory:
+        try:
+            return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        except (RuntimeError, MemoryError):
+            # CUDA accepts pageable sources for transfers as well. The caller
+            # still owns the source until its copy event has completed.
+            import warnings
+            warnings.warn("Pinned host allocation failed; using pageable memory", RuntimeWarning)
+    return torch.empty(shape, dtype=dtype, device="cpu")
+
+
+def poca_pin_host_tensor(tensor):
+    """Pin an existing host tensor when the platform has room."""
+    try:
+        return tensor.pin_memory()
+    except (RuntimeError, MemoryError):
+        import warnings
+        warnings.warn("Pinned host allocation failed; using pageable memory", RuntimeWarning)
+        return tensor
+
+
 _POCA_TIMING_STATE = threading.local()
 _POCA_GROUP_BATCH_STATE = threading.local()
 _POCA_UPDATE_CACHE_STATE = threading.local()

@@ -19,7 +19,8 @@ from bees_poca_tensor_cache import (
 )
 from bees_poca_runtime_state import (
     _POCA_TIMING_STATE, _poca_record_timing, poca_learner_optimization_options,
-    _poca_available_ram_bytes, _poca_rank_ram_headroom_bytes,
+    _poca_available_ram_bytes, _poca_rank_ram_headroom_bytes, poca_empty_host_tensor,
+    poca_pin_host_tensor,
 )
 
 def _poca_tensor_cache_nbytes(value) -> int:
@@ -98,7 +99,7 @@ def _poca_pack_small_minibatch_tensors(tensors, indices, device, staging, *, non
         total = sum(sizes)
         packed = (
             staging.allocate((total,), dtype) if staging is not None
-            else torch.empty(total, dtype=dtype, device="cpu", pin_memory=True)
+            else poca_empty_host_tensor((total,), dtype, pin_memory=True)
         )
         offset = 0
         for field, shape, size in zip(fields, shapes, sizes):
@@ -168,8 +169,8 @@ def _select_poca_update_tensor_cache(
             shape = (len(indices), *tensor.shape[1:])
             selected = (
                 pinned_staging.allocate(shape, tensor.dtype)
-                if pinned_staging is not None else torch.empty(
-                    shape, dtype=tensor.dtype, device="cpu", pin_memory=True,
+                if pinned_staging is not None else poca_empty_host_tensor(
+                    shape, tensor.dtype, pin_memory=True,
                 )
             )
             torch.index_select(tensor, 0, local_index, out=selected)
@@ -185,7 +186,7 @@ def _select_poca_update_tensor_cache(
             and device.type == "cuda"
             and not selected.is_pinned()
         ):
-            selected = selected.pin_memory()
+            selected = poca_pin_host_tensor(selected)
         return selected.to(device=device, non_blocking=non_blocking)
 
     selected_groupmate_counts = cache["groupmate_counts"][indices]
@@ -392,7 +393,7 @@ def _poca_pin_selected_minibatch(cached):
 
     def pin(tensor):
         if tensor.device.type == "cpu" and not tensor.is_pinned():
-            return tensor.pin_memory()
+            return poca_pin_host_tensor(tensor)
         return tensor
 
     if isinstance(cached, dict) and _poca_group_obs_uses_dedup(
@@ -443,7 +444,7 @@ class _PocaPinnedStaging:
             self.buffers.append(None)
         buffer = self.buffers[index]
         if buffer is None or buffer.shape != shape or buffer.dtype != dtype:
-            buffer = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            buffer = poca_empty_host_tensor(shape, dtype, pin_memory=True)
             self.buffers[index] = buffer
         return buffer
 
