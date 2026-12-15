@@ -242,6 +242,7 @@ class _LearnerStallSampler:
             buckets = {
                 "learner": 0.0,
                 "wan_http": 0.0,
+                "wan_ingress": 0.0,
                 "ppo_prepare": 0.0,
                 "python_other": 0.0,
                 "native_other": 0.0,
@@ -260,7 +261,10 @@ class _LearnerStallSampler:
                     bucket = "learner"
                 elif "process_request_thread" in info[0]:
                     bucket = "wan_http"
-                elif info[0].startswith("bees-poca-cpu-prepare"):
+                elif info[0].startswith(("bees-local-upload", "bees-wan-learner-receive",
+                                          "bees-poca-ingress")):
+                    bucket = "wan_ingress"
+                elif info[0].startswith(("bees-poca-cpu", "bees-poca-stage")):
                     bucket = "ppo_prepare"
                 else:
                     bucket = "python_other"
