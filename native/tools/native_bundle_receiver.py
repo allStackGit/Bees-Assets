@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 from native_training_artifacts import sync_directory, publish_new_file
 from transfer_policy_bundle import import_bundle_archive, completed_uploaded_bundle, BUNDLE_NAME
+from native_distributed_collection import verify_bundle
 
 CHUNK = 1024 * 1024
 MAX_ARCHIVE_BYTES = 8 * 1024 ** 3
@@ -788,10 +789,22 @@ class BundleReceiver:
             if len(jobs) != 1:
                 raise LookupError("collector has no active issued work order")
             job = jobs[0]
+            delivery = self.verified_deliveries.get(collector_id)
         # Verification can stream multiple large capture files. Keep other
         # collectors moving while it runs, then ensure the order is still
         # active before acknowledging it.
-        receipt = completed_uploaded_bundle(self.inbox, job, orders)
+        if delivery is None:
+            # A restarted receiver has no in-memory proof of the import.
+            receipt = completed_uploaded_bundle(self.inbox, job, orders)
+        else:
+            # The live importer already hashed each artifact while publishing.
+            # Revalidate the small receipt against the issued order, avoiding
+            # another full read of every capture for a lost HTTP response.
+            # The learner still verifies the capture bytes at ingestion.
+            verified = verify_bundle(Path(delivery["receipt"]), job, orders)
+            if verified["sha256"] != delivery["bundle_sha256"]:
+                raise ValueError("collector receipt changed after verified upload")
+            receipt = dict(delivery)
         with self.lock:
             if self.active_orders is not orders:
                 raise LookupError("collector work order changed during verification")
@@ -820,18 +833,23 @@ class BundleReceiver:
             self.idle.notify_all()
         self.delivery_event.set()
 
-    def record_verified_delivery(self, orders, collector_id, receipt_sha256):
+    def record_verified_delivery(self, orders, collector_id, imported, digest, total):
         with self.lock:
             if self.active_orders is not orders or collector_id not in self.inflight:
                 raise LookupError("collector work order changed during import")
-            self.verified_deliveries[collector_id] = receipt_sha256
+            self.verified_deliveries[collector_id] = {
+                "kind": "native_bundle_received", "collector_id": collector_id,
+                "archive_sha256": digest, "archive_bytes": total,
+                "bundle_sha256": imported["receipt_sha256"], "receipt": imported["bundle"],
+            }
         self.delivery_event.set()
 
     def verified_delivery_digest(self, orders, collector_id):
         with self.lock:
             if self.active_orders is not orders:
                 return None
-            return self.verified_deliveries.get(collector_id)
+            delivery = self.verified_deliveries.get(collector_id)
+            return None if delivery is None else delivery["bundle_sha256"]
 
     def _issued_stage_path(self, collector_id, digest, total):
         # The issued order already binds a job-specific collection digest.
@@ -1179,7 +1197,7 @@ def _receiver_handler(owner):
                     except OSError:
                         self.close_connection = True
                     return
-                owner.record_verified_delivery(orders, collector_id, imported["receipt_sha256"])
+                owner.record_verified_delivery(orders, collector_id, imported, digest, total)
                 result = {
                     # Import verified the receipt and hashed every artifact
                     # while writing the private staging directory. The
