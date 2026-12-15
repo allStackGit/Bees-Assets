@@ -4118,15 +4118,19 @@ def _poca_prepare_compact_group_obs(
     indices = np.asarray(indices, dtype=np.int64)
     counts = np.asarray(groupmate_counts, dtype=np.int32)
     max_groupmates = int(counts.max()) if counts.size else 0
+    # The same minibatch rows are valid for every observation field.
+    # Compute each position's selection once and share it with the fields.
+    valid_rows_by_position = tuple(
+        np.flatnonzero(counts > position).astype(np.int64, copy=False)
+        for position in range(max_groupmates)
+    )
+    source_rows_by_position = tuple(indices[rows] for rows in valid_rows_by_position)
     prepared_fields = []
 
     for field in source.fields:
         positions = []
         for position in range(max_groupmates):
-            valid_rows = np.flatnonzero(counts > position).astype(
-                np.int64,
-                copy=False,
-            )
+            valid_rows = valid_rows_by_position[position]
             if valid_rows.size == 0:
                 positions.append(None)
                 continue
@@ -4136,8 +4140,9 @@ def _poca_prepare_compact_group_obs(
                 if packed_position is None:
                     positions.append(None)
                     continue
-                compact_ids = packed_position.lookup[indices]
-                selected_ids = compact_ids[valid_rows].astype(
+                selected_ids = packed_position.lookup[
+                    source_rows_by_position[position]
+                ].astype(
                     np.int64,
                     copy=False,
                 )
@@ -4251,6 +4256,7 @@ def _poca_expand_prepared_group_obs(prepared, device):
         return []
 
     separated = []
+    device_rows = {}
     max_positions = max((len(field) for field in prepared.fields), default=0)
     for field in prepared.fields:
         positions = []
@@ -4275,13 +4281,16 @@ def _poca_expand_prepared_group_obs(prepared, device):
                 dtype=values.dtype,
                 device=device,
             )
+            row_key = id(prepared_position.valid_rows)
+            rows = device_rows.get(row_key)
+            if rows is None:
+                rows = torch.as_tensor(
+                    prepared_position.valid_rows, dtype=torch.long, device=device,
+                )
+                device_rows[row_key] = rows
             padded.index_copy_(
                 0,
-                torch.as_tensor(
-                    prepared_position.valid_rows,
-                    dtype=torch.long,
-                    device=device,
-                ),
+                rows,
                 values,
             )
             positions.append(padded)
