@@ -120,7 +120,7 @@ class DeviceExchange:
         self.revisions.update((id(value), self.revision) for group in parameter_groups
                               for value in group["params"] if value.grad is not None)
 
-    def state(self, module, device, *, defer_names=()):
+    def state(self, module, device, *, defer_names=(), source_ready=None):
         """Return functional-call state and original/replica gradient pairs.
 
         Copy changed trainable parameters from the authoritative model.
@@ -132,6 +132,9 @@ class DeviceExchange:
         Invalidation handles non-Adam mutations without changing addresses.
         Deferred names must be nontrainable and explicitly refreshed by the
         caller before forward; they are never read by the asynchronous pack.
+        If supplied, source_ready runs after all authoritative parameter
+        reads have been submitted, before any blocking host-staged copies.
+        The owner may then order its forward after the source stream event.
         """
         import torch
 
@@ -145,6 +148,7 @@ class DeviceExchange:
             groups[(value.device, value.dtype)].append((name, value, False))
         state = {}
         pairs = []
+        copies = []
         for (source, dtype), entries in groups.items():
             length = sum(value.numel() for _, value, _ in entries)
             # Value-only and actor/critic calls alternate between PPO
@@ -213,23 +217,7 @@ class DeviceExchange:
                             runs[-1]=(runs[-1][0],end)
                         else:
                             runs.append((start,end))
-                    cursor = 0
-                    if len(runs)==1 or (len(runs)==2 and not _needs_host_staging(packed,device)):
-                        for start,end in runs:
-                            copy_tensor(target[start:end],
-                                packed[cursor:cursor+end-start],non_blocking=True)
-                            cursor += end-start
-                    else:
-                        # Fragmented updates use one transfer followed by
-                        # a local scatter. In particular avoid two blocking
-                        # host-staging fences on non-peer ROCm devices.
-                        packed = transfer_tensor(packed, device, non_blocking=True)
-                        destinations, sources = [], []
-                        for start,end in runs:
-                            destinations.append(target[start:end])
-                            sources.append(packed[cursor:cursor+end-start])
-                            cursor += end-start
-                        torch._foreach_copy_(destinations, sources)
+                    copies.append((target,packed,runs))
                 item_size = target.element_size()
                 self.transferred_bytes += copied*item_size
                 deferred = sum(value.numel() for name,value,_ in entries if name in defer_names)
@@ -271,6 +259,34 @@ class DeviceExchange:
                     if training:
                         pairs.append((value, replica))
                 state[name] = replica
+        # Every source pack now owns its snapshot. No later code reads
+        # authoritative model storage. The primary can enqueue its forward
+        # after the source-pack event while non-peer DMA is still in flight.
+        try:
+            if source_ready is not None:
+                source_ready()
+            with torch.no_grad():
+                for target,packed,runs in copies:
+                    cursor = 0
+                    if len(runs)==1 or (len(runs)==2 and not _needs_host_staging(packed,device)):
+                        for start,end in runs:
+                            copy_tensor(target[start:end],
+                                packed[cursor:cursor+end-start],non_blocking=True)
+                            cursor += end-start
+                    else:
+                        # Fragmented updates use one transfer followed by
+                        # a local scatter, not one D2H fence per run.
+                        received = transfer_tensor(packed,device,non_blocking=True)
+                        destinations,sources = [],[]
+                        for start,end in runs:
+                            destinations.append(target[start:end])
+                            sources.append(received[cursor:cursor+end-start])
+                            cursor += end-start
+                        torch._foreach_copy_(destinations,sources)
+        except BaseException:
+            # Never report partially transferred replica state as current.
+            self.invalidate()
+            raise
         return state, pairs
 
     def pack_gradients(self, pairs):
