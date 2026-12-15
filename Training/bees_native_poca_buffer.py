@@ -66,6 +66,19 @@ def _validate_native_poca_sequence_length(sequence_length):
     return sequence_length
 
 
+def _native_poca_sequence_indices(order, sequence_length):
+    """Expand a sequence permutation into shared numeric row indices."""
+    import numpy as np
+
+    sequences = np.asarray(order, dtype=np.intp)
+    if sequences.ndim != 1 or np.any(sequences < 0):
+        raise ValueError("native PPO sequence indices must be nonnegative and one-dimensional")
+    if sequence_length == 1:
+        return sequences
+    return (sequences[:, None] * sequence_length +
+            np.arange(sequence_length, dtype=np.intp)).reshape(-1)
+
+
 def native_poca_zero_reward_row(row):
     """Recognize a shared native cohort whose scalar rewards are all zero."""
     check = getattr(row, "is_zero_reward", None)
@@ -1294,7 +1307,8 @@ class NativePocaSegmentedField:
         self._ends = [self._length] if field else []
         self._numeric_schema_cache = None
 
-    def shuffle_numeric_sequences(self, order, sequence_length):
+    def shuffle_numeric_sequences(self, order, sequence_length, *, row_indices=None,
+                                  selection_cache=None):
         """Pack shuffled large numeric rows without materializing row references."""
         import numpy as np
 
@@ -1306,28 +1320,14 @@ class NativePocaSegmentedField:
             self.clear()
             return True
 
-        row_shape = None
-        dtypes = []
-        for field in self._fields:
-            if not isinstance(field, np.ndarray) or field.ndim < 2 or \
-                    field.dtype.kind not in "biuf":
-                return False
-            if row_shape is None:
-                row_shape = field.shape[1:]
-            elif field.shape[1:] != row_shape:
-                return False
-            dtypes.append(field.dtype)
-
-        if row_shape is None:
+        schema = self._numeric_segment_schema()
+        if schema is None or not schema[0]:
             return False
-        rows = np.empty((selected, *row_shape), dtype=np.result_type(*dtypes))
-        for destination_sequence, source_sequence in enumerate(order):
-            self._copy_numeric_range_to(
-                rows,
-                destination_sequence * sequence_length,
-                int(source_sequence) * sequence_length,
-                sequence_length,
-            )
+        row_shape, dtype = schema
+        if row_indices is None:
+            row_indices = _native_poca_sequence_indices(order, sequence_length)
+        rows = np.empty((selected, *row_shape), dtype=dtype)
+        self._take_numeric_rows(row_indices, selection_cache=selection_cache, destination=rows)
         self._fields = [rows]
         self._length = selected
         self._ends = [selected]
@@ -1541,14 +1541,27 @@ class NativePocaBuffer(MutableMapping):
             return
         order = np.arange(len(self[keys[0]]) // sequence_length)
         np.random.shuffle(order)
+        row_indices = None
+        selection_cache = {}
         for key in keys:
             field = self[key]
             if isinstance(field, NativePocaPreallocatedField):
                 field.shuffle_sequences(order, sequence_length)
                 continue
-            if isinstance(field, NativePocaSegmentedField) and \
-                    field.shuffle_numeric_sequences(order, sequence_length):
-                continue
+            if isinstance(field, NativePocaSegmentedField):
+                schema = field._numeric_segment_schema()
+                if schema is not None and schema[0]:
+                    if row_indices is None:
+                        row_indices = _native_poca_sequence_indices(order, sequence_length)
+                    # Full-buffer routing plans can be large. Reuse common
+                    # segment boundaries while bounding retained plans.
+                    if len(selection_cache) >= 2 and tuple(field._ends) not in selection_cache:
+                        selection_cache.clear()
+                    if field.shuffle_numeric_sequences(
+                        order, sequence_length, row_indices=row_indices,
+                        selection_cache=selection_cache,
+                    ):
+                        continue
             values = []
             for index in order:
                 start = int(index) * sequence_length
