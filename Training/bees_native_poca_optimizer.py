@@ -541,6 +541,139 @@ def native_poca_lambda_return_inplace(
     return value_estimates
 
 
+def native_poca_complete_trajectory(
+    trainer, trajectory, buffer, value_estimates, baseline_estimates, value_next,
+):
+    """Complete one native POCA trajectory and append it to native update storage."""
+    import numpy as np
+
+    from bees_native_poca_buffer import (
+        NativePocaBuffer,
+        NativePocaFieldKey as FieldKey,
+        NativePocaRewardKeyPrefix as RewardPrefix,
+    )
+
+    if not isinstance(buffer, NativePocaBuffer):
+        raise TypeError("native POCA completion requires a NativePocaBuffer")
+    agent_id = trajectory.agent_id
+    reward_signals = getattr(trainer, "reward_signals", None)
+    if reward_signals is None:
+        reward_signals = trainer.optimizer.reward_signals
+    lambd = getattr(trainer, "lambd", None)
+    if lambd is None:
+        lambd = trainer.hyperparameters.lambd
+
+    stats_reporter = getattr(trainer, "_stats_reporter", None)
+    for name, values in value_estimates.items():
+        buffer[(RewardPrefix.VALUE_ESTIMATES, name)].extend(values)
+        buffer[(RewardPrefix.BASELINES, name)].extend(baseline_estimates[name])
+        if stats_reporter is not None:
+            signal_name = reward_signals[name].name.capitalize()
+            stats_reporter.add_stat(
+                f"Policy/{signal_name} Baseline Estimate",
+                np.mean(baseline_estimates[name]),
+            )
+            stats_reporter.add_stat(
+                f"Policy/{signal_name} Value Estimate",
+                np.mean(values),
+            )
+
+    trainer.collected_rewards["environment"][agent_id] += np.sum(
+        buffer[FieldKey.ENVIRONMENT_REWARDS]
+    )
+    trainer.collected_group_rewards[agent_id] += np.sum(
+        buffer[FieldKey.GROUP_REWARD]
+    )
+
+    global_advantages = None
+    advantage_count = 0
+    for name, reward_signal in reward_signals.items():
+        if not isinstance(reward_signal, NativePocaExtrinsicRewardProvider):
+            raise RuntimeError(
+                f"native POCA cannot complete reward signal {name!r}"
+            )
+        rewards = buffer[(RewardPrefix.REWARDS, name)]
+        reward_total = reward_signal.evaluate_into(buffer, rewards)
+        trainer.collected_rewards[name][agent_id] += reward_total
+
+        local_rewards = np.asarray(rewards, dtype=np.float32)
+        baseline = np.asarray(
+            buffer[(RewardPrefix.BASELINES, name)], dtype=np.float32,
+        )
+        value_rows = value_estimates[name]
+        if (
+            isinstance(value_rows, np.ndarray)
+            and value_rows.dtype == np.float32
+            and value_rows.flags.writeable
+        ):
+            # The copied scalar rows above preserve old values for PPO clipping.
+            values = value_rows
+        else:
+            values = np.asarray(
+                buffer[(RewardPrefix.VALUE_ESTIMATES, name)],
+                dtype=np.float32,
+            )
+        returns = native_poca_lambda_return_inplace(
+            local_rewards,
+            values,
+            reward_signal.gamma,
+            lambd,
+            value_next[name],
+        )
+        local_advantages = returns - baseline
+        buffer[(RewardPrefix.RETURNS, name)].set(returns)
+        buffer[(RewardPrefix.ADVANTAGE, name)].set(local_advantages)
+        if global_advantages is None:
+            global_advantages = local_advantages.copy()
+        else:
+            np.add(
+                global_advantages,
+                local_advantages,
+                out=global_advantages,
+                casting="unsafe",
+            )
+        advantage_count += 1
+
+    if not advantage_count:
+        raise RuntimeError("native POCA trajectory has no reward signals")
+    np.divide(
+        global_advantages,
+        np.float32(advantage_count),
+        out=global_advantages,
+    )
+    buffer[FieldKey.ADVANTAGES].set(global_advantages)
+
+    append_native_buffer = getattr(trainer, "append_trajectory_buffer", None)
+    if append_native_buffer is None:
+        trainer._append_to_update_buffer(buffer)
+    else:
+        append_native_buffer(buffer)
+        buffer.reset_agent()
+
+    if trajectory.done_reached:
+        complete_episode = getattr(trainer, "complete_episode", None)
+        if complete_episode is None:
+            trainer._update_end_episode_stats(agent_id, trainer.optimizer)
+        else:
+            complete_episode(agent_id)
+        if not trajectory.all_group_dones_reached:
+            trainer.collected_group_rewards.pop(agent_id)
+
+    if trajectory.all_group_dones_reached and trajectory.done_reached:
+        reporter = getattr(trainer, "stats_reporter", None)
+        if reporter is not None:
+            from mlagents_envs.side_channel.stats_side_channel import (
+                StatsAggregationMethod,
+            )
+
+            reporter.add_stat(
+                "Environment/Group Cumulative Reward",
+                trainer.collected_group_rewards.get(agent_id, 0),
+                aggregation=StatsAggregationMethod.HISTOGRAM,
+            )
+        trainer.collected_group_rewards.pop(agent_id)
+
+
 class NativePocaDecayedValue:
     """Constant or linear POCA schedule owned by the native learner."""
 

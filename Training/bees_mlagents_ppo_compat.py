@@ -2361,49 +2361,24 @@ def _complete_poca_trajectory(
         )
         return
 
+    from bees_native_poca_buffer import NativePocaBuffer
+
+    if isinstance(agent_buffer_trajectory, NativePocaBuffer):
+        from bees_native_poca_optimizer import native_poca_complete_trajectory
+
+        native_poca_complete_trajectory(
+            trainer,
+            trajectory,
+            agent_buffer_trajectory,
+            value_estimates,
+            baseline_estimates,
+            value_next,
+        )
+        return
+
     import numpy as np
-    from bees_native_poca_optimizer import (
-        native_poca_lambda_return,
-        native_poca_lambda_return_inplace,
-    )
-    from bees_native_poca_buffer import (
-        NativePocaBuffer,
-        NativePocaFieldKey,
-        NativePocaRewardKeyPrefix,
-    )
-    from bees_native_poca_optimizer import NativePocaExtrinsicRewardProvider
-
-    native_buffer = isinstance(agent_buffer_trajectory, NativePocaBuffer)
-    if native_buffer:
-        value_estimates_key = lambda name: (
-            NativePocaRewardKeyPrefix.VALUE_ESTIMATES, name,
-        )
-        baseline_estimates_key = lambda name: (
-            NativePocaRewardKeyPrefix.BASELINES, name,
-        )
-        rewards_key = lambda name: (
-            NativePocaRewardKeyPrefix.REWARDS, name,
-        )
-        returns_key = lambda name: (
-            NativePocaRewardKeyPrefix.RETURNS, name,
-        )
-        advantage_key = lambda name: (
-            NativePocaRewardKeyPrefix.ADVANTAGE, name,
-        )
-        environment_rewards_key = NativePocaFieldKey.ENVIRONMENT_REWARDS
-        group_reward_key = NativePocaFieldKey.GROUP_REWARD
-        advantages_key = NativePocaFieldKey.ADVANTAGES
-    else:
-        from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
-
-        value_estimates_key = RewardSignalUtil.value_estimates_key
-        baseline_estimates_key = RewardSignalUtil.baseline_estimates_key
-        rewards_key = RewardSignalUtil.rewards_key
-        returns_key = RewardSignalUtil.returns_key
-        advantage_key = RewardSignalUtil.advantage_key
-        environment_rewards_key = BufferKey.ENVIRONMENT_REWARDS
-        group_reward_key = BufferKey.GROUP_REWARD
-        advantages_key = BufferKey.ADVANTAGES
+    from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
+    from bees_native_poca_optimizer import native_poca_lambda_return
 
     agent_id = trajectory.agent_id
     reward_signals = getattr(trainer, "reward_signals", None)
@@ -2414,10 +2389,12 @@ def _complete_poca_trajectory(
         lambd = trainer.hyperparameters.lambd
 
     for name, values in value_estimates.items():
-        agent_buffer_trajectory[value_estimates_key(name)].extend(values)
-        agent_buffer_trajectory[baseline_estimates_key(name)].extend(
-            baseline_estimates[name]
-        )
+        agent_buffer_trajectory[
+            RewardSignalUtil.value_estimates_key(name)
+        ].extend(values)
+        agent_buffer_trajectory[
+            RewardSignalUtil.baseline_estimates_key(name)
+        ].extend(baseline_estimates[name])
         _add_optional_poca_stat(
             trainer,
             "_stats_reporter",
@@ -2434,30 +2411,21 @@ def _complete_poca_trajectory(
         )
 
     trainer.collected_rewards["environment"][agent_id] += np.sum(
-        agent_buffer_trajectory[environment_rewards_key]
+        agent_buffer_trajectory[BufferKey.ENVIRONMENT_REWARDS]
     )
     trainer.collected_group_rewards[agent_id] += np.sum(
-        agent_buffer_trajectory[group_reward_key]
+        agent_buffer_trajectory[BufferKey.GROUP_REWARD]
     )
 
     for name, reward_signal in reward_signals.items():
-        rewards_field = agent_buffer_trajectory[rewards_key(name)]
-        if (
-            native_buffer
-            and isinstance(reward_signal, NativePocaExtrinsicRewardProvider)
-        ):
-            reward_total = reward_signal.evaluate_into(
-                agent_buffer_trajectory,
-                rewards_field,
-            )
-        else:
-            evaluate_result = (
-                reward_signal.evaluate(agent_buffer_trajectory)
-                * reward_signal.strength
-            )
-            rewards_field.extend(evaluate_result)
-            reward_total = np.sum(evaluate_result)
-        trainer.collected_rewards[name][agent_id] += reward_total
+        evaluate_result = (
+            reward_signal.evaluate(agent_buffer_trajectory)
+            * reward_signal.strength
+        )
+        agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)].extend(
+            evaluate_result
+        )
+        trainer.collected_rewards[name][agent_id] += np.sum(evaluate_result)
 
     # Accumulate the reward-signal mean in one float32 row instead of stacking
     # one full trajectory-sized array per signal.
@@ -2465,56 +2433,34 @@ def _complete_poca_trajectory(
     advantage_count = 0
     for name in reward_signals:
         local_rewards = np.asarray(
-            agent_buffer_trajectory[rewards_key(name)],
+            agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)],
             dtype=np.float32,
         )
         baseline_estimate = np.asarray(
-            agent_buffer_trajectory[baseline_estimates_key(name)],
+            agent_buffer_trajectory[
+                RewardSignalUtil.baseline_estimates_key(name)
+            ],
             dtype=np.float32,
         )
-        value_rows = value_estimates[name]
-        if (
-            native_buffer
-            and isinstance(value_rows, np.ndarray)
-            and value_rows.dtype == np.float32
-            and value_rows.flags.writeable
-        ):
-            # The field extension above has already retained independent scalar
-            # rows, so this per-trajectory slice can become returns in place.
-            v_estimates = value_rows
-        else:
-            v_estimates = np.asarray(
-                agent_buffer_trajectory[value_estimates_key(name)],
-                dtype=np.float32,
-            )
-
-        if native_buffer:
-            # Preserve the original buffer field needed by PPO's clipped loss.
-            lambd_returns = native_poca_lambda_return_inplace(
-                rewards=local_rewards,
-                value_estimates=v_estimates,
-                gamma=reward_signals[name].gamma,
-                lambd=lambd,
-                value_next=value_next[name],
-            )
-        else:
-            lambd_returns = native_poca_lambda_return(
-                rewards=local_rewards,
-                value_estimates=v_estimates,
-                gamma=reward_signals[name].gamma,
-                lambd=lambd,
-                value_next=value_next[name],
-            )
+        v_estimates = np.asarray(
+            agent_buffer_trajectory[
+                RewardSignalUtil.value_estimates_key(name)
+            ],
+            dtype=np.float32,
+        )
+        lambd_returns = native_poca_lambda_return(
+            rewards=local_rewards,
+            value_estimates=v_estimates,
+            gamma=reward_signals[name].gamma,
+            lambd=lambd,
+            value_next=value_next[name],
+        )
         local_advantage = (
             np.asarray(lambd_returns)
             - np.asarray(baseline_estimate)
         )
-        agent_buffer_trajectory[returns_key(name)].set(
-            lambd_returns
-        )
-        agent_buffer_trajectory[advantage_key(name)].set(
-            local_advantage
-        )
+        agent_buffer_trajectory[RewardSignalUtil.returns_key(name)].set(lambd_returns)
+        agent_buffer_trajectory[RewardSignalUtil.advantage_key(name)].set(local_advantage)
         if global_advantages is None:
             global_advantages = np.array(
                 local_advantage,
@@ -2535,19 +2481,12 @@ def _complete_poca_trajectory(
         np.float32(advantage_count),
         out=global_advantages,
     )
-    agent_buffer_trajectory[advantages_key].set(global_advantages)
+    agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
     append_native_buffer = getattr(trainer, "append_trajectory_buffer", None)
     if append_native_buffer is None:
         trainer._append_to_update_buffer(agent_buffer_trajectory)
     else:
         append_native_buffer(agent_buffer_trajectory)
-        from bees_native_poca_buffer import NativePocaBuffer
-
-        if isinstance(agent_buffer_trajectory, NativePocaBuffer):
-            # The update buffer now owns every retained row reference. Clear
-            # this trajectory's duplicate field containers before the next
-            # trajectory is completed, reducing batch peak memory.
-            agent_buffer_trajectory.reset_agent()
 
     if trajectory.done_reached:
         complete_native_episode = getattr(trainer, "complete_episode", None)
