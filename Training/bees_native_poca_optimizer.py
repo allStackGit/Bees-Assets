@@ -150,6 +150,88 @@ def native_poca_tensor(values, *, device, dtype=None):
     return torch.as_tensor(array, dtype=dtype, device=device)
 
 
+def native_poca_weighted_mean(tensor, masks, sample_weights=None):
+    """Return the Bees PPO masked mean and its unreduced denominator."""
+    import torch
+
+    if (sample_weights is not None and masks is not None and
+            sample_weights.shape[0] == masks.shape[0]):
+        masks = masks.to(sample_weights.dtype) * sample_weights
+    masks = masks.to(tensor.device)
+    if tensor.ndim == 0:
+        weighted = tensor * masks
+        denominator = (torch.ones_like(tensor) * masks).float().sum()
+    else:
+        reverse_dims = tuple(range(tensor.ndim - 1, -1, -1))
+        permuted = tensor.permute(*reverse_dims)
+        weighted = permuted * masks
+        denominator = (torch.ones_like(permuted) * masks).float().sum()
+    return weighted.sum() / torch.clamp(denominator, min=1.0), denominator.detach()
+
+
+def native_poca_value_loss(
+    values, old_values, returns, epsilon, loss_masks, sample_weights=None,
+):
+    """Apply ML-Agents-compatible clipped value loss to native POCA heads."""
+    import torch
+
+    losses = []
+    denominator = None
+    for name, head in values.items():
+        old_value = old_values[name]
+        clipped = old_value + torch.clamp(
+            head - old_value, -epsilon, epsilon,
+        )
+        unclipped_error = (returns[name] - head) ** 2
+        clipped_error = (returns[name] - clipped) ** 2
+        loss, denominator = native_poca_weighted_mean(
+            torch.max(unclipped_error, clipped_error),
+            loss_masks,
+            sample_weights,
+        )
+        losses.append(loss)
+    return torch.mean(torch.stack(losses)), denominator
+
+
+def native_poca_policy_loss(
+    advantages,
+    log_probs,
+    old_log_probs,
+    loss_masks,
+    epsilon,
+    dimension_mask=None,
+    sample_weights=None,
+):
+    """Apply Bees' clipped policy loss, including inactive action dimensions."""
+    import torch
+
+    if (dimension_mask is not None and
+            tuple(dimension_mask.shape) == tuple(log_probs.shape)):
+        advantage = advantages.unsqueeze(-1)
+        ratio = torch.exp(log_probs - old_log_probs)
+        unclipped = ratio * advantage
+        clipped = torch.clamp(ratio, 1.0 - epsilon, 1.0 + epsilon) * advantage
+        valid_steps = loss_masks.to(unclipped.dtype).unsqueeze(-1)
+        weights = valid_steps * dimension_mask.to(unclipped.dtype)
+        if (sample_weights is not None and
+                sample_weights.shape[0] == weights.shape[0]):
+            weights = weights * sample_weights.to(unclipped.dtype).unsqueeze(-1)
+        denominator = weights.sum()
+        loss = -(torch.minimum(unclipped, clipped) * weights).sum() / torch.clamp(
+            denominator, min=1.0,
+        )
+        return loss, denominator.detach()
+
+    advantage = advantages.unsqueeze(-1)
+    ratio = torch.exp(log_probs - old_log_probs)
+    unclipped = ratio * advantage
+    clipped = torch.clamp(ratio, 1.0 - epsilon, 1.0 + epsilon) * advantage
+    loss, denominator = native_poca_weighted_mean(
+        torch.minimum(unclipped, clipped), loss_masks, sample_weights,
+    )
+    return -loss, denominator
+
+
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 

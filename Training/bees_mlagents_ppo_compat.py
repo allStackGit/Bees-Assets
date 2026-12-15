@@ -8932,7 +8932,12 @@ def install_inactive_continuous_action_masking(
         native_buffer = isinstance(batch, NativePocaBuffer)
         if native_buffer:
             from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
-            from bees_native_poca_optimizer import native_poca_tensor
+            from bees_native_poca_optimizer import (
+                native_poca_policy_loss,
+                native_poca_tensor,
+                native_poca_value_loss,
+                native_poca_weighted_mean,
+            )
 
             action_mask_key = FieldKey.ACTION_MASK
             memory_key = FieldKey.MEMORY
@@ -8965,19 +8970,18 @@ def install_inactive_continuous_action_masking(
                 return ModelUtils.trust_region_value_loss(
                     values, old_values, returns, epsilon, loss_masks,
                 )
-            losses = []
-            for name, head in values.items():
-                old_value = old_values[name]
-                clipped = old_value + torch.clamp(
-                    head - old_value, -epsilon, epsilon,
-                )
-                unclipped_error = (returns[name] - head) ** 2
-                clipped_error = (returns[name] - clipped) ** 2
-                losses.append(weighted_masked_mean(
-                    torch.max(unclipped_error, clipped_error),
-                    loss_masks,
-                ))
-            return torch.mean(torch.stack(losses))
+            loss, denominator = native_poca_value_loss(
+                values,
+                old_values,
+                returns,
+                epsilon,
+                loss_masks,
+                sample_weights=getattr(
+                    _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
+                ),
+            )
+            _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = denominator
+            return loss
 
         cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
         actor_update = bool(
@@ -9301,27 +9305,18 @@ def install_inactive_continuous_action_masking(
                 sample_weights = getattr(
                     _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
                 )
-                if (dimension_mask is not None and
-                        tuple(dimension_mask.shape) == tuple(log_probs.shape)):
-                    policy_loss = _trust_region_policy_loss_with_dimension_mask(
-                        advantages,
-                        log_probs,
-                        old_log_probs,
-                        loss_masks,
-                        decay_eps,
-                        dimension_mask,
-                        sample_weights=sample_weights,
-                    )
-                else:
-                    advantage = advantages.unsqueeze(-1)
-                    ratio = torch.exp(log_probs - old_log_probs)
-                    unclipped = ratio * advantage
-                    clipped = torch.clamp(
-                        ratio, 1.0 - decay_eps, 1.0 + decay_eps,
-                    ) * advantage
-                    policy_loss = -weighted_masked_mean(
-                        torch.minimum(unclipped, clipped), loss_masks,
-                    )
+                policy_loss, policy_denominator = native_poca_policy_loss(
+                    advantages,
+                    log_probs,
+                    old_log_probs,
+                    loss_masks,
+                    decay_eps,
+                    dimension_mask=dimension_mask,
+                    sample_weights=sample_weights,
+                )
+                _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = (
+                    policy_denominator
+                )
             else:
                 policy_loss = ModelUtils.trust_region_policy_loss(
                     advantages,
@@ -9335,11 +9330,19 @@ def install_inactive_continuous_action_masking(
             ) if distributed_update else None
             if distributed_update:
                 _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-            entropy_mean = (
-                weighted_masked_mean(entropy, loss_masks)
-                if native_buffer else
-                ModelUtils.masked_mean(entropy, loss_masks)
-            )
+            if native_buffer:
+                entropy_mean, entropy_denominator = native_poca_weighted_mean(
+                    entropy,
+                    loss_masks,
+                    sample_weights=getattr(
+                        _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
+                    ),
+                )
+                _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = (
+                    entropy_denominator
+                )
+            else:
+                entropy_mean = ModelUtils.masked_mean(entropy, loss_masks)
             entropy_denominator = getattr(
                 _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
             ) if distributed_update else None
