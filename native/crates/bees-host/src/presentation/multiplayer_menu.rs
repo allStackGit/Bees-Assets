@@ -225,6 +225,9 @@ fn connection_form(
             "Tab fields   Ctrl+A select   Ctrl+C/X/V edit   Enter continue   Esc return"
         };
         text::draw_centered(&mut pixels, WIDTH, footer_top, footer, 1, MUTED);
+        if !show_error {
+            text::draw_centered(&mut pixels, WIDTH, footer_top + 17, "Ctrl+Z undo   Ctrl+Y redo", 1, MUTED);
+        }
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(None)

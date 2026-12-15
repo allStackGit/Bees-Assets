@@ -1,6 +1,7 @@
 //! Shared keyboard editing for native path and connection fields.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, Window};
 
@@ -40,15 +41,45 @@ fn next_word(value: &str, position: usize) -> usize {
     characters.peek().map_or(value.len(), |(index, _)| position + index)
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct TextCursor {
+#[derive(Clone)]
+struct EditSnapshot {
+    value: String,
     position: usize,
     anchor: Option<usize>,
 }
 
+#[derive(Default)]
+pub(super) struct TextCursor {
+    position: usize,
+    anchor: Option<usize>,
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+    typing: Option<(Instant, usize)>,
+}
+
 impl TextCursor {
     pub(super) fn at_end(value: &str) -> Self {
-        Self { position: value.len(), anchor: None }
+        Self { position: value.len(), ..Self::default() }
+    }
+
+    fn snapshot(&self, value: &str) -> EditSnapshot {
+        EditSnapshot { value: value.to_owned(), position: self.position, anchor: self.anchor }
+    }
+
+    fn restore(&mut self, value: &mut String, snapshot: EditSnapshot) {
+        *value = snapshot.value;
+        self.position = snapshot.position;
+        self.anchor = snapshot.anchor;
+        self.typing = None;
+    }
+
+    fn undo_or_redo(&mut self, value: &mut String, redo: bool) -> bool {
+        let previous = if redo { self.redo.pop() } else { self.undo.pop() };
+        let Some(previous) = previous else { return false; };
+        let current = self.snapshot(value);
+        if redo { self.undo.push(current); } else { self.redo.push(current); }
+        self.restore(value, previous);
+        true
     }
 
     fn selection(&self) -> Range<usize> {
@@ -79,7 +110,21 @@ impl TextCursor {
         let control = (window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl))
             && !window.is_key_down(Key::RightAlt);
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        if control && window.is_key_pressed(Key::Z, KeyRepeat::No) {
+            return self.undo_or_redo(value, shift);
+        }
+        if control && window.is_key_pressed(Key::Y, KeyRepeat::No) {
+            return self.undo_or_redo(value, true);
+        }
         let pressed = |key| window.is_key_pressed(key, KeyRepeat::Yes);
+        let may_edit = !typed.is_empty() ||
+            (control && (window.is_key_pressed(Key::X, KeyRepeat::No) ||
+                window.is_key_pressed(Key::V, KeyRepeat::No))) ||
+            pressed(Key::Backspace) || window.is_key_pressed(Key::Delete, KeyRepeat::No);
+        let before = may_edit.then(|| self.snapshot(value));
+        let cursor_before = (self.position, self.anchor);
+        let plain_typing = !control && !typed.is_empty() && self.selection().is_empty() &&
+            !pressed(Key::Backspace) && !window.is_key_pressed(Key::Delete, KeyRepeat::No);
         let mut changed = false;
         if control && window.is_key_pressed(Key::A, KeyRepeat::No) {
             self.anchor = Some(0);
@@ -154,6 +199,21 @@ impl TextCursor {
                 self.anchor = None;
                 changed = true;
             }
+        }
+        if changed {
+            let now = Instant::now();
+            let continued = plain_typing && self.typing.is_some_and(|(time, position)|
+                position == cursor_before.0 && now.duration_since(time) < Duration::from_millis(600));
+            if !continued {
+                if let Some(before) = before {
+                    if self.undo.len() == 64 { self.undo.remove(0); }
+                    self.undo.push(before);
+                }
+            }
+            self.redo.clear();
+            self.typing = plain_typing.then_some((now, self.position));
+        } else if cursor_before != (self.position, self.anchor) {
+            self.typing = None;
         }
         changed
     }
