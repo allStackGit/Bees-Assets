@@ -64,14 +64,19 @@ MAX_DISTRIBUTED_JSON_BYTES = 16 * 1024 * 1024
 MAX_BUNDLE_RECEIPT_BYTES = 2 * 1024 * 1024
 
 
-def read_unique_json(path):
-    """Bound a distributed JSON document before decoding or parsing it."""
+def read_unique_json_document(path):
+    """Return the exact bounded bytes and parsed value of a JSON document."""
     path = Path(path)
     with path.open("rb") as stream:
         raw = stream.read(MAX_DISTRIBUTED_JSON_BYTES + 1)
     if not raw or len(raw) > MAX_DISTRIBUTED_JSON_BYTES:
         raise ValueError(f"distributed JSON document is empty or oversized: {path}")
-    return load_unique_json(raw.decode("utf-8"))
+    return raw, load_unique_json(raw.decode("utf-8"))
+
+
+def read_unique_json(path):
+    """Bound a distributed JSON document before decoding or parsing it."""
+    return read_unique_json_document(path)[1]
 
 
 def read_plan(path):
@@ -619,9 +624,9 @@ def verify_bundle(path, job, orders):
     # objective support. Reject an old collector that would silently
     # train against a blind policy despite a valid capture file.
     source_run = Path(orders["source_run_config"])
-    if file_sha256(source_run) != orders["source_run_config_sha256"]:
+    source_run_bytes, source = read_unique_json_document(source_run)
+    if hashlib.sha256(source_run_bytes).hexdigest() != orders["source_run_config_sha256"]:
         raise ValueError("distributed source run changed after work-order issuance")
-    source = read_unique_json(source_run)
     start = job["world_start"]
     count = job["world_count"]
     authored = source.get("levels")
