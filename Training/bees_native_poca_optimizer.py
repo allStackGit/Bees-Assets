@@ -860,6 +860,7 @@ def native_poca_prepare_return_batch(trainer, trajectories, buffers, values, bas
     for index, buffer in enumerate(buffers):
         validate_native_poca_trajectory_rewards(buffer, lengths[index])
     prepared = [{} for _ in buffers]
+    combined_advantages = None
     for name, signal in signals.items():
         prediction = np.asarray(values[name])
         bootstrap = np.asarray(next_values[name])
@@ -883,11 +884,27 @@ def native_poca_prepare_return_batch(trainer, trajectories, buffers, values, bas
         )
         if not np.isfinite(returns).all():
             raise ValueError(f"native POCA returns overflowed for {name!r}")
+        advantages = returns - np.asarray(baselines[name])
+        if not np.isfinite(advantages).all():
+            raise ValueError(f"native POCA advantages overflowed for {name!r}")
+        if combined_advantages is None:
+            combined_advantages = advantages.copy()
+        else:
+            np.add(combined_advantages, advantages, out=combined_advantages)
         offset = 0
         for index, length in enumerate(lengths):
-            prepared[index][name] = totals[index], returns[offset:offset + length]
+            rows = slice(offset, offset + length)
+            prepared[index][name] = totals[index], returns[rows], advantages[rows]
             offset += length
-    return prepared
+    np.divide(combined_advantages, np.float32(len(signals)), out=combined_advantages)
+    if not np.isfinite(combined_advantages).all():
+        raise ValueError("native POCA combined advantages overflowed")
+    result = []
+    offset = 0
+    for signal_rows, length in zip(prepared, lengths):
+        result.append((signal_rows, combined_advantages[offset:offset + length]))
+        offset += length
+    return result
 
 
 def native_poca_complete_trajectory(
@@ -948,6 +965,9 @@ def native_poca_complete_trajectory(
     global_advantages_in_field = False
     advantage_count = 0
     computed_reward_totals = {}
+    prepared_signals, prepared_advantages = (
+        prepared_returns if prepared_returns is not None else (None, None)
+    )
 
     def float32_field_view(field):
         view = getattr(field, "_numeric_array_view", None)
@@ -961,16 +981,17 @@ def native_poca_complete_trajectory(
     for name, reward_signal in reward_signals.items():
         rewards = buffer[(RewardPrefix.REWARDS, name)]
         reward_total = (reward_signal.evaluate_into(buffer, rewards)
-                        if prepared_returns is None else prepared_returns[name][0])
+                        if prepared_signals is None else prepared_signals[name][0])
 
-        local_rewards = float32_field_view(rewards)
-        if local_rewards is None:
-            local_rewards = np.asarray(rewards, dtype=np.float32)
-        if (not np.isfinite(local_rewards).all() or
-                not np.isfinite(reward_total)):
-            raise ValueError(
-                f"native POCA fused rewards overflowed for {name!r}"
-            )
+        if prepared_signals is None:
+            local_rewards = float32_field_view(rewards)
+            if local_rewards is None:
+                local_rewards = np.asarray(rewards, dtype=np.float32)
+            if (not np.isfinite(local_rewards).all() or
+                    not np.isfinite(reward_total)):
+                raise ValueError(
+                    f"native POCA fused rewards overflowed for {name!r}"
+                )
         baseline_field = buffer[(RewardPrefix.BASELINES, name)]
         baseline = float32_field_view(baseline_field)
         if baseline is None:
@@ -983,9 +1004,9 @@ def native_poca_complete_trajectory(
                 "must be distinct fields"
             )
         values_view = float32_field_view(values_field)
-        if prepared_returns is not None:
-            returns = prepared_returns[name][1]
-            if returns.shape != (buffer.num_experiences,) or not np.isfinite(returns).all():
+        if prepared_signals is not None:
+            returns = prepared_signals[name][1]
+            if returns.shape != (buffer.num_experiences,):
                 raise ValueError(f"native POCA prepared returns are invalid for {name!r}")
             returns_field.set(returns)
         elif values_view is None:
@@ -1027,17 +1048,23 @@ def native_poca_complete_trajectory(
             if returns_view is None:
                 returns_field.set(returns)
         advantage_field = buffer[(RewardPrefix.ADVANTAGE, name)]
-        set_difference = getattr(advantage_field, "set_difference", None)
-        if callable(set_difference):
-            advantage = set_difference(returns, baseline)
-        else:
-            advantage = returns - baseline
+        if prepared_signals is not None:
+            advantage = prepared_signals[name][2]
             advantage_field.set(advantage)
-        if not np.isfinite(advantage).all():
-            raise ValueError(
-                f"native POCA advantages overflowed for {name!r}"
-            )
+        else:
+            set_difference = getattr(advantage_field, "set_difference", None)
+            if callable(set_difference):
+                advantage = set_difference(returns, baseline)
+            else:
+                advantage = returns - baseline
+                advantage_field.set(advantage)
+            if not np.isfinite(advantage).all():
+                raise ValueError(
+                    f"native POCA advantages overflowed for {name!r}"
+                )
         computed_reward_totals[name] = reward_total
+        if prepared_signals is not None:
+            continue
         if global_advantages is None:
             global_advantages_field.set(advantage)
             global_advantages = float32_field_view(global_advantages_field)
@@ -1054,15 +1081,18 @@ def native_poca_complete_trajectory(
                 casting="unsafe",
             )
         advantage_count += 1
-    np.divide(
-        global_advantages,
-        np.float32(advantage_count),
-        out=global_advantages,
-    )
-    if not np.isfinite(global_advantages).all():
-        raise ValueError("native POCA combined advantages overflowed")
-    if not global_advantages_in_field:
-        global_advantages_field.set(global_advantages)
+    if prepared_signals is not None:
+        global_advantages_field.set(prepared_advantages)
+    else:
+        np.divide(
+            global_advantages,
+            np.float32(advantage_count),
+            out=global_advantages,
+        )
+        if not np.isfinite(global_advantages).all():
+            raise ValueError("native POCA combined advantages overflowed")
+        if not global_advantages_in_field:
+            global_advantages_field.set(global_advantages)
 
     trainer.collected_rewards["environment"][agent_id] += np.sum(
         native_poca_array(buffer[FieldKey.ENVIRONMENT_REWARDS]), dtype=np.float64,
