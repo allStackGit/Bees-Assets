@@ -7,6 +7,7 @@ episode-level significance tests.
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 from native_training_artifacts import file_sha256
@@ -61,6 +62,53 @@ def model_opponents(receipt, learner_slot):
     return hashlib.sha256(json.dumps(
         opponents, sort_keys=True, separators=(",", ":")
     ).encode()).hexdigest()
+
+
+def initial_learner_identity(receipt, learner_slot):
+    """Verify the starting learner artifact used by a held-out baseline."""
+    if type(learner_slot) is not int:
+        return None
+    path = Path(receipt.get("model_manifest", ""))
+    if not path.is_file() or file_sha256(path) != receipt.get("model_manifest_sha256"):
+        return None
+    models = read_json(path).get("models")
+    if not isinstance(models, list):
+        return None
+    selected = [m for m in models if isinstance(m, dict) and m.get("slot") == learner_slot]
+    if len(selected) != 1:
+        return None
+    model = selected[0]
+    if not isinstance(model.get("path"), str) or not isinstance(model.get("sha256"), str):
+        return None
+    artifact = (path.parent / model["path"]).resolve()
+    if not artifact.is_file() or file_sha256(artifact) != model["sha256"]:
+        return None
+    return (model["sha256"], model.get("backend"), model.get("device"))
+
+
+def training_workload_identity(progress, config):
+    """Pin the trainer configuration and ordered useful work for each round."""
+    trainer = config.get("trainer_config")
+    if not isinstance(trainer, dict) or not isinstance(trainer.get("path"), str):
+        return None
+    path = Path(trainer["path"])
+    if not path.is_file() or file_sha256(path) != trainer.get("sha256"):
+        return None
+    rounds = progress.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        return None
+    work = []
+    for index, row in enumerate(rounds, 1):
+        if (not isinstance(row, dict) or type(row.get("round")) is not int or
+                row["round"] != index or
+                not isinstance(row.get("source_run_config_sha256"), str) or
+                len(row["source_run_config_sha256"]) != 64 or
+                any(type(row.get(key)) is not int or row[key] <= 0
+                    for key in ("world_steps", "optimizer_input_steps"))):
+            return None
+        work.append((row["source_run_config_sha256"], row["world_steps"],
+                     row["optimizer_input_steps"]))
+    return (trainer["sha256"], work)
 
 
 def source_dependencies_identity(receipt, recipe):
@@ -126,7 +174,7 @@ def validated_receipt(receipt, scene_sha, side, seed, episodes):
     return receipt
 
 
-def suites(progress, config):
+def suites(progress, config, *, include_training_identity=False):
     if progress.get("kind") != "native_training_session_progress" or (
             progress.get("schema_version") != 1):
         raise ValueError("not a completed native session progress snapshot")
@@ -136,6 +184,8 @@ def suites(progress, config):
         raise ValueError("incomplete native training progress rounds")
     if config.get("kind") != "native_training_session":
         raise ValueError("session recipe is not a native training session")
+    training_identity = (training_workload_identity(progress, config)
+                         if include_training_identity else None)
     candidates = []
     if config.get("evaluation_config") is not None:
         candidates.append((
@@ -201,6 +251,10 @@ def suites(progress, config):
             "suite": label, "source_run_config_sha256": sha,
             "learner_side": side, "policy_sampling_seed": seed,
             "episodes": episodes,
+            "training_workload_identity": training_identity,
+            "initial_learner_identity": (initial_learner_identity(
+                baseline, config.get("learner_slot"),
+            ) if include_training_identity else None),
             "baseline": {
                 "victories": baseline["side_victories"],
                 "draws": baseline["draws"],
@@ -349,6 +403,61 @@ def describe(reference, candidate):
     }
 
 
+def heldout_noninferiority(report, margin, confidence):
+    """Conservative simultaneous bounds for final held-out win rates.
+
+    Hoeffding bounds require independent episodes within each evaluation.
+    The union bound permits dependence between reference and candidate.
+    One training run per implementation cannot establish variability across
+    training seeds or equivalence of other learning outcomes.
+    """
+    if (type(margin) not in (int, float) or not math.isfinite(margin) or
+            not 0 <= margin <= 1 or type(confidence) not in (int, float) or
+            not math.isfinite(confidence) or not 0 < confidence < 1):
+        raise ValueError("margin must be in [0, 1] and confidence in (0, 1)")
+    suites = report["suites"]
+    results = []
+    for suite in suites:
+        left, right = suite["reference"], suite["candidate"]
+        work = left.get("training_workload_identity")
+        initial = left.get("initial_learner_identity")
+        reasons = []
+        if not suite["controlled_environment_verified"]:
+            reasons.append("unverified_evaluation_environment")
+        if work is None or work != right.get("training_workload_identity"):
+            reasons.append("unmatched_training_workload")
+        if initial is None or initial != right.get("initial_learner_identity"):
+            reasons.append("unmatched_initial_learner")
+        if (not work or not left["rounds"] or not right["rounds"] or
+                left["rounds"][-1]["round"] != len(work[1]) or
+                right["rounds"][-1]["round"] != len(work[1])):
+            reasons.append("missing_final_holdout")
+        row = {"source_run_config_sha256": suite["source_run_config_sha256"]}
+        if reasons:
+            row.update(status="inconclusive", reasons=reasons)
+        else:
+            n = suite["episodes"]
+            radius = math.sqrt(math.log(2 * len(suites) / (1 - confidence)) / (2 * n))
+            reference = left["rounds"][-1]["win_rate"]
+            candidate = right["rounds"][-1]["win_rate"]
+            lower = max(0.0, candidate - radius) - min(1.0, reference + radius)
+            row.update(status="supported" if lower >= -margin else "inconclusive",
+                       win_rate_difference=candidate - reference,
+                       simultaneous_difference_lower_bound=lower)
+        results.append(row)
+    unmatched = bool(report["unmatched_reference_suite_sha256"] or
+                     report["unmatched_candidate_suite_sha256"])
+    return {
+        "scope": "final_heldout_win_rate_single_training_run",
+        "method": "hoeffding_one_sided_union_bound",
+        "assumption": "independent_episodes_within_each_evaluation",
+        "margin": margin, "confidence": confidence,
+        "status": ("supported" if results and not unmatched and
+                   all(row["status"] == "supported" for row in results) else "inconclusive"),
+        "unmatched_suites": unmatched, "suites": results,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="session-progress.json")
@@ -357,11 +466,18 @@ def main():
                         help="reject comparison unless every shared suite has verifiably identical opponent artifacts")
     parser.add_argument("--require-controlled-environment", action="store_true",
                         help="require identical verified opponent weights and scene/Stage source assets")
+    parser.add_argument("--noninferiority-margin", type=float,
+                        help="maximum acceptable held-out win-rate decrease, from 0 to 1")
+    parser.add_argument("--confidence", type=float, default=0.95,
+                        help="simultaneous confidence for the optional comparison")
     args = parser.parse_args()
     ref = args.reference.resolve(strict=True)
     cand = args.candidate.resolve(strict=True)
-    reference = suites(read_json(ref), read_json(ref.parent / "session-config.json"))
-    candidate = suites(read_json(cand), read_json(cand.parent / "session-config.json"))
+    identify = args.noninferiority_margin is not None
+    reference = suites(read_json(ref), read_json(ref.parent / "session-config.json"),
+                       include_training_identity=identify)
+    candidate = suites(read_json(cand), read_json(cand.parent / "session-config.json"),
+                       include_training_identity=identify)
     report = describe(reference, candidate)
     if args.require_fixed_opponent and not report["fixed_opponent_verified_for_all_shared_suites"]:
         parser.error("fixed opponent artifacts cannot be verified for every matched suite")
@@ -369,6 +485,13 @@ def main():
         "controlled_environment_verified_for_all_shared_suites"
     ]:
         parser.error("matching opponent and source assets cannot be verified for every matched suite")
+    if args.noninferiority_margin is not None:
+        try:
+            report["heldout_noninferiority"] = heldout_noninferiority(
+                report, args.noninferiority_margin, args.confidence,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     print(json.dumps(report, sort_keys=True, indent=2))
 
 
