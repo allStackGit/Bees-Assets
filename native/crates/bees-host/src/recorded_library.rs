@@ -177,9 +177,10 @@ fn completed_quick_battles(directory: &Path, include_rematches: bool)
 /// map or fleet. The full trace loader validates these frozen bytes at play.
 fn frozen_quick_battle_source(folder:&Path)->Option<PathBuf> {
     let run=folder.join("replay-source-run.json");
-    let meta=fs::symlink_metadata(&run).ok()?;
-    if !meta.file_type().is_file() || meta.len()>1024*1024 {return None;}
-    let document:Value=serde_json::from_slice(&fs::read(&run).ok()?).ok()?;
+    let (_, bytes) = super::private_file::read_bounded_regular_file(
+        &run, 1024 * 1024, "frozen native replay source",
+    ).ok()?;
+    let document: Value = serde_json::from_slice(&bytes).ok()?;
     let levels=document["levels"].as_array()?;
     if levels.len()!=1 {return None;}
     let matrix = document["collision_matrix"].as_str();
@@ -383,11 +384,9 @@ fn list_career_replays(
                 if !complete_or_recover_trace(&run) { continue; }
 
                 let setup = battle_path.join("campaign-replay-setup.json");
-                let Ok(metadata) = fs::symlink_metadata(&setup) else { continue };
-                if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&setup) else { continue };
+                let Ok((_, bytes)) = super::private_file::read_bounded_regular_file(
+                    &setup, 256 * 1024, "native replay setup",
+                ) else { continue };
                 let Ok(stored): Result<Value, _> = serde_json::from_slice(&bytes) else {
                     continue;
                 };
