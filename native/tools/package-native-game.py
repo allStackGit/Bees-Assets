@@ -1275,7 +1275,7 @@ def linux_release_executables(names):
             (name in binaries or name.endswith(".sh"))}
 
 
-def verify_native_package(directory: Path) -> dict:
+def verify_native_package(directory: Path, *, _extracted_digests=None) -> dict:
     """Verify every released byte and that game/model links are self-contained.
 
     This is a portable transfer-integrity check, not a cryptographic
@@ -1321,6 +1321,8 @@ def verify_native_package(directory: Path) -> dict:
             actual.add(file.relative_to(directory).as_posix())
     if actual != set(expected):
         raise ValueError("native release inventory does not match its files")
+    if _extracted_digests is not None and set(_extracted_digests) != actual | {"manifest.json"}:
+        raise ValueError("native archive extraction inventory changed")
     if any(f"native/tools/{name}" not in expected for name in RELEASE_TOOL_SOURCES):
         raise ValueError("native release lacks required verification tools")
     policy_runtime = manifest.get("policy_runtime", False)
@@ -1333,11 +1335,20 @@ def verify_native_package(directory: Path) -> dict:
         file = directory / name
         if file.stat().st_size != size:
             raise ValueError(f"native release asset length changed: {name}")
-        sha = hashlib.sha256()
-        with file.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                sha.update(block)
-        if sha.hexdigest() != digest:
+        if _extracted_digests is None:
+            sha = hashlib.sha256()
+            with file.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    sha.update(block)
+            actual_digest = sha.hexdigest()
+        else:
+            # The private extraction already hashed the bytes as they were
+            # written. Check that the extracted file has not since changed.
+            actual_digest, snapshot = _extracted_digests[name]
+            metadata = file.stat()
+            if (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns) != snapshot:
+                raise ValueError(f"native extracted asset changed: {name}")
+        if actual_digest != digest:
             raise ValueError(f"native release asset hash changed: {name}")
 
     verify_presentation_assets(directory, manifest, expected)
@@ -1646,17 +1657,27 @@ def verify_native_archive(archive: Path) -> dict:
 
         with tempfile.TemporaryDirectory(prefix="bees-native-verify-") as temporary:
             root = Path(temporary)
+            extracted = {}
             for member in members:
                 destination = root.joinpath(*PurePosixPath(member.filename).parts)
                 if member.is_dir():
                     destination.mkdir(parents=True, exist_ok=True)
                     continue
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256()
                 with source.open(member) as payload, destination.open("xb") as output:
-                    shutil.copyfileobj(payload, output, 1024 * 1024)
+                    for block in iter(lambda: payload.read(1024 * 1024), b""):
+                        digest.update(block)
+                        output.write(block)
                 if os.name == "posix" and member.filename in linux_release_executables((member.filename,)):
                     destination.chmod(0o755)
-            return verify_native_package(root)
+                metadata = destination.stat()
+                if metadata.st_size != member.file_size:
+                    raise ValueError(f"native archive entry length changed: {member.filename}")
+                extracted[member.filename] = (digest.hexdigest(), (
+                    metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
+                ))
+            return verify_native_package(root, _extracted_digests=extracted)
 
 
 def main() -> None:
