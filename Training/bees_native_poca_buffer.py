@@ -160,7 +160,9 @@ class NativePocaField(list):
         if not self:
             return
         try:
-            np.stack(self, axis=0, out=destination, casting="unsafe")
+            # NumPy 1.23 supports stack(out=...) but has no casting
+            # argument. Incompatible dtypes use the validated fallback.
+            np.stack(self, axis=0, out=destination)
             return
         except (TypeError, ValueError):
             # Validate rows individually when stack cannot use the destination
