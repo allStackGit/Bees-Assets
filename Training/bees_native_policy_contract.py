@@ -90,3 +90,29 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
         BEES_WEAPON_AIM_ACTIONS_PER_SLOT,
     ).reshape(activity.shape[0], -1)
     return activity
+
+
+_NATIVE_DEVICE = None
+
+
+def configure_native_device(device, *, threads=None):
+    """Set the learner's device before creating any modules or worker threads."""
+    import os
+    import torch
+
+    if threads is None:
+        threads = max(1, min((os.cpu_count() or 2) // 2, 4))
+    torch.set_num_threads(threads)
+    global _NATIVE_DEVICE
+    _NATIVE_DEVICE = torch.device(device)
+    torch.set_default_dtype(torch.float32)
+    torch.set_default_device(_NATIVE_DEVICE if _NATIVE_DEVICE.type == "cuda" else None)
+    return _NATIVE_DEVICE
+
+
+def default_device():
+    if _NATIVE_DEVICE is not None:
+        return _NATIVE_DEVICE
+    from mlagents.torch_utils import default_device as legacy_device
+
+    return legacy_device()

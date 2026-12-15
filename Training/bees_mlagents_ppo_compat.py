@@ -358,7 +358,7 @@ def _poca_nsight_claim_minibatch() -> bool:
     global _POCA_NSIGHT_CAPTURE_CLAIMED
     if os.environ.get("BEES_POCA_NSIGHT_SAMPLE") != "1":
         return False
-    from mlagents.torch_utils import torch
+    import torch
 
     if not torch.cuda.is_available():
         return False
@@ -373,7 +373,7 @@ def _poca_nsight_begin(name: str) -> bool:
     """Annotate CUDA work only during the explicitly requested sample."""
     if not getattr(_POCA_NSIGHT_STATE, "active", False):
         return False
-    from mlagents.torch_utils import torch
+    import torch
 
     torch.cuda.nvtx.range_push(name)
     return True
@@ -381,7 +381,7 @@ def _poca_nsight_begin(name: str) -> bool:
 
 def _poca_nsight_end(active: bool) -> None:
     if active:
-        from mlagents.torch_utils import torch
+        import torch
 
         torch.cuda.nvtx.range_pop()
 
@@ -404,7 +404,7 @@ def _start_poca_one_update_profile():
             return None
         _POCA_PROFILE_CLAIMED = True
 
-    from mlagents.torch_utils import torch
+    import torch
 
     activities = [torch.profiler.ProfilerActivity.CPU]
     if torch.cuda.is_available():
@@ -552,7 +552,7 @@ def _bees_masked_behavioral_cloning_loss(
 ):
     """BC loss that excludes movement/weapon actions with no physical effect."""
 
-    from mlagents.torch_utils import torch
+    import torch
     from mlagents.trainers.torch_entities.utils import ModelUtils
 
     action_spec = policy.behavior_spec.action_spec
@@ -675,7 +675,7 @@ def _bees_masked_behavioral_cloning_loss(
 def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks):
     """Mirror ML-Agents 1.1.0 action statistics while excluding nonexistent aim slots."""
 
-    from mlagents.torch_utils import torch
+    import torch
     from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
 
     entropies = []
@@ -778,7 +778,7 @@ def _build_bees_policy_dimension_mask(
 ):
     """Build PPO loss weights that omit action dimensions with no physical effect."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     if action_masks is None or not _is_bees_action_spec(action_spec):
         return None
@@ -874,7 +874,7 @@ def _trust_region_policy_loss_with_dimension_mask(
 ):
     """PPO/POCA loss with inactive actions and optional group-size weighting."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     advantage = advantages.unsqueeze(-1)
     r_theta = torch.exp(log_probs - old_log_probs)
@@ -1444,7 +1444,7 @@ class _PocaUpdateHardwareProfiler:
                 self._process = None
 
         try:
-            from mlagents.torch_utils import torch
+            import torch
 
             if self._gpu_diagnostics_enabled and torch.cuda.is_available():
                 device = int(torch.cuda.current_device())
@@ -1643,7 +1643,7 @@ class _PocaUpdateHardwareProfiler:
             result["pstate"] = max(set(pstates), key=pstates.count)
 
         try:
-            from mlagents.torch_utils import torch
+            import torch
 
             if self._gpu_diagnostics_enabled and torch.cuda.is_available():
                 device = int(torch.cuda.current_device())
@@ -1901,7 +1901,7 @@ def _poca_cuda_timing_begin(label):
         return None
 
     try:
-        from mlagents.torch_utils import torch
+        import torch
 
         if not torch.cuda.is_available():
             return None
@@ -1937,7 +1937,7 @@ def _poca_flush_cuda_timings():
         return
 
     try:
-        from mlagents.torch_utils import torch
+        import torch
 
         torch.cuda.synchronize()
         for label, start, end in events:
@@ -2071,7 +2071,7 @@ def _poca_group_obs_tensors_from_buffer(
     """
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
     from bees_native_poca_buffer import (
         NativePocaBuffer, NativePocaObservationPrefix,
     )
@@ -2160,7 +2160,7 @@ def _evaluate_poca_trajectory_batch(
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
-    from mlagents.torch_utils import torch
+    import torch
     from bees_native_structure import (
         reset_training_slot_limits,
         set_training_slot_limits,
@@ -2189,7 +2189,7 @@ def _evaluate_poca_trajectory_batch(
     try:
         with torch.no_grad():
             with learner_stage("trajectory.current_observations"):
-                from mlagents.torch_utils import default_device
+                from bees_native_policy_contract import default_device
 
                 current_obs = [
                     current_observations_cpu.to(
@@ -2624,7 +2624,7 @@ def _poca_cpu_tensor(values, dtype):
     """Materialize one update-buffer field once on CPU for repeated PPO epochs."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     with learner_stage("ppo.tensor.numpy_contiguous"):
         array = np.ascontiguousarray(np.asarray(values))
@@ -2647,7 +2647,7 @@ def _poca_bounded_observation_tensor(field, observation_shape):
     """Copy fixed-shape ML-Agents observation rows directly to one CPU tensor."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     shape = tuple(int(dimension) for dimension in observation_shape)
     rows = len(field)
@@ -2786,7 +2786,7 @@ def _build_poca_group_obs_cache(
     """
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
     from bees_native_poca_buffer import (
         NativePocaBuffer, NativePocaObservationPrefix,
     )
@@ -3209,7 +3209,7 @@ def _select_poca_ragged_group_obs(
     """
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     if not isinstance(
         source,
@@ -3326,7 +3326,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     """Tensorize PPO fields once and release source rows as soon as they are copied."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
     from bees_native_poca_buffer import (
         NativePocaBuffer,
         NativePocaFieldKey as FieldKey,
@@ -3630,6 +3630,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
 
     return {
         "size": size,
+        "native_buffer": native_buffer,
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
         "factorized_group_obs": factorized_group_obs,
@@ -3708,7 +3709,7 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
 def _poca_tensor_cache_nbytes(value) -> int:
     """Count unique torch tensor storage represented by a nested cache structure."""
 
-    from mlagents.torch_utils import torch
+    import torch
     seen = set()
 
     def visit(item):
@@ -3730,7 +3731,7 @@ def _poca_tensor_cache_nbytes(value) -> int:
 def _poca_move_cache_tensors(value, device):
     """Recursively move only torch tensors, leaving numpy metadata on CPU."""
 
-    from mlagents.torch_utils import torch
+    import torch
     if isinstance(value, torch.Tensor):
         return value.to(device=device)
     if isinstance(value, dict):
@@ -3770,7 +3771,8 @@ def _poca_cpu_group_prepare_requested(cache) -> bool:
 def _promote_poca_update_tensor_cache(cache):
     """Keep the complete PPO tensor cache on GPU when VRAM can safely hold it."""
 
-    from mlagents.torch_utils import default_device, torch
+    from bees_native_policy_contract import default_device
+    import torch
 
     if cache is None:
         return cache, {
@@ -3907,8 +3909,12 @@ def _select_poca_update_tensor_cache(
     """Gather one shuffled PPO minibatch from the materialized cache."""
 
     import numpy as np
-    from mlagents.torch_utils import default_device, torch
-    from mlagents.trainers.torch_entities.agent_action import AgentAction
+    from bees_native_policy_contract import default_device
+    import torch
+    if cache.get("native_buffer", False):
+        from bees_native_poca_optimizer import NativePocaAction as AgentAction
+    else:
+        from mlagents.trainers.torch_entities.agent_action import AgentAction
 
     indices = np.asarray(indices, dtype=np.int64)
     device = default_device() if device_override is None else device_override
@@ -4082,7 +4088,7 @@ def _poca_prepare_compact_group_obs(
     """Select only real group rows on CPU; leave minibatch padding for CUDA."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     if not isinstance(
         source,
@@ -4218,7 +4224,7 @@ def _poca_transfer_prepared_group_obs_compact(
 def _poca_expand_prepared_group_obs(prepared, device):
     """Pad compact prepared rows on the target device in POCA's expected shape."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     if not isinstance(prepared, _PocaPreparedGroupObs):
         return []
@@ -4302,7 +4308,7 @@ def _poca_group_obs_uses_dedup(prepared, dedup_plan):
 def _poca_group_obs_placeholders(prepared, device, dedup_plan):
     """Create only POCA's NaN-validity surface when exact dedup mappings own values."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     if not _poca_group_obs_uses_dedup(prepared, dedup_plan):
         return None
@@ -4336,7 +4342,7 @@ def _poca_select_group_prepare_source(source, indices):
     """Select CPU observations used by group padding and row deduplication."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     indices = np.asarray(indices, dtype=np.int64)
     index_tensor = torch.as_tensor(indices, dtype=torch.long)
@@ -4487,7 +4493,7 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
     """Build exact occupied-slot indices on CPU for structured training."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
     from bees_native_structure import (
         ALLY_COUNT,
         ALLY_SIZE,
@@ -4649,7 +4655,7 @@ def _poca_build_observation_dedup_plan(cached):
     """
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
     from bees_native_structure import (
         EPISODE_PROGRESS_INDEX,
         FACTION_INDEX,
@@ -4780,7 +4786,7 @@ def _poca_build_observation_dedup_plan(cached):
 def _poca_transform_selected_minibatch(value, tensor_transform):
     """Apply one tensor transform while preserving AgentAction/container shape."""
 
-    from mlagents.torch_utils import torch
+    import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
 
     if isinstance(value, torch.Tensor):
@@ -4832,7 +4838,7 @@ def _poca_transform_selected_minibatch(value, tensor_transform):
 
 
 def _poca_pin_selected_minibatch(cached):
-    from mlagents.torch_utils import torch
+    import torch
 
     def pin(tensor):
         if tensor.device.type == "cpu" and not tensor.is_pinned():
@@ -4874,7 +4880,7 @@ def _poca_expand_dedup_encoding(
 ):
     """Fan unique encoded rows back to their exact POCA member positions."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     mapping = mapping.to(
         device=unique_encoded.device,
@@ -4911,7 +4917,7 @@ def _poca_expand_dedup_encoding(
 def _poca_cuda_streams(count: int):
     """Reuse non-default CUDA streams for opt-in intra-minibatch parallelism."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     if count <= 0 or not torch.cuda.is_available():
         return ()
@@ -4949,7 +4955,7 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
     """Advance POCA's running max-agent normalizer before parallel critic branches."""
 
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     body = getattr(getattr(optimizer, "critic", None), "network_body", None)
     current = getattr(body, "_current_max_agents", None)
@@ -4989,8 +4995,12 @@ def _poca_parallel_forward(
     if opts.stream_shards <= 1 and not opts.critic_baseline_overlap:
         return None
 
-    from mlagents.torch_utils import torch
-    from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
+    import torch
+    from bees_native_actor import NativeBeesActor, NativeBeesLogProbs
+    if isinstance(optimizer.policy.actor, NativeBeesActor):
+        ActionLogProbs = NativeBeesLogProbs
+    else:
+        from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
     from bees_native_structure import (
         reset_training_faction_rows,
         set_training_faction_rows,
@@ -5283,7 +5293,8 @@ class _PocaCpuMinibatchPreparer:
 
     def __init__(self, cache):
         from concurrent.futures import ThreadPoolExecutor
-        from mlagents.torch_utils import default_device, torch
+        from bees_native_policy_contract import default_device
+        import torch
 
         self.cache = cache
         self.device = default_device()
@@ -5343,7 +5354,7 @@ class _PocaCpuMinibatchPreparer:
         return self.executor.submit(self._prepare, copied)
 
     def _prepare(self, indices):
-        from mlagents.torch_utils import torch
+        import torch
 
         started = time.perf_counter()
         observation_source = _poca_select_group_prepare_source(
@@ -5502,7 +5513,8 @@ class _PocaMinibatchPrefetcher:
 
     def __init__(self, cache):
         from concurrent.futures import ThreadPoolExecutor
-        from mlagents.torch_utils import default_device, torch
+        from bees_native_policy_contract import default_device
+        import torch
 
         self.cache = cache
         self.device = default_device()
@@ -5526,7 +5538,7 @@ class _PocaMinibatchPrefetcher:
         return self.executor.submit(self._prepare, copied)
 
     def _prepare(self, indices):
-        from mlagents.torch_utils import torch
+        import torch
 
         with torch.cuda.stream(self.stream):
             start = torch.cuda.Event(enable_timing=True)
@@ -5567,7 +5579,7 @@ class _PocaMinibatchPrefetcher:
 def _poca_prepare_cuda_capturable_adam(optimizer) -> bool:
     """Keep CUDA Adam step state on-device without resetting optimizer history."""
 
-    from mlagents.torch_utils import torch
+    import torch
 
     if not isinstance(optimizer, torch.optim.Adam) or not optimizer.param_groups:
         return False
@@ -5661,7 +5673,7 @@ def _poca_cuda_graph_bucket(value: int, quantum: int, maximum: int) -> int:
 
 def _poca_build_faction_cuda_graph_plan(cached, reference):
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     rows = cached.get("faction_rows") if cached is not None else None
     if not isinstance(rows, dict):
@@ -5700,7 +5712,7 @@ def _poca_build_faction_cuda_graph_plan(cached, reference):
 
 def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
     import numpy as np
-    from mlagents.torch_utils import torch
+    import torch
 
     counts = np.asarray(groupmate_counts, dtype=np.int32)
     batch_size = int(reference.shape[0])
@@ -5822,7 +5834,7 @@ def _poca_full_cuda_graph_signature(
 
 
 def _poca_copy_full_cuda_graph_inputs(static, live) -> None:
-    from mlagents.torch_utils import torch
+    import torch
 
     with torch.no_grad():
         for target, source in zip(
@@ -5904,8 +5916,7 @@ def _poca_full_cuda_graph_update(
         return None
     optimizer._bees_full_cuda_graph_managed = False
 
-    from mlagents.torch_utils import torch
-    from mlagents.trainers.torch_entities.utils import ModelUtils
+    import torch
     from bees_native_structure import (
         reset_training_faction_graph_plan,
         set_training_faction_graph_plan,
@@ -6196,36 +6207,45 @@ def _poca_full_cuda_graph_update(
             memories=[],
             sequence_length=poca_optimizer.policy.sequence_length,
         )
-        baseline_loss = ModelUtils.trust_region_value_loss(
-            baselines,
-            static["old_baselines"],
-            static["returns"],
-            decay_eps,
-            static["loss_masks"],
-        )
-        value_loss = ModelUtils.trust_region_value_loss(
-            values,
-            static["old_values"],
-            static["returns"],
-            decay_eps,
-            static["loss_masks"],
-        )
-        policy_loss = ModelUtils.trust_region_policy_loss(
-            static["advantages"],
-            log_probs,
-            static["old_log_probs"],
-            static["loss_masks"],
-            decay_eps,
-        )
-        loss = (
-            policy_loss
-            + 0.5 * (value_loss + 0.5 * baseline_loss)
-            - decay_bet
-            * ModelUtils.masked_mean(
-                entropy,
+        from bees_native_actor import NativeBeesActor
+        if isinstance(poca_optimizer.policy.actor, NativeBeesActor):
+            from bees_native_poca_optimizer import (
+                native_poca_policy_loss, native_poca_value_loss, native_poca_weighted_mean,
+            )
+
+            baseline_loss, _ = native_poca_value_loss(
+                baselines, static["old_baselines"], static["returns"], decay_eps,
+                static["loss_masks"], static["sample_weights"],
+            )
+            value_loss, _ = native_poca_value_loss(
+                values, static["old_values"], static["returns"], decay_eps,
+                static["loss_masks"], static["sample_weights"],
+            )
+            policy_loss, _ = native_poca_policy_loss(
+                static["advantages"], log_probs, static["old_log_probs"],
+                static["loss_masks"], decay_eps, static["dimension_mask"],
+                static["sample_weights"],
+            )
+            entropy_mean, _ = native_poca_weighted_mean(
+                entropy, static["loss_masks"], static["sample_weights"],
+            )
+        else:
+            from mlagents.trainers.torch_entities.utils import ModelUtils
+
+            baseline_loss = ModelUtils.trust_region_value_loss(
+                baselines, static["old_baselines"], static["returns"], decay_eps,
                 static["loss_masks"],
             )
-        )
+            value_loss = ModelUtils.trust_region_value_loss(
+                values, static["old_values"], static["returns"], decay_eps,
+                static["loss_masks"],
+            )
+            policy_loss = ModelUtils.trust_region_policy_loss(
+                static["advantages"], log_probs, static["old_log_probs"],
+                static["loss_masks"], decay_eps,
+            )
+            entropy_mean = ModelUtils.masked_mean(entropy, static["loss_masks"])
+        loss = policy_loss + 0.5 * (value_loss + 0.5 * baseline_loss) - decay_bet * entropy_mean
         loss.backward()
         if optimizer_step:
             optimizer.step()
@@ -6334,7 +6354,7 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
     """Execute Adam eagerly or replay a captured CUDA optimizer step."""
 
     opts = _POCA_OPTIMIZATIONS
-    from mlagents.torch_utils import torch
+    import torch
 
     parameters = [
         parameter
@@ -6364,7 +6384,7 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
         optimizer.step()
         return
 
-    from mlagents.torch_utils import torch
+    import torch
 
     if not torch.cuda.is_available():
         optimizer.step()
@@ -6622,7 +6642,8 @@ def install_inactive_continuous_action_masking(
         # implicit tensors. Do not call torch.set_default_device() here: in PyTorch
         # 2.1.x that function owns one global DeviceContext and attempts to exit the
         # trainer thread's context from this worker thread.
-        from mlagents.torch_utils import default_device, torch
+        from bees_native_policy_contract import default_device
+        import torch
 
         device = default_device()
         _POCA_ASYNC_UPDATE_STATE.buffer = frozen_buffer
@@ -7082,7 +7103,7 @@ def install_inactive_continuous_action_masking(
         # Under CUDA graph capture those dimensions become Tensor objects, while
         # Tensor.permute() requires Python ints. Keep the exact masked-mean
         # algebra but make the dimension order static Python metadata.
-        from mlagents.torch_utils import torch
+        import torch
 
         sample_weights = getattr(
             _POLICY_DIMENSION_MASK_STATE,
@@ -7132,7 +7153,7 @@ def install_inactive_continuous_action_masking(
                     loss_masks,
                     epsilon,
                 )
-            from mlagents.torch_utils import torch
+            import torch
 
             advantage = advantages.unsqueeze(-1)
             r_theta = torch.exp(log_probs - old_log_probs)
@@ -7175,7 +7196,7 @@ def install_inactive_continuous_action_masking(
         done,
         agent_id="",
     ):
-        from mlagents.torch_utils import torch
+        import torch
         from bees_native_structure import (
             reset_training_slot_limits,
             set_training_slot_limits,
@@ -7515,7 +7536,7 @@ def install_continuous_sigma_guard(
     if not math.isfinite(max_sigma) or max_sigma <= 0.0:
         raise ValueError(f"max_sigma must be finite and positive; got {max_sigma!r}.")
 
-    from mlagents.torch_utils import torch
+    import torch
     from mlagents.trainers.torch_entities.distributions import GaussianDistribution
 
     global _ORIGINAL_GAUSSIAN_FORWARD

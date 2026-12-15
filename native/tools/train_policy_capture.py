@@ -23,7 +23,7 @@ _TRAINING_DIRECTORY = str(Path(__file__).resolve().parents[2] / "Training")
 if _TRAINING_DIRECTORY not in sys.path:
     sys.path.insert(0, _TRAINING_DIRECTORY)
 
-from policy_worker import file_sha256, install_bees_actor, stream_sha256
+from policy_worker import file_sha256, stream_sha256
 from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
 from native_training_artifacts import sync_directory, read_pinned_rollout_list
@@ -1908,13 +1908,11 @@ def main(argv=None):
         raise ValueError("resident learner cannot change Torch thread counts")
     import yaml
     from bees_native_poca_update import native_poca_update_policy
-    from mlagents.trainers.settings import TorchSettings
     from bees_native_actor import NativeBeesActor
     from bees_native_policy_contract import NativeBeesBehaviorSpec
-    from mlagents.torch_utils import set_torch_config
-    from bees_mlagents_ppo_compat import (
-        native_poca_optimizer_type,
-    )
+    from bees_native_critic import NativePocaValueNetwork
+    from bees_native_poca_optimizer import create_native_poca_optimizer_type
+    from bees_native_poca_update import masked_poca_update
     from native_poca_round import (
         NativePocaPolicy,
         NativePocaRound,
@@ -1973,15 +1971,8 @@ def main(argv=None):
         torch.distributed.init_process_group(backend, init_method="env://")
     elif int(os.environ.get("WORLD_SIZE", "1")) > 1:
         parser.error("distributed native learner must request the full torchrun world")
-    install_bees_actor(native_runtime=True)
-    from bees_mlagents_ppo_compat import install_value_estimate_key_fix
-    install_value_estimate_key_fix()
-    set_torch_config(TorchSettings(device=str(device)))
-    # Importing ML-Agents initializes its own CPU thread default after the
-    # command-line pool was applied. Restore the caller's explicit lease
-    # budget after that initialization and before constructing the learner.
-    if args.torch_threads is not None:
-        torch.set_num_threads(args.torch_threads)
+    from bees_native_policy_contract import configure_native_device
+    configure_native_device(device, threads=args.torch_threads)
     # Every native CUDA/ROCm PPO minibatch previously forced multiple
     # GPU-to-CPU scalar synchronizations for diagnostic losses and
     # centralized-critic normalization. Delay detached statistics until
@@ -1992,10 +1983,6 @@ def main(argv=None):
     learner_execution = configure_poca_learner_optimizations(
         sync_cleanup=(device.type == "cuda"),
     )
-    # ML-Agents selects CUDA at import on GPU hosts. Its CPU setting does
-    # not clear that PyTorch default, so implicit critic tensors can still
-    # land on CUDA. Reset it for CPU and retain the explicit CUDA index.
-    torch.set_default_device(device if device.type == "cuda" else None)
     trainer_config_bytes = args.config.read_bytes()
     trainer_config_sha = hashlib.sha256(trainer_config_bytes).hexdigest()
     trainer_document = yaml.safe_load(trainer_config_bytes.decode("utf-8"))
@@ -2085,7 +2072,7 @@ def main(argv=None):
             device,
         )
 
-    optimizer_type = native_poca_optimizer_type()
+    optimizer_type = create_native_poca_optimizer_type(NativePocaValueNetwork, masked_poca_update)
 
     def optimizer_factory(policy):
         return optimizer_type(policy, native_optimizer_config)

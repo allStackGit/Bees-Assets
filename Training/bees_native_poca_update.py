@@ -594,7 +594,7 @@ def native_poca_update_policy(self):
                     and _poca_nsight_claim_minibatch()
                 )
                 if nsight_sample:
-                    from mlagents.torch_utils import torch
+                    import torch
 
                     torch.cuda.nvtx.range_push("BeesPpoSample")
                     _POCA_NSIGHT_STATE.active = True
@@ -685,7 +685,8 @@ def native_poca_update_policy(self):
         # Preserve the pre-existing update-completion barrier when CUDA timing
         # events are disabled. The async PPO future publishes policy weights
         # to the main trainer thread only after this update returns.
-        from mlagents.torch_utils import default_device, torch
+        from bees_native_policy_contract import default_device
+        import torch
 
         if getattr(default_device(), "type", None) == "cuda":
             torch.cuda.synchronize()
@@ -909,7 +910,7 @@ def native_poca_update_policy(self):
     if stats_reporter is not None:
         for stat, stat_list in batch_update_stats.items():
             if stat_list and hasattr(stat_list[0], "detach"):
-                from mlagents.torch_utils import torch
+                import torch
 
                 stat_value = float(
                     torch.stack([value.detach() for value in stat_list])

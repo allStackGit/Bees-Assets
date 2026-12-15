@@ -25,12 +25,15 @@ from native_training_artifacts import (atomic_json, file_sha256, sync_directory,
                                        verify_frozen_stage_assets)
 from native_training_holdout import write_native_holdout
 from policy_worker import (
-    checked_manifest, install_bees_actor,
+    checked_manifest,
 )
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 
 
 ROOT = Path(__file__).resolve().parents[2]
+_TRAINING_DIRECTORY = str(ROOT / "Training")
+if _TRAINING_DIRECTORY not in sys.path:
+    sys.path.insert(0, _TRAINING_DIRECTORY)
 DEFAULT_CONFIG = ROOT / "Training" / "rl_1v1_config.yaml"
 U64 = 1 << 64
 
@@ -226,18 +229,14 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
     trainer_config_digest = file_sha256(trainer_config)
     import torch
     import yaml
-    from mlagents.trainers.settings import TorchSettings
-    from mlagents.torch_utils import set_torch_config
-
-    install_bees_actor(native_runtime=True)
     from bees_native_actor import NativeBeesActor
-    from bees_native_policy_contract import NativeBeesBehaviorSpec
-    from bees_mlagents_ppo_compat import install_value_estimate_key_fix
-    install_value_estimate_key_fix()
-    set_torch_config(TorchSettings(device="cpu"))
-    torch.set_default_device(None)
+    from bees_native_critic import NativePocaValueNetwork
+    from bees_native_policy_contract import NativeBeesBehaviorSpec, configure_native_device
+    from bees_native_poca_optimizer import create_native_poca_optimizer_type
+    from bees_native_poca_update import masked_poca_update
+
+    configure_native_device("cpu")
     document = yaml.safe_load(trainer_config.read_text(encoding="utf-8"))
-    from bees_mlagents_ppo_compat import native_poca_optimizer_type
     from native_poca_round import NativePocaPolicy, NativePocaSettings
 
     native_settings = NativePocaSettings.from_document(document)
@@ -332,7 +331,8 @@ def bootstrap(output: Path, trainer_config: Path, seed: int, slots: list[int],
         {"conditional_sigma": False, "tanh_squash": False},
         "cpu",
     )
-    optimizer = native_poca_optimizer_type()(
+    optimizer_type = create_native_poca_optimizer_type(NativePocaValueNetwork, masked_poca_update)
+    optimizer = optimizer_type(
         policy, native_settings.optimizer_config,
     )
     modules = {**policy.get_modules(), **optimizer.get_modules()}
