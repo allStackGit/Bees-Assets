@@ -463,6 +463,7 @@ class NativePocaRound:
         from bees_native_poca_optimizer import (
             NativePocaExtrinsicRewardProvider,
             native_poca_lambda_return,
+            native_poca_lambda_return_inplace,
         )
 
         from bees_native_poca_buffer import (
@@ -501,25 +502,46 @@ class NativePocaRound:
 
         global_advantages = None
         advantage_count = 0
+
+        def float32_field_view(field):
+            view = getattr(field, "_numeric_array_view", None)
+            if callable(view):
+                values = view()
+                if (values is not None and values.ndim == 1 and
+                        values.dtype == np.float32):
+                    return values
+            return None
+
         for name, reward_signal in reward_signals.items():
-            local_rewards = np.asarray(
-                trajectory_buffer[("rewards", name)], dtype=np.float32,
-            )
-            baseline = np.asarray(
-                trajectory_buffer[("baselines", name)], dtype=np.float32,
-            )
-            values = np.asarray(
-                trajectory_buffer[("returns", name)], dtype=np.float32,
-            )
-            returns = native_poca_lambda_return(
-                local_rewards,
-                values,
-                reward_signal.gamma,
-                self.lambd,
-                value_next[name],
-            )
+            reward_field = trajectory_buffer[("rewards", name)]
+            baseline_field = trajectory_buffer[("baselines", name)]
+            values_field = trajectory_buffer[("returns", name)]
+            local_rewards = float32_field_view(reward_field)
+            if local_rewards is None:
+                local_rewards = np.asarray(reward_field, dtype=np.float32)
+            baseline = float32_field_view(baseline_field)
+            if baseline is None:
+                baseline = np.asarray(baseline_field, dtype=np.float32)
+            values = float32_field_view(values_field)
+            if values is None:
+                values = np.asarray(values_field, dtype=np.float32)
+                returns = native_poca_lambda_return(
+                    local_rewards,
+                    values,
+                    reward_signal.gamma,
+                    self.lambd,
+                    value_next[name],
+                )
+                values_field.set(returns)
+            else:
+                returns = native_poca_lambda_return_inplace(
+                    local_rewards,
+                    values,
+                    reward_signal.gamma,
+                    self.lambd,
+                    value_next[name],
+                )
             advantage = returns - baseline
-            trajectory_buffer[("returns", name)].set(returns)
             trajectory_buffer[("advantage", name)].set(advantage)
             if global_advantages is None:
                 global_advantages = np.array(

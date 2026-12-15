@@ -73,6 +73,23 @@ def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next
     return returns
 
 
+def native_poca_lambda_return_inplace(
+    rewards, value_estimates, gamma, lambd, value_next,
+):
+    """Replace a native contiguous value row with POCA returns in place."""
+    next_value_estimate = value_estimates[-1]
+    value_estimates[-1] = rewards[-1] + gamma * value_next
+    for index in reversed(range(rewards.size - 1)):
+        current_value_estimate = value_estimates[index]
+        value_estimates[index] = (
+            gamma * lambd * value_estimates[index + 1]
+            + rewards[index]
+            + (1 - lambd) * gamma * next_value_estimate
+        )
+        next_value_estimate = current_value_estimate
+    return value_estimates
+
+
 class NativePocaDecayedValue:
     """Constant or linear POCA schedule owned by the native learner."""
 
