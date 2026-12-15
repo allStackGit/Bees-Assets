@@ -165,7 +165,7 @@ class NativePocaTrajectory:
             return self._interrupted
         return self.steps[-1].interrupted
 
-    def to_poca_buffer(self, *, include_next_observations=True):
+    def to_poca_buffer(self, *, include_bootstrap_fields=True):
         """Write the native learner's POCA row contract into its buffer."""
         import numpy as np
 
@@ -189,26 +189,34 @@ class NativePocaTrajectory:
         observation_field = buffer[(ObservationPrefix.OBSERVATION, 0)]
         next_observation_field = (
             buffer[(ObservationPrefix.NEXT_OBSERVATION, 0)]
-            if include_next_observations else None
+            if include_bootstrap_fields else None
         )
         group_observation_field = buffer[(ObservationPrefix.GROUP_OBSERVATION, 0)]
         next_group_observation_field = (
             buffer[(ObservationPrefix.NEXT_GROUP_OBSERVATION, 0)]
-            if include_next_observations else None
+            if include_bootstrap_fields else None
         )
         group_continuous_field = buffer[FieldKey.GROUP_CONTINUOUS_ACTION]
         group_discrete_field = buffer[FieldKey.GROUP_DISCRETE_ACTION]
         groupmate_rewards_field = buffer[FieldKey.GROUPMATE_REWARDS]
         group_reward_field = buffer[FieldKey.GROUP_REWARD]
-        group_next_continuous_field = buffer[FieldKey.GROUP_NEXT_CONT_ACTION]
-        group_next_discrete_field = buffer[FieldKey.GROUP_NEXT_DISC_ACTION]
+        group_next_continuous_field = (
+            buffer[FieldKey.GROUP_NEXT_CONT_ACTION] if include_bootstrap_fields else None
+        )
+        group_next_discrete_field = (
+            buffer[FieldKey.GROUP_NEXT_DISC_ACTION] if include_bootstrap_fields else None
+        )
         masks_field = buffer[FieldKey.MASKS]
         done_field = buffer[FieldKey.DONE]
         group_dones_field = buffer[FieldKey.GROUP_DONES]
         continuous_action_field = buffer[FieldKey.CONTINUOUS_ACTION]
         discrete_action_field = buffer[FieldKey.DISCRETE_ACTION]
-        next_continuous_action_field = buffer[FieldKey.NEXT_CONT_ACTION]
-        next_discrete_action_field = buffer[FieldKey.NEXT_DISC_ACTION]
+        next_continuous_action_field = (
+            buffer[FieldKey.NEXT_CONT_ACTION] if include_bootstrap_fields else None
+        )
+        next_discrete_action_field = (
+            buffer[FieldKey.NEXT_DISC_ACTION] if include_bootstrap_fields else None
+        )
         continuous_log_probs_field = buffer[FieldKey.CONTINUOUS_LOG_PROBS]
         discrete_log_probs_field = buffer[FieldKey.DISCRETE_LOG_PROBS]
         action_mask_field = buffer[FieldKey.ACTION_MASK]
@@ -231,15 +239,16 @@ class NativePocaTrajectory:
         masks_field.extend(np.ones(self.step_count, dtype=np.float64))
         if has_memory:
             memory_field.extend([step.memory for step in self.steps])
-        last_action = self.steps[-1].action
-        next_continuous_action_field.extend([
-            *(step.action.continuous for step in self.steps[1:]),
-            _default_zero_action(last_action.continuous.shape, last_action.continuous.dtype),
-        ])
-        next_discrete_action_field.extend([
-            *(step.action.discrete for step in self.steps[1:]),
-            _default_zero_action(last_action.discrete.shape, last_action.discrete.dtype),
-        ])
+        if include_bootstrap_fields:
+            last_action = self.steps[-1].action
+            next_continuous_action_field.extend([
+                *(step.action.continuous for step in self.steps[1:]),
+                _default_zero_action(last_action.continuous.shape, last_action.continuous.dtype),
+            ])
+            next_discrete_action_field.extend([
+                *(step.action.discrete for step in self.steps[1:]),
+                _default_zero_action(last_action.discrete.shape, last_action.discrete.dtype),
+            ])
         next_continuous = None
         next_discrete = None
         next_group_observations = None
@@ -293,8 +302,9 @@ class NativePocaTrajectory:
             if is_last_step and next_group_observation_field is not None:
                 for teammate in self.next_group_obs:
                     next_group_observations.append(teammate)
-            group_next_continuous_field.append(next_continuous)
-            group_next_discrete_field.append(next_discrete)
+            if group_next_continuous_field is not None:
+                group_next_continuous_field.append(next_continuous)
+                group_next_discrete_field.append(next_discrete)
 
             group_observation_field.append(group_observations)
             if next_group_observation_field is not None:
@@ -330,8 +340,8 @@ def prepare_native_poca_trajectory_batch(trajectories):
         for trajectory in trajectories:
             # Bootstrap evaluation reads trajectory.next_obs and
             # trajectory.next_group_obs directly. The feed-forward update
-            # never consumes per-step next observations.
-            buffers.append(trajectory.to_poca_buffer(include_next_observations=False))
+            # never consumes per-step next fields.
+            buffers.append(trajectory.to_poca_buffer(include_bootstrap_fields=False))
             # The buffer owns the required rows now. Release each trajectory's
             # step wrappers before materializing the next one.
             trajectory.release_step_storage()
