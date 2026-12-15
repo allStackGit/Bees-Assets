@@ -6146,7 +6146,7 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
         except torch.cuda.OutOfMemoryError:
             stream.synchronize()
             return
-        cache["_preloaded_observation_pool"] = (resident,resident_fixed,fixed_bytes)
+        cache["_preloaded_static_inputs"] = (resident,resident_fixed,fixed_bytes)
         print("[Bees PPO observation preload] "
               f"bytes={resident.device_bytes+fixed_bytes} seconds={time.perf_counter()-started:.6f}",
               flush=True)
@@ -6427,7 +6427,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # These spans already reside on the critic's GPU. Do not count them
     # as bytes requiring admission or retain them after a CPU fallback.
     critic_spans = cache.pop("_critic_value_spans",None)
-    preload = cache.pop("_preloaded_observation_pool",None)
+    preload = cache.pop("_preloaded_static_inputs",None)
     preloaded,preloaded_fixed,preloaded_fixed_bytes = (
         preload if preload is not None else (None,{},0))
     # Drop the tuple reference too, so rejected previews can free storage.
@@ -11537,12 +11537,10 @@ def _poca_full_cuda_graph_update(
     if not graph_eager:
         # Recurring layouts need not appear consecutively. Do not allocate
         # private pools for every distinct packed layout or probe indefinitely.
-        if bucket_key is not None and state["candidate_signature"] is None:
-            # The cheap bucket has already recurred. Warm this real update
-            # now rather than require another pair of full GPU layouts.
-            # Capture still requires the identical complete warmup signature.
-            state["candidate_signature"] = signature
-            state["candidate_bucket"] = bucket_key
+        # A coarse bucket can recur with different complete layouts (for
+        # example weapon reuse and CSR metadata). Choose a candidate only
+        # after the exact signature recurs, not just the coarse bucket.
+        # Otherwise one rare layout can lock discovery out for the update.
         ready, exhausted = _poca_graph_candidate_ready(state, signature)
         if exhausted:
             _poca_release_full_cuda_graph(optimizer)
@@ -11550,6 +11548,8 @@ def _poca_full_cuda_graph_update(
             return None
         if not ready:
             return None
+        if bucket_key is not None:
+            state["candidate_bucket"] = bucket_key
         # Graphs pin private allocations. Account for the newly owned input
         # buffers and a measured, comparable eager workspace, not just a
         # fixed free-memory threshold. Unknown workspace stays eager.
@@ -14761,7 +14761,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         promotion_started = time.perf_counter()
         with learner_stage("ppo.device_cache_promotion"):
             if requested_secondary_share and tensor_cache is not None:
-                tensor_cache.pop("_preloaded_observation_pool",None)
+                tensor_cache.pop("_preloaded_static_inputs",None)
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache, batch_size=batch_size,
                 previous_workspace=getattr(self.optimizer, "_bees_workspace", None),
