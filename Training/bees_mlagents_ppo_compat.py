@@ -6398,7 +6398,7 @@ class _PocaStagedActionStorage:
                 _poca_compact_group_action_cache(
                     [action for _,action,_ in records],end-first,self.counts[first:end],
                     staged=self,first=first)
-            except (MemoryError,ValueError,RuntimeError):
+            except MemoryError:
                 # No valid marker was published. Discard the ID registry
                 # in case allocation failed partway through its update.
                 # Already published lookups and table rows remain valid.
