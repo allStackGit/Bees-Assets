@@ -1321,6 +1321,16 @@ def _normalize_poca_advantages(
     if weights is None:
         weights = np.ones(advantages.shape[0], dtype=np.float32)
 
+    if isinstance(batch, NativePocaBuffer):
+        from bees_native_poca_optimizer import native_poca_normalize_advantages
+
+        normalized = native_poca_normalize_advantages(advantages, weights)
+        if cached_advantages is None:
+            batch[advantages_key].set(normalized)
+        else:
+            advantages[...] = normalized
+        return normalized
+
     weight_sum = float(weights.sum())
     if weight_sum <= 0.0:
         normalized = np.zeros_like(advantages, dtype=np.float32)

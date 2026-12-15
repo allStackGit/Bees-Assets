@@ -232,6 +232,38 @@ def native_poca_policy_loss(
     return -loss, denominator
 
 
+def native_poca_normalize_advantages(advantages, weights=None):
+    """Standardize native POCA advantages under per-timestep sample weights."""
+    import math
+
+    import numpy as np
+
+    advantages = np.asarray(advantages, dtype=np.float32)
+    if advantages.size == 0:
+        return advantages
+    if weights is None:
+        weights = np.ones(advantages.shape[0], dtype=np.float32)
+    else:
+        weights = np.asarray(weights, dtype=np.float32)
+        if weights.shape != (advantages.shape[0],):
+            raise ValueError("native POCA advantage weights do not match rows")
+
+    weight_sum = float(weights.sum())
+    if weight_sum <= 0.0:
+        return np.zeros_like(advantages, dtype=np.float32)
+
+    scratch = np.empty_like(advantages, dtype=np.float32)
+    np.multiply(weights, advantages, out=scratch)
+    mean = float(np.sum(scratch) / weight_sum)
+    np.subtract(advantages, mean, out=advantages)
+    # Preserve NumPy's left-to-right float32 products with one reusable scratch.
+    np.multiply(weights, advantages, out=scratch)
+    np.multiply(scratch, advantages, out=scratch)
+    variance = float(np.sum(scratch) / weight_sum)
+    advantages /= math.sqrt(max(0.0, variance)) + 1e-10
+    return advantages
+
+
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 
