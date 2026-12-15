@@ -274,29 +274,9 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
 
 /// Publish a complete profile without replacing even an empty directory
 /// created by another process during restore.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn publish_profile_directory(staging: &Path, destination: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = |value: &Path| CString::new(value.as_os_str().as_bytes())
-        .map_err(|_| invalid("native profile path contains a NUL byte"));
-    let staging = path(staging)?;
-    let destination = path(destination)?;
-    // The kernel performs the existence check and rename atomically.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2, libc::AT_FDCWD, staging.as_ptr(),
-            libc::AT_FDCWD, destination.as_ptr(), libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-}
-
-#[cfg(windows)]
-fn publish_profile_directory(staging: &Path, destination: &Path) -> io::Result<()> {
-    // Windows does not replace an existing directory during rename.
-    fs::rename(staging, destination)
+    bees_host::checkpoint_file::publish_new_entry(staging, destination)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

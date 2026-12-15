@@ -338,7 +338,7 @@ pub fn persist_new_json(
             .sync_all()?;
         // Both paths are in the same directory/filesystem. Publication
         // refuses an existing target on Linux and Windows.
-        publish_new_file(&temporary, &target)?;
+        publish_new_entry(&temporary, &target)?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
@@ -413,7 +413,7 @@ fn persist_new_file(
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        publish_new_file(&temporary, &target)?;
+        publish_new_entry(&temporary, &target)?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
@@ -466,13 +466,42 @@ pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
     move_file_windows(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
 }
 
-#[cfg(not(windows))]
-fn publish_new_file(source: &Path, target: &Path) -> io::Result<()> {
+/// Publish a fully synced entry without replacing an existing destination.
+#[cfg(target_os = "linux")]
+pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = |value: &Path| CString::new(value.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"));
+    let source_path = path(source)?;
+    let target_path = path(target)?;
+    // SAFETY: both C strings remain valid for the duration of the syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2, libc::AT_FDCWD, source_path.as_ptr(),
+            libc::AT_FDCWD, target_path.as_ptr(), libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 { return Ok(()); }
+    let error = io::Error::last_os_error();
+    // Older kernels or filesystems may lack renameat2. A hard link still
+    // provides create-only publication for regular checkpoint files.
+    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) &&
+        fs::symlink_metadata(source)?.file_type().is_file()
+    {
+        return fs::hard_link(source, target);
+    }
+    Err(error)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
     fs::hard_link(source, target)
 }
 
 #[cfg(windows)]
-fn publish_new_file(source: &Path, target: &Path) -> io::Result<()> {
+pub fn publish_new_entry(source: &Path, target: &Path) -> io::Result<()> {
     // Omit MOVEFILE_REPLACE_EXISTING to retain create-only publication.
     move_file_windows(source, target, MOVEFILE_WRITE_THROUGH)
 }
