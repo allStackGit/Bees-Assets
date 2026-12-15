@@ -451,6 +451,13 @@ class GroupRewardStore:
         series.pending = GroupRewardSeries()
 
     def materialize(self, series):
+        if not series.spilled:
+            # Transfer ownership on the common short-episode path. No numeric
+            # copy is needed when the series never touched the spool.
+            result = series.pending
+            self.remove_pending(series)
+            series.pending = GroupRewardSeries()
+            return result
         result = GroupRewardSeries()
         count = series.spilled + len(series.pending.ticks)
         result.ticks = array("Q", [0]) * count
