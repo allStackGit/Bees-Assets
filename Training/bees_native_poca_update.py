@@ -7,7 +7,9 @@ module so legacy trainer checkpoints retain the same update path.
 import time
 
 import bees_mlagents_ppo_compat as compat
-from bees_poca_runtime_state import native_distributed_shuffle_seed
+from bees_poca_runtime_state import (
+    native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices,
+)
 from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
 from bees_learner_stall_diagnostics import learner_stage
 from bees_mlagents_ppo_compat import (
@@ -37,7 +39,6 @@ from bees_mlagents_ppo_compat import (
     _poca_flush_cuda_timings,
     _poca_full_cuda_graph_update,
     _poca_groupmate_counts,
-    _poca_groupmate_valid_row_indices,
     _poca_inverse_group_size_weights,
     _poca_nsight_begin,
     _poca_nsight_claim_minibatch,

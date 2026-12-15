@@ -23,6 +23,7 @@ from bees_poca_runtime_state import (
     _poca_cpu_tensor, _poca_bounded_observation_tensor,
     POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES, configure_native_distributed_shuffle,
     POCA_CACHE_MIN_RAM_RESERVE_BYTES, _poca_available_ram_bytes,
+    _poca_groupmate_valid_row_indices, _poca_communication_activity,
     _poca_record_timing, _poca_expand_dedup_encoding,
 )
 from bees_learner_stall_diagnostics import learner_stage
@@ -1016,34 +1017,8 @@ def _compact_factorized_poca_buffer_group_observations(buffer):
     field.set(groups)
 
 
-def _poca_groupmate_valid_row_indices(groupmate_counts):
-    """Return valid minibatch rows for each raw MA-POCA groupmate position."""
-
-    import numpy as np
-
-    if groupmate_counts is None:
-        return None
-    counts = np.asarray(groupmate_counts, dtype=np.int32)
-    if counts.ndim != 1:
-        return None
-    max_groupmates = int(counts.max()) if counts.size else 0
-    return [
-        np.flatnonzero(counts > position).astype(np.int64, copy=False)
-        for position in range(max_groupmates)
-    ]
 
 
-def _poca_communication_activity(groupmate_counts):
-    """Return 1 where at least one live MA-POCA groupmate can receive communication."""
-
-    import numpy as np
-
-    if groupmate_counts is None:
-        return None
-    counts = np.asarray(groupmate_counts, dtype=np.int32)
-    if counts.ndim != 1:
-        return None
-    return (counts > 0).astype(np.float32, copy=False)
 
 
 def _poca_inverse_group_size_weight_array(

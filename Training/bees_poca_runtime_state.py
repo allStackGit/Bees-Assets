@@ -316,3 +316,33 @@ def _poca_available_ram_bytes():
             # aggregate Job Object budget cannot be read.
             return 0
     return available
+
+
+def _poca_groupmate_valid_row_indices(groupmate_counts):
+    """Return valid minibatch rows for each raw MA-POCA groupmate position."""
+
+    import numpy as np
+
+    if groupmate_counts is None:
+        return None
+    counts = np.asarray(groupmate_counts, dtype=np.int32)
+    if counts.ndim != 1:
+        return None
+    max_groupmates = int(counts.max()) if counts.size else 0
+    return [
+        np.flatnonzero(counts > position).astype(np.int64, copy=False)
+        for position in range(max_groupmates)
+    ]
+
+
+def _poca_communication_activity(groupmate_counts):
+    """Return 1 where at least one live MA-POCA groupmate can receive communication."""
+
+    import numpy as np
+
+    if groupmate_counts is None:
+        return None
+    counts = np.asarray(groupmate_counts, dtype=np.int32)
+    if counts.ndim != 1:
+        return None
+    return (counts > 0).astype(np.float32, copy=False)
