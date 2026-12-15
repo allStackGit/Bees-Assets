@@ -492,8 +492,15 @@ def native_poca_average_gradients(poca_optimizer):
         # Pack presence alongside gradients so each dtype needs only one
         # collective. Globally unused parameters must keep grad=None: Adam
         # treats that differently from a zero gradient.
-        presence_array[:] = [parameter.grad is not None for parameter in entries]
-        packed[gradient_size:].copy_(presence_host, non_blocking=True)
+        local_presence = [parameter.grad is not None for parameter in entries]
+        all_local_gradients = all(local_presence)
+        if all_local_gradients:
+            # Keep this path on the device. Reusing a pinned host buffer
+            # before its asynchronous copy completes would race the transfer.
+            packed[gradient_size:].fill_(1)
+        else:
+            presence_array[:] = local_presence
+            packed[gradient_size:].copy_(presence_host, non_blocking=True)
         torch.cat([
             (
                 parameter.grad.detach()
@@ -505,7 +512,13 @@ def native_poca_average_gradients(poca_optimizer):
         if reduced is not packed:
             reduced.copy_(packed)
         distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
-        active = reduced[gradient_size:].tolist()
+        # Every locally present gradient is necessarily globally present.
+        # Avoid synchronizing CUDA to read flags when no parameter is missing
+        # locally. Other ranks may still need the reduced flags.
+        active = (
+            local_presence if all_local_gradients
+            else reduced[gradient_size:].tolist()
+        )
         reduced = reduced[:gradient_size]
         if collective_device != device:
             device_gradients = packed[:gradient_size]
