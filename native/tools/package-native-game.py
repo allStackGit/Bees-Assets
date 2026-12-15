@@ -16,10 +16,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from pathlib import Path, PurePosixPath
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 if __name__ == "__main__":
@@ -1609,14 +1611,68 @@ def verify_native_package(directory: Path) -> dict:
     }
 
 
+def verify_native_archive(archive: Path) -> dict:
+    """Verify a transferred ZIP using the same inventory checks as a directory.
+
+    Extract only regular files into a private temporary directory. No archive
+    member is executed or written outside that directory.
+    """
+    with zipfile.ZipFile(archive) as source:
+        members = source.infolist()
+        if not members or len(members) > 200_000:
+            raise ValueError("native archive has an invalid entry count")
+        total = 0
+        names = set()
+        spellings = {}
+        for member in members:
+            name = member.filename.removesuffix("/") if member.is_dir() else member.filename
+            parts = name.split("/")
+            mode = member.external_attr >> 16
+            if (not name or len(name) > 4096 or len(parts) > 64 or "\\" in name or
+                    any(ord(char) < 32 for char in member.orig_filename) or any(
+                    not part or part in (".", "..") or ":" in part or
+                    part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+                    for part in parts) or member.flag_bits & 1 or
+                    (member.is_dir() and member.file_size != 0) or stat.S_ISLNK(mode) or
+                    (stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR))):
+                raise ValueError(f"unsafe native archive entry: {member.filename}")
+            key = name.casefold()
+            if key in names:
+                raise ValueError(f"duplicate native archive entry: {name}")
+            names.add(key)
+            for index in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:index])
+                previous = spellings.setdefault(prefix.casefold(), prefix)
+                if previous != prefix:
+                    raise ValueError(f"case-conflicting native archive entry: {name}")
+            total += member.file_size
+            if total > 32 * 1024**3:
+                raise ValueError("native archive exceeds the 32 GiB extraction limit")
+
+        with tempfile.TemporaryDirectory(prefix="bees-native-verify-") as temporary:
+            root = Path(temporary)
+            for member in members:
+                destination = root.joinpath(*PurePosixPath(member.filename).parts)
+                if member.is_dir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with source.open(member) as payload, destination.open("xb") as output:
+                    shutil.copyfileobj(payload, output, 1024 * 1024)
+            return verify_native_package(root)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path,
                         help="Existing graphical bees or bees.exe executable")
     parser.add_argument("--output", type=Path,
                         help="New distribution folder; will not overwrite")
-    parser.add_argument("--verify", type=Path,
+    verification = parser.add_mutually_exclusive_group()
+    verification.add_argument("--verify", type=Path,
                         help="verify the file hashes and all game/model dependencies of a transferred native release")
+    verification.add_argument("--verify-archive", type=Path,
+                              help="verify a transferred native release ZIP in a temporary directory")
     content = parser.add_mutually_exclusive_group()
     content.add_argument("--library", type=Path,
                          help="native game library to package (defaults to the built-in library)")
@@ -1643,7 +1699,7 @@ def main() -> None:
     parser.add_argument("--policy-device", choices=("cpu", "cuda"),
                         help="target inference device (cpu works on Linux/Windows, cuda needs supported torch)")
     args = parser.parse_args()
-    if args.verify is not None:
+    if args.verify is not None or args.verify_archive is not None:
         if (args.binary is not None or args.output is not None or
                 args.include_policies or args.include_training or
                 args.rollout_binary is not None or args.manifest_binary is not None or
@@ -1651,8 +1707,10 @@ def main() -> None:
                 args.library is not None or args.original_collection is not None or
                 args.campaign_library is not None or
                 args.challenge_library is not None or args.challenge_unlock_after is not None):
-            parser.error("--verify accepts only the completed distribution directory")
-        print(json.dumps(verify_native_package(args.verify)), flush=True)
+            parser.error("verification accepts only the completed distribution or archive")
+        result = (verify_native_package(args.verify) if args.verify is not None
+                  else verify_native_archive(args.verify_archive))
+        print(json.dumps(result), flush=True)
         return
     if args.binary is None or args.output is None:
         parser.error("create a native release with --binary and --output")
