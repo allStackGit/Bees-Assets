@@ -476,6 +476,22 @@ def read_reused(reader, storage: bytearray, count: int):
     return storage, view
 
 
+def validate_finite_observations(observations, scratch):
+    """Validate every row using a bounded, reusable boolean workspace."""
+    chunk_rows = min(len(observations), 256)
+    if not chunk_rows:
+        return scratch
+    if scratch.shape[0] < chunk_rows:
+        scratch = np.empty((chunk_rows, OBS_FLOATS), dtype=np.bool_)
+    for start in range(0, len(observations), chunk_rows):
+        block = observations[start:start + chunk_rows]
+        finite = scratch[:len(block)]
+        np.isfinite(block, out=finite)
+        if not finite.all():
+            raise ValueError("nonfinite policy observation")
+    return scratch
+
+
 def stream_sha256(artifact) -> str:
     digest = hashlib.sha256()
     for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
@@ -1051,6 +1067,7 @@ def main() -> None:
     writer.flush()
     observation_storage = bytearray()
     metadata_storage = bytearray()
+    finite_scratch = np.empty((0, OBS_FLOATS), dtype=np.bool_)
     while True:
         data = read_exact(reader, HEADER.size)
         if data is None:
@@ -1145,8 +1162,7 @@ def main() -> None:
         observation = np.frombuffer(payload, dtype="<f4").reshape(
             (rows, OBS_FLOATS)
         )
-        if not np.all(np.isfinite(observation)):
-            raise ValueError("nonfinite policy observation")
+        finite_scratch = validate_finite_observations(observation, finite_scratch)
         continuous, discrete, behavior = collect_predictions(
             policy_map, slots, observation, fire, special, allowed, measurements,
             output_buffers, capture_behavior, forward_timings,
