@@ -2035,20 +2035,28 @@ def launch_round(command, log_path, *, finish_optimizer=False):
         raise subprocess.CalledProcessError(code, command)
 
 
-def stop_resident_learner_process(process):
-    """Reap the owned service and release its controller pipe."""
-    if process.stdin is not None and not process.stdin.closed:
-        process.stdin.close()
-    if process.poll() is None:
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.terminate()
+def stop_resident_learner_process(process, job=None):
+    """Reap the service and retire its owned Windows descendants."""
+    try:
+        if process.stdin is not None and not process.stdin.closed:
+            process.stdin.close()
+        if process.poll() is None:
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                if job is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+    finally:
+        # Closing the Job Object also retires ranks if the launcher exited
+        # first. The process handle alone cannot own those descendants.
+        if job is not None:
+            job.close()
+            process.wait()
 
 
 def start_resident_learner_service(root, python, learner_gpus=1, torch_threads=None):
@@ -2075,10 +2083,12 @@ def start_resident_learner_service(root, python, learner_gpus=1, torch_threads=N
     service_environment["PYTHONDONTWRITEBYTECODE"] = "1"
     service_environment["BEES_NATIVE_LEARNER_SERVICE_TOKEN"] = secrets.token_hex(32)
     with service_log.open("ab") as stream:
-        process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=stream,
-            stderr=subprocess.STDOUT, env=service_environment,
-        )
+        options = dict(stdin=subprocess.PIPE, stdout=stream,
+                       stderr=subprocess.STDOUT, env=service_environment)
+        if os.name == "nt":
+            process, job = start_windows_owned_process(command, **options)
+        else:
+            process, job = subprocess.Popen(command, **options), None
     try:
         deadline = time.monotonic() + (30 if learner_gpus == 1 else 180)
         while time.monotonic() < deadline:
@@ -2092,14 +2102,14 @@ def start_resident_learner_service(root, python, learner_gpus=1, torch_threads=N
                         not isinstance(service.get("token"), str) or
                         len(service["token"]) != 64):
                     raise ValueError("resident learner published an invalid local endpoint")
-                return process, ready_file
+                return process, ready_file, job
             code = process.poll()
             if code is not None:
                 raise subprocess.CalledProcessError(code, command)
             time.sleep(0.05)
         raise TimeoutError("resident learner service did not become ready")
     except BaseException:
-        stop_resident_learner_process(process)
+        stop_resident_learner_process(process, job)
         ready_file.unlink(missing_ok=True)
         ready_file.with_suffix(".workers.json").unlink(missing_ok=True)
         raise
@@ -2755,6 +2765,7 @@ def main():
         first_pending_round = len(completed) + 1
         service_process = None
         service_info = None
+        service_job = None
         previous_service_info = os.environ.get("BEES_NATIVE_LEARNER_SERVICE_INFO")
 
         def try_start_resident_service():
@@ -2769,7 +2780,7 @@ def main():
                     "kind": "native_resident_learner_unavailable",
                     "fallback": "one_shot", "error": str(error),
                 }), flush=True)
-                return None, None
+                return None, None, None
 
         def stop_resident_service():
             if previous_service_info is None:
@@ -2777,7 +2788,7 @@ def main():
             else:
                 os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = previous_service_info
             if service_process is not None:
-                stop_resident_learner_process(service_process)
+                stop_resident_learner_process(service_process, service_job)
             if service_info is not None:
                 service_info.unlink(missing_ok=True)
 
@@ -2787,7 +2798,7 @@ def main():
                 not (stop_state is not None and stop_state["stop"]) and
                 not (args.operator_stop_file is not None and
                      args.operator_stop_file.is_file())):
-            service_process, service_info = try_start_resident_service()
+            service_process, service_info, service_job = try_start_resident_service()
             if service_process is not None:
                 os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
                 atexit.register(stop_resident_service)
@@ -2812,9 +2823,9 @@ def main():
             if service_process is not None and service_process.poll() is not None:
                 # Only replace a confirmed exited service between rounds. The
                 # checkpoint is the authority for restoring its learner state.
-                stop_resident_learner_process(service_process)
+                stop_resident_learner_process(service_process, service_job)
                 service_info.unlink(missing_ok=True)
-                service_process, service_info = try_start_resident_service()
+                service_process, service_info, service_job = try_start_resident_service()
                 if service_process is None:
                     os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
                 else:
