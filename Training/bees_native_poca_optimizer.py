@@ -810,6 +810,9 @@ def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
     for row in groupmate_rewards:
         if native_poca_zero_reward_row(row):
             continue
+        shared_validation = getattr(row, "has_finite_scalar_rewards", None)
+        if callable(shared_validation) and shared_validation():
+            continue
         try:
             values = np.asarray(row, dtype=np.float32)
         except (TypeError, ValueError, OverflowError) as error:

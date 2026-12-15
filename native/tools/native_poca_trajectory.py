@@ -266,12 +266,13 @@ class NativeAgentExperience(NamedTuple):
 class NativeGroupStatusRows:
     """Shared immutable status rows with a lazily built agent index."""
 
-    __slots__ = ("_entries", "_indices", "_zero_rewards")
+    __slots__ = ("_entries", "_indices", "_zero_rewards", "_finite_rewards")
 
     def __init__(self, entries):
         self._entries = entries
         self._indices = None
         self._zero_rewards = None
+        self._finite_rewards = None
 
     def __len__(self):
         return len(self._entries)
@@ -297,6 +298,22 @@ class NativeGroupStatusRows:
             )
         return self._zero_rewards
 
+    def rewards_are_finite_scalars(self):
+        """Validate shared rewards once; excluded invalid rows need a fallback."""
+        if self._finite_rewards is None:
+            import numpy as np
+
+            try:
+                rewards = np.asarray(
+                    [status.reward for _, status in self._entries], dtype=np.float32,
+                )
+                self._finite_rewards = (
+                    rewards.shape == (len(self._entries),) and bool(np.isfinite(rewards).all())
+                )
+            except (TypeError, ValueError, OverflowError):
+                self._finite_rewards = False
+        return self._finite_rewards
+
 
 class NativeGroupStatusView:
     """Read shared teammate statuses while omitting one agent by identity."""
@@ -321,6 +338,10 @@ class NativeGroupStatusView:
     def rewards_are_zero(self):
         return (isinstance(self._entries, NativeGroupStatusRows) and
                 self._entries.rewards_are_zero())
+
+    def rewards_are_finite_scalars(self):
+        return (isinstance(self._entries, NativeGroupStatusRows) and
+                self._entries.rewards_are_finite_scalars())
 
     def __getitem__(self, index):
         from operator import index as integer_index
@@ -370,6 +391,10 @@ class NativeGroupStatusColumn(Sequence):
 
     def is_zero_reward(self):
         return self._column == "reward" and self._statuses.rewards_are_zero()
+
+    def has_finite_scalar_rewards(self):
+        return (self._column == "reward" and
+                self._statuses.rewards_are_finite_scalars())
 
 
 class NativeGroupMembers:
