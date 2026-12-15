@@ -1,5 +1,5 @@
 #if UNITY_EDITOR
-using Assets.Scripts.Data;
+using Assets.Scripts;
 using Assets.Scripts.Levels;
 using System;
 using UnityEngine;
@@ -22,6 +22,7 @@ internal sealed class RlOneVsOneObserveOverlay : MonoBehaviour
             return;
 
         var panel = new GameObject("Bees Observe Scoreboard");
+        DontDestroyOnLoad(panel);
         panel.AddComponent<RlOneVsOneObserveOverlay>();
     }
 
