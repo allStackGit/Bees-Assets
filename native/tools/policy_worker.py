@@ -180,15 +180,28 @@ class DeviceInferenceInputs:
             # Geometric growth suppresses allocator churn as environments
             # and simultaneous policy agents are added to the live game.
             # Never reserve beyond the existing binary ABI's row limit.
-            self.capacity = min(MAX_BATCH_ROWS, max(
+            capacity = min(MAX_BATCH_ROWS, max(
                 rows, 16, self.capacity * 2,
             ))
-            self.observations = torch.empty(
-                (self.capacity, OBS_FLOATS), device=self.device, dtype=torch.float32,
-            )
-            self.allowed = torch.empty(
-                (self.capacity, MASK_WIDTH), device=self.device, dtype=torch.float32,
-            )
+            # Predictions finish their host readback before the next call.
+            # Drop the old device buffers before allocating their replacements
+            # so growth does not require both capacities to fit in VRAM.
+            self.observations = self.allowed = None
+            self.capacity = 0
+            retry_exact = False
+            try:
+                new_observations, new_allowed = self._allocate(capacity)
+            except RuntimeError as error:
+                if "out of memory" not in str(error).lower() or capacity == rows:
+                    raise
+                retry_exact = True
+            if retry_exact:
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                capacity = rows
+                new_observations, new_allowed = self._allocate(capacity)
+            self.observations, self.allowed = new_observations, new_allowed
+            self.capacity = capacity
             self.allocations += 1
         else:
             self.reused_forwards += 1
@@ -213,6 +226,13 @@ class DeviceInferenceInputs:
                 self.staging_max_host_nanoseconds, elapsed
             )
         return device_obs, device_mask
+
+    def _allocate(self, capacity):
+        torch = self.torch
+        return (
+            torch.empty((capacity, OBS_FLOATS), device=self.device, dtype=torch.float32),
+            torch.empty((capacity, MASK_WIDTH), device=self.device, dtype=torch.float32),
+        )
 
     def release_host_inputs(self):
         """Release borrowed host storage after the prediction's CPU readback."""
