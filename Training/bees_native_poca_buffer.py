@@ -59,6 +59,12 @@ _FRAMEWORK_TO_NATIVE_POCA_KEYS = {
 }
 
 
+def _validate_native_poca_sequence_length(sequence_length):
+    if type(sequence_length) is not int or sequence_length <= 0:
+        raise ValueError("native POCA sequence length must be a positive integer")
+    return sequence_length
+
+
 def canonical_native_poca_key(key):
     """Normalize framework enum keys to the native buffer's stable labels."""
     if isinstance(key, tuple) and len(key) == 2:
@@ -157,6 +163,7 @@ class NativePocaField(list):
 
         if training_length is None:
             training_length = 1
+        training_length = _validate_native_poca_sequence_length(training_length)
         if sequential:
             leftover = len(self) % training_length
             available = len(self) // training_length + int(leftover != 0)
@@ -483,6 +490,7 @@ class NativePocaPreallocatedField:
 
     def shuffle_sequences(self, order, sequence_length):
         """Reorder complete sequence blocks using one sequence of scratch."""
+        sequence_length = _validate_native_poca_sequence_length(sequence_length)
         selected = len(order) * sequence_length
         if selected > self._length:
             raise ValueError("native PPO shuffle exceeds its available rows")
@@ -541,6 +549,7 @@ class NativePocaPreallocatedField:
 
         if training_length is None:
             training_length = 1
+        training_length = _validate_native_poca_sequence_length(training_length)
         if sequential:
             leftover = self._length % training_length
             available = self._length // training_length + int(leftover != 0)
@@ -1029,6 +1038,7 @@ class NativePocaSegmentedField:
         """Pack shuffled large numeric rows without materializing row references."""
         import numpy as np
 
+        sequence_length = _validate_native_poca_sequence_length(sequence_length)
         selected = len(order) * sequence_length
         if selected > self._length:
             raise ValueError("native PPO shuffle exceeds its available rows")
@@ -1103,6 +1113,7 @@ class NativePocaSegmentedField:
 
         if training_length is None:
             training_length = 1
+        training_length = _validate_native_poca_sequence_length(training_length)
         result = NativePocaField()
         result.padding_value = self.padding_value
         if sequential:
@@ -1249,7 +1260,8 @@ class NativePocaBuffer(MutableMapping):
     def shuffle(self, sequence_length, key_list=None):
         import numpy as np
 
-        keys = list(self._fields) if key_list is None else key_list
+        sequence_length = _validate_native_poca_sequence_length(sequence_length)
+        keys = list(self._fields) if key_list is None else list(key_list)
         if not self.check_length(keys):
             raise ValueError("native PPO cannot shuffle fields with unequal lengths")
         if not keys:
@@ -1345,6 +1357,7 @@ class NativePocaBuffer(MutableMapping):
         if not source_buffer.check_length(keys):
             raise ValueError("native PPO trajectory fields have unequal lengths")
         sequence = 1 if training_length is None else training_length
+        sequence = _validate_native_poca_sequence_length(sequence)
         if keys:
             field = source_buffer[keys[0]]
             length = len(field)
