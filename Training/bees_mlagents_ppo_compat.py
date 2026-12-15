@@ -16235,8 +16235,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             weights = None
             if prepared_static is not None:
                 counts = prepared_static["groupmate_counts"]
-                loss_masks = prepared_static["loss_masks"].numpy()
-                weights = prepared_static["sample_weights"].numpy()
+                loss_masks = None
+                if normalized_advantages is None:
+                    loss_masks = prepared_static["loss_masks"].numpy()
+                    weights = prepared_static["sample_weights"].numpy()
             else:
                 span = _poca_buffer_action_span(update_buffer,buffer_length)
                 if span is not None:
