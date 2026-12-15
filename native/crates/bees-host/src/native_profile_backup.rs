@@ -32,6 +32,11 @@ struct LocalProfileBackup {
     profile: String,
 }
 
+enum ProfileEntrySource {
+    Settings(Vec<u8>),
+    File(fs::File, u64),
+}
+
 /// Read a local backup or the portable format used by the online service.
 pub fn restore_profile_file(source: &Path, destination: &Path) -> io::Result<usize> {
     let (mut file, metadata) = crate::private_file::open_bounded_regular_file(
@@ -113,25 +118,47 @@ pub fn write_local_profile(root: &Path, output: &Path) -> io::Result<u64> {
                 .replace('\\', "/");
             validate_portable_path(&path)?;
             register_portable_path(&mut seen, &path)?;
-            let contents = if is_profile_settings_path(relative) {
+            let source = if is_profile_settings_path(relative) {
                 let bytes = settings.get(relative)
                     .ok_or_else(|| invalid("multiplayer settings changed during export"))?;
-                sanitize_multiplayer_settings(&archive_path, bytes)?
+                ProfileEntrySource::Settings(sanitize_multiplayer_settings(&archive_path, bytes)?)
             } else {
-                crate::private_file::read_bounded_regular_file_allow_empty(
-                    &root.join(relative), MAX_FILE_BYTES, "native profile file",
-                )?.1
+                let (file, metadata) = crate::private_file::open_bounded_regular_file(
+                    &root.join(relative), MAX_FILE_BYTES, "native profile file", true,
+                )?;
+                ProfileEntrySource::File(file, metadata.len())
             };
-            let header = stream_entry_header(&path, contents.len() as u64);
-            size = size.checked_add(header.len() as u64 + 32 + contents.len() as u64)
+            let entry_size = match &source {
+                ProfileEntrySource::Settings(bytes) => bytes.len() as u64,
+                ProfileEntrySource::File(_, size) => *size,
+            };
+            let header = stream_entry_header(&path, entry_size);
+            size = size.checked_add(header.len() as u64 + 32 + entry_size)
                 .filter(|size| *size <= MAX_STREAM_BACKUP_BYTES)
                 .ok_or_else(|| invalid("native profile backup exceeds its size limit"))?;
-            let mut digest = Sha256::new();
-            digest.update(&header);
-            digest.update(&contents);
             file.write_all(&header)?;
-            file.write_all(&digest.finalize())?;
-            file.write_all(&contents)?;
+            let digest_offset = file.stream_position()?;
+            file.write_all(&[0; 32])?;
+            let digest = match source {
+                ProfileEntrySource::Settings(bytes) => {
+                    let mut digest = Sha256::new();
+                    digest.update(&header);
+                    digest.update(&bytes);
+                    file.write_all(&bytes)?;
+                    <[u8; 32]>::from(digest.finalize())
+                }
+                ProfileEntrySource::File(mut source, _) => {
+                    let digest = copy_profile_entry(&mut source, file, &header, entry_size)?;
+                    if source.read(&mut [0; 1])? != 0 {
+                        return Err(invalid("native profile file changed during export"));
+                    }
+                    digest
+                }
+            };
+            let end = file.stream_position()?;
+            file.seek(SeekFrom::Start(digest_offset))?;
+            file.write_all(&digest)?;
+            file.seek(SeekFrom::Start(end))?;
         }
         Ok(())
     }).map_err(io::Error::other)?;
@@ -159,20 +186,41 @@ fn read_array<const N: usize>(file: &mut fs::File) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn read_stream_entry(file: &mut fs::File, entry: &StreamProfileEntry) -> io::Result<Vec<u8>> {
+fn copy_profile_entry(
+    input: &mut impl Read, output: &mut impl Write, header: &[u8], mut remaining: u64,
+) -> io::Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    digest.update(header);
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining != 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..count])?;
+        digest.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+        remaining -= count as u64;
+    }
+    Ok(digest.finalize().into())
+}
+
+fn copy_stream_entry(
+    file: &mut fs::File, entry: &StreamProfileEntry, output: &mut impl Write,
+) -> io::Result<()> {
     file.seek(SeekFrom::Start(entry.offset))?;
-    let mut bytes = vec![0; entry.size as usize];
-    file.read_exact(&mut bytes)?;
     let path = entry.path.to_str()
         .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?
         .replace('\\', "/");
-    let mut digest = Sha256::new();
-    digest.update(stream_entry_header(&path, entry.size));
-    digest.update(&bytes);
-    let actual: [u8; 32] = digest.finalize().into();
+    let actual = copy_profile_entry(
+        file, output, &stream_entry_header(&path, entry.size), entry.size,
+    )?;
     if actual != entry.digest {
         return Err(invalid("native profile backup integrity check failed"));
     }
+    Ok(())
+}
+
+fn read_stream_entry(file: &mut fs::File, entry: &StreamProfileEntry) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(entry.size as usize);
+    copy_stream_entry(file, entry, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -221,16 +269,25 @@ fn restore_stream_profile(mut file: fs::File, destination: &Path) -> io::Result<
         let mut paths = Vec::new();
         for entry in entries {
             // Verify even excluded entries before publishing the profile.
-            let bytes = read_stream_entry(&mut file, &entry)?;
-            if is_excluded_profile_path(&entry.path, &excluded) { continue; }
+            if is_excluded_profile_path(&entry.path, &excluded) {
+                copy_stream_entry(&mut file, &entry, &mut io::sink())?;
+                continue;
+            }
             let relative = canonical_profile_settings_path(&entry.path)
-                .unwrap_or(entry.path);
-            let bytes = if is_profile_settings_path(&relative) {
-                sanitize_multiplayer_settings(&relative, &bytes)?
-            } else { bytes };
-            total = total.checked_add(bytes.len())
+                .unwrap_or_else(|| entry.path.clone());
+            let size = if is_profile_settings_path(&relative) {
+                let bytes = read_stream_entry(&mut file, &entry)?;
+                let bytes = sanitize_multiplayer_settings(&relative, &bytes)?;
+                write_profile_file(staging, &relative, &bytes)?;
+                bytes.len()
+            } else {
+                let mut output = create_profile_file(staging, &relative)?;
+                copy_stream_entry(&mut file, &entry, &mut output)?;
+                output.sync_all()?;
+                entry.size as usize
+            };
+            total = total.checked_add(size)
                 .ok_or_else(|| invalid("native profile size overflow"))?;
-            write_profile_file(staging, &relative, &bytes)?;
             paths.push(relative);
         }
         if paths.is_empty() {
@@ -425,6 +482,12 @@ fn restore_profile_with_limit(contents: &str, destination: &Path, limit: usize) 
 }
 
 fn write_profile_file(staging: &Path, relative: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = create_profile_file(staging, relative)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn create_profile_file(staging: &Path, relative: &Path) -> io::Result<fs::File> {
     let mut directory = staging.to_path_buf();
     for component in relative.parent().into_iter().flat_map(Path::components) {
         directory.push(component);
@@ -439,10 +502,7 @@ fn write_profile_file(staging: &Path, relative: &Path, bytes: &[u8]) -> io::Resu
         }
     }
     let path = staging.join(relative);
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 fn restore_staged_profile(
