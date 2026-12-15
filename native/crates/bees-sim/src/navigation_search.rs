@@ -170,9 +170,9 @@ impl NavigationSearch {
             egress = Some(points);
         }
 
-        let Some(regular) = self.find_normal(start_index, end_index, dynamic, hard, preferred, deadline)
+        let Some(mut regular) = self.find_normal(start_index, end_index, dynamic, hard, preferred, deadline)
         else { return Ok(None) };
-        let regular = self.smooth(&regular, dynamic, hard, preferred);
+        self.smooth(&mut regular, dynamic, hard, preferred);
         let egress_point_count = egress.as_ref().map_or(0, |x| x.len().saturating_sub(1));
         let mut indexes = if let Some(mut egress) = egress {
             // The first normal route index is the final egress index.
@@ -339,15 +339,14 @@ impl NavigationSearch {
 
     fn smooth(
         &self,
-        indexes: &[usize],
+        indexes: &mut Vec<usize>,
         clearance: &[i32],
         hard: i32,
         preferred: i32,
-    ) -> Vec<usize> {
-        if indexes.len() <= 2 { return indexes.to_vec(); }
-        let mut smoothed = Vec::with_capacity(indexes.len());
+    ) {
+        if indexes.len() <= 2 { return; }
         let mut current = 0;
-        smoothed.push(indexes[current]);
+        let mut output = 1;
         while current + 1 < indexes.len() {
             let mut next = indexes.len() - 1;
             while next > current + 1 &&
@@ -365,10 +364,11 @@ impl NavigationSearch {
             if !self.clear_grid_line(indexes[current], indexes[next], clearance, hard) {
                 next = current + 1;
             }
-            smoothed.push(indexes[next]);
+            indexes[output] = indexes[next];
+            output += 1;
             current = next;
         }
-        smoothed
+        indexes.truncate(output);
     }
 
     /// Exact integer supercover traversal of Unity's HasClearGridLine,
