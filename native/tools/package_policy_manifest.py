@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import tempfile
 
 
 # Both standalone releases and portable trained-game publications must
@@ -47,8 +48,25 @@ def sync_directory(path):
 
 
 def export_model(source_manifest, destination, target_device=None):
+    """Publish a complete model package or leave no destination behind."""
+    from native_training_artifacts import publish_new_directory
+
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError("portable model package destination already exists")
+    # Stage beside the destination so publication is atomic and create-only.
+    # A failed copy or digest check must not strand an unusable package there.
+    with tempfile.TemporaryDirectory(prefix=".bees-model-", dir=destination.parent) as staging:
+        package = Path(staging) / "package"
+        receipt = _write_model_package(source_manifest, package, target_device)
+        publish_new_directory(package, destination)
+    return receipt
+
+
+def _write_model_package(source_manifest, destination, target_device):
     source_manifest = source_manifest.resolve(strict=True)
-    content = source_manifest.read_bytes()
+    with source_manifest.open("rb") as source:
+        content = source.read(1024 * 1024 + 1)
     if len(content) > 1024 * 1024:
         raise ValueError("native model manifest exceeds the 1 MiB protocol limit")
     manifest = json.loads(content)
