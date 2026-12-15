@@ -9,6 +9,7 @@ import time
 import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import (
     native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices,
+    _poca_communication_activity,
 )
 from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
 from bees_learner_stall_diagnostics import learner_stage
@@ -31,7 +32,6 @@ from bees_mlagents_ppo_compat import (
     _native_poca_distributed_context,
     _native_poca_global_loss_scales,
     _poca_average_timing,
-    _poca_communication_activity,
     _poca_cuda_graph_minibatch_eligible,
     _poca_cuda_timing_begin,
     _poca_cuda_timing_end,

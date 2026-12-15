@@ -292,6 +292,8 @@ def learner_runtime_sha256(*, root: Path | None = None) -> str:
         "native/tools/train_policy_session.py",
         "native/tools/train_policy_round.py",
         "native/tools/train_policy_capture.py",
+        "native/tools/native_learner_service.py",
+        "native/tools/policy_worker.py",
         "native/tools/native_poca_round.py",
         "native/tools/native_poca_trajectory.py",
         "native/tools/read_policy_capture.py",
