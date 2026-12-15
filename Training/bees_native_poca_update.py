@@ -13,6 +13,7 @@ from bees_poca_runtime_state import (
 )
 from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
 from bees_poca_group_cache import _PocaPackedGroupObs
+from bees_poca_minibatch import _PocaMinibatchPrefetcher
 from bees_learner_stall_diagnostics import learner_stage
 from bees_mlagents_ppo_compat import (
     BEES_OBSERVATION_SIZE,
@@ -22,7 +23,6 @@ from bees_mlagents_ppo_compat import (
     _POCA_UPDATE_CACHE_STATE,
     _POLICY_DIMENSION_MASK_STATE,
     _PocaCpuMinibatchPreparer,
-    _PocaMinibatchPrefetcher,
     _PocaUpdateHardwareProfiler,
     _bees_movement_activity,
     _build_bees_policy_dimension_mask,
@@ -306,7 +306,9 @@ def native_poca_update_policy(self):
         else None
     )
     prefetcher = (
-        _PocaMinibatchPrefetcher(tensor_cache)
+        _PocaMinibatchPrefetcher(
+            tensor_cache, requested=compat._POCA_OPTIMIZATIONS.minibatch_prefetch,
+        )
         if (
             tensor_cache is not None
             and not (cpu_preparer is not None and cpu_preparer.enabled)
