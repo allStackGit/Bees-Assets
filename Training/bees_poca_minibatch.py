@@ -5,9 +5,13 @@ import time
 
 from bees_poca_group_cache import (
     _PocaPreparedGroupObs, _PocaPreparedGroupPosition,
+    _PocaPackedGroupObs, _PocaPackedGroupPosition, _PocaRaggedGroupObs,
+    _poca_group_obs_cache_nbytes,
     _poca_group_obs_uses_dedup, _select_poca_ragged_group_obs,
 )
-from bees_poca_runtime_state import _POCA_TIMING_STATE, _poca_record_timing
+from bees_poca_runtime_state import (
+    _POCA_TIMING_STATE, _poca_record_timing, poca_learner_optimization_options,
+)
 
 def _poca_tensor_cache_nbytes(value) -> int:
     """Count unique torch tensor storage represented by a nested cache structure."""
@@ -532,3 +536,237 @@ class _PocaMinibatchPrefetcher:
         for slot in self.staging:
             slot.begin()
         self.staging.clear()
+
+
+POCA_GPU_CACHE_MIN_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+POCA_GPU_CACHE_RESERVE_FRACTION = 0.30
+
+
+def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
+    """Release copied rows while preserving borrowed native numeric storage."""
+
+    if cache is None:
+        return 0
+
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(buffer, NativePocaBuffer):
+        group_observation_key = lambda index: (
+            NativePocaObservationPrefix.GROUP_OBSERVATION, index,
+        )
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil
+        group_observation_key = GroupObsUtil.get_name_at
+
+    group_observations = cache.get("groupmate_obs")
+    if isinstance(group_observations, _PocaRaggedGroupObs):
+        # The ragged cache borrows these AgentBufferFields directly.
+        retained = {
+            group_observation_key(index)
+            for index in range(len(cache.get("current_obs", ())))
+        }
+    elif isinstance(group_observations, _PocaPackedGroupObs):
+        retained = set()
+    else:
+        return 0
+    retained.update(cache.get("reusable_source_fields", ()))
+    canonical_key = getattr(buffer, "canonical_key", None)
+    if callable(canonical_key):
+        retained = {canonical_key(key) for key in retained}
+
+    # The cache owns the original row count. Keep only ragged group rows and
+    # contiguous numeric fields whose CPU tensors borrow their storage.
+    experience_count = int(cache["size"])
+    if any(
+        key not in buffer or len(buffer[key]) != experience_count
+        for key in retained
+    ):
+        return 0
+
+    removable_keys = [key for key in buffer if key not in retained]
+    for key in removable_keys:
+        del buffer[key]
+    return int(cache.get("source_fields_released_early", 0)) + len(removable_keys)
+
+
+def _poca_cpu_group_prepare_requested(cache) -> bool:
+    """Whether the configured CPU minibatch preparer will consume a group source."""
+
+    if cache is None:
+        return False
+    return bool(
+        cache.get("factorized_group_obs", False)
+        or (
+            poca_learner_optimization_options().effective_sync_cleanup
+            and poca_learner_optimization_options().stream_shards == 1
+            and not poca_learner_optimization_options().critic_baseline_overlap
+            and not poca_learner_optimization_options().minibatch_prefetch
+        )
+    )
+
+
+def _promote_poca_update_tensor_cache(cache):
+    """Keep the complete PPO tensor cache on GPU when VRAM can safely hold it."""
+
+    from bees_native_policy_contract import default_device
+    import torch
+
+    if cache is None:
+        return cache, {
+            "storage": "off",
+            "bytes": 0,
+            "copy_seconds": 0.0,
+            "group_storage": "off",
+            "group_bytes": 0,
+            "group_copy_seconds": 0.0,
+            "empty_cache_seconds": 0.0,
+            "group_empty_cache_seconds": 0.0,
+            "free_before": 0,
+            "reserve": 0,
+        }
+
+    cache_bytes = _poca_tensor_cache_nbytes(cache)
+    device = default_device()
+    group_cache = cache.get("groupmate_obs")
+    group_cache_bytes = _poca_group_obs_cache_nbytes(group_cache)
+    result = {
+        "storage": "cpu",
+        "bytes": int(cache_bytes),
+        "copy_seconds": 0.0,
+        "group_storage": (
+            "cpu" if isinstance(group_cache, _PocaPackedGroupObs) else "off"
+        ),
+        "group_bytes": int(group_cache_bytes),
+        "group_copy_seconds": 0.0,
+        "empty_cache_seconds": 0.0,
+        "group_empty_cache_seconds": 0.0,
+        "free_before": 0,
+        "reserve": 0,
+    }
+    if getattr(device, "type", str(device)) != "cuda" or not torch.cuda.is_available():
+        return cache, result
+
+    # PyTorch 2.1.1 mem_get_info() requires an integer or an explicitly
+    # indexed CUDA device; ML-Agents default_device() returns torch.device("cuda")
+    # with no index. Resolve the current device once and use it consistently.
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    device_index = int(device_index)
+    device = torch.device("cuda", device_index)
+
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+    reserve_bytes = max(
+        POCA_GPU_CACHE_MIN_RESERVE_BYTES,
+        int(total_bytes * POCA_GPU_CACHE_RESERVE_FRACTION),
+    )
+    # Avoid flushing the allocator on every update when the driver already
+    # reports enough physical memory. If capacity is short, release unused
+    # blocks and ask the driver again. WDDM virtual reservations must never be
+    # counted as physical capacity.
+    if (not isinstance(group_cache, _PocaRaggedGroupObs) and
+            cache_bytes > max(0, int(free_bytes) - reserve_bytes) and
+            torch.cuda.memory_reserved(device_index) > torch.cuda.memory_allocated(device_index)):
+        cleanup_started = time.perf_counter()
+        torch.cuda.empty_cache()
+        result["empty_cache_seconds"] = time.perf_counter() - cleanup_started
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+        reserve_bytes = max(
+            POCA_GPU_CACHE_MIN_RESERVE_BYTES,
+            int(total_bytes * POCA_GPU_CACHE_RESERVE_FRACTION),
+        )
+    allocated_bytes = int(torch.cuda.memory_allocated(device_index))
+    reserved_bytes = int(torch.cuda.memory_reserved(device_index))
+    allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
+    result["driver_free_before"] = int(free_bytes)
+    result["allocator_reusable_before"] = int(allocator_reusable_bytes)
+    result["free_before"] = int(free_bytes)
+    result["reserve"] = int(reserve_bytes)
+
+    # A ragged group cache means this update is already large enough that the
+    # critic will materialize substantial temporary group tensors per minibatch.
+    # Keep the fixed cache on CPU too so model/backprop working memory retains
+    # the full physical-VRAM reserve instead of competing with ~550 MiB of
+    # long-lived update tensors.
+    if isinstance(group_cache, _PocaRaggedGroupObs):
+        result["fixed_cache_reason"] = "ragged-group-reserve"
+        return cache, result
+
+    if cache_bytes > max(0, int(free_bytes) - int(reserve_bytes)):
+        return cache, result
+
+    started = time.perf_counter()
+    try:
+        promoted = _poca_move_cache_tensors(cache, device)
+    except RuntimeError as exc:
+        if "out of memory" not in str(exc).lower():
+            raise
+        promoted = None
+    if promoted is None:
+        # Release the failed traversal's traceback before asking CUDA to
+        # reclaim cached blocks from partially promoted tensors.
+        torch.cuda.empty_cache()
+        print(
+            "[Bees PPO timing] GPU tensor cache promotion skipped after CUDA OOM; "
+            "falling back to CPU minibatch transfers.",
+            flush=True,
+        )
+        return cache, result
+
+    promoted["storage"] = "cuda"
+    shared_focal_on_device = False
+    if (
+        isinstance(group_cache, _PocaPackedGroupObs)
+        and len(cache.get("current_obs", ())) == 1
+        and not _poca_cpu_group_prepare_requested(cache)
+    ):
+        # Reuse the promoted focal tensor for groups that already reference
+        # it. Independent group pools remain on CPU.
+        focal = cache["current_obs"][0]
+        device_focal = promoted["current_obs"][0]
+        fields = []
+        for field in group_cache.fields:
+            positions = []
+            for position in field:
+                if position is not None and position.values is focal:
+                    positions.append(_PocaPackedGroupPosition(position.lookup, device_focal))
+                    shared_focal_on_device = True
+                else:
+                    positions.append(position)
+            fields.append(positions)
+        if shared_focal_on_device:
+            promoted["groupmate_obs"] = _PocaPackedGroupObs(
+                fields, group_cache.nbytes, input_rows=group_cache.input_rows,
+                unique_rows=group_cache.unique_rows,
+            )
+    if all(
+        key in cache
+        for key in ("current_obs", "groupmate_obs", "groupmate_counts")
+    ) and _poca_cpu_group_prepare_requested(cache):
+        # The CPU group preparer needs these rows when enabled. Otherwise drop
+        # the full CPU focal-observation tensor after GPU promotion rather than
+        # retaining an unused second copy of the PPO observations.
+        promoted["_cpu_group_source"] = {
+            "current_obs": cache["current_obs"],
+            "groupmate_obs": cache["groupmate_obs"],
+            "groupmate_counts": cache["groupmate_counts"],
+            "factorized_group_obs": bool(
+                cache.get("factorized_group_obs", False)
+            ),
+        }
+    result["storage"] = "cuda"
+    result["copy_seconds"] = time.perf_counter() - started
+
+    # Independent group pools stay on CPU to preserve device headroom.
+    result["group_storage"] = (
+        ("shared-device-focal" if shared_focal_on_device else "cpu")
+        if isinstance(promoted.get("groupmate_obs"), _PocaPackedGroupObs)
+        else "off"
+    )
+    result["group_promotion_reason"] = (
+        "shared-device-focal" if shared_focal_on_device else "cpu-resident"
+    )
+    return promoted, result

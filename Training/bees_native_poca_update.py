@@ -18,7 +18,10 @@ from bees_native_poca_optimizer import (
     native_poca_global_loss_scales, _poca_optimizer_step,
 )
 from bees_poca_group_cache import _PocaPackedGroupObs
-from bees_poca_minibatch import _PocaMinibatchPrefetcher
+from bees_poca_minibatch import (
+    _PocaMinibatchPrefetcher, _poca_release_cached_update_buffer_fields,
+    _promote_poca_update_tensor_cache,
+)
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_profiling import (
     _POCA_NSIGHT_STATE,
@@ -51,10 +54,8 @@ from bees_mlagents_ppo_compat import (
     _poca_groupmate_counts,
     _poca_inverse_group_size_weights,
     _poca_parallel_forward,
-    _poca_release_cached_update_buffer_fields,
     _poca_release_full_cuda_graph,
     _poca_update_workload_profile,
-    _promote_poca_update_tensor_cache,
     _select_poca_update_tensor_cache,
     _structured_training_slot_limits,
 )
