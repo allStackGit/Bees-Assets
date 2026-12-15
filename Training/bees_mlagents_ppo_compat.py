@@ -2038,19 +2038,20 @@ def _evaluate_poca_trajectory_batch(
                 )
 
             with learner_stage("trajectory.bootstrap_observations"):
-                next_obs = [
-                    _poca_bounded_observation_tensor(
-                        field,
-                        spec.shape,
-                    ).to(
+                next_obs = []
+                for field, spec in zip(
+                    next_buffer.observation_fields(n_obs),
+                    trainer.policy.behavior_spec.observation_specs,
+                ):
+                    bootstrap_cpu = _poca_bounded_observation_tensor(
+                        field, spec.shape, pin_memory=current_obs[0].device.type == "cuda",
+                    )
+                    # Keep the transfer on the critic's current stream. The
+                    # pinned allocator tracks the copy before recycling it.
+                    next_obs.append(bootstrap_cpu.to(
                         device=current_obs[0].device,
-                        non_blocking=False,
-                    )
-                    for field, spec in zip(
-                        next_buffer.observation_fields(n_obs),
-                        trainer.policy.behavior_spec.observation_specs,
-                    )
-                ]
+                        non_blocking=bootstrap_cpu.is_pinned(),
+                    ))
             next_counts = _poca_groupmate_counts(
                 trainer.policy,
                 next_buffer,
@@ -2311,12 +2312,15 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     raise ValueError("native POCA staged observation shape changed")
                 current_observations_cpu = _poca_cpu_tensor(staged, torch.float32)
         # Normalization and value inference consume the same observations.
-        # Transfer once and retain the device tensor through both stages.
+        # The staged field belongs to the update buffer and remains alive
+        # until the round is consumed. Its pinned rows can be copied on the
+        # current device stream without blocking the learner's host thread.
         with learner_stage("trajectory.current_observations"):
             from bees_native_policy_contract import default_device
 
             current_observations_device = current_observations_cpu.to(
-                device=default_device(), non_blocking=False,
+                device=default_device(),
+                non_blocking=(staged is not None and current_observations_cpu.is_pinned()),
             )
         if trainer.is_training:
             actor_vector = (

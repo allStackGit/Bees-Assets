@@ -177,7 +177,7 @@ def _poca_cpu_tensor(values, dtype):
         )
 
 
-def _poca_bounded_observation_tensor(field, observation_shape):
+def _poca_bounded_observation_tensor(field, observation_shape, *, pin_memory=False):
     """Copy fixed-shape ML-Agents observation rows directly to one CPU tensor."""
 
     import numpy as np
@@ -186,6 +186,7 @@ def _poca_bounded_observation_tensor(field, observation_shape):
     shape = tuple(int(dimension) for dimension in observation_shape)
     rows = len(field)
     numeric_view = getattr(field, "_numeric_array_view", None)
+    source = None
     if callable(numeric_view):
         source = numeric_view()
         if (source is not None and
@@ -195,14 +196,33 @@ def _poca_bounded_observation_tensor(field, observation_shape):
             # A single dense native segment already has the tensor layout the
             # learner needs. The CPU tensor retains the NumPy owner after the
             # update buffer releases its reference.
-            return _poca_cpu_tensor(source, torch.float32)
+            if not pin_memory:
+                return _poca_cpu_tensor(source, torch.float32)
+        else:
+            source = None
 
     with learner_stage("ppo.observations.allocate"):
-        observations = np.empty((rows, *shape), dtype=np.float32)
+        pinned = None
+        # Bootstrap batches are short lived. Bound page-locked allocations
+        # independently of the full update buffer and let PyTorch's pinned
+        # allocator recycle them after the device copy has completed.
+        if pin_memory and 0 < rows * int(np.prod(shape)) * 4 <= 64 << 20:
+            try:
+                pinned = torch.empty((rows, *shape), dtype=torch.float32,
+                                     device="cpu", pin_memory=True)
+            except (RuntimeError, MemoryError):
+                pass
+        if pinned is None and source is not None:
+            return _poca_cpu_tensor(source, torch.float32)
+        observations = pinned.numpy() if pinned is not None else np.empty(
+            (rows, *shape), dtype=np.float32,
+        )
 
     with learner_stage("ppo.observations.copy"):
         copy_rows = getattr(field, "copy_rows_to", None)
-        if callable(copy_rows):
+        if source is not None:
+            observations[:] = source
+        elif callable(copy_rows):
             started = time.perf_counter()
             copy_rows(observations)
             seconds = time.perf_counter() - started
@@ -240,7 +260,7 @@ def _poca_bounded_observation_tensor(field, observation_shape):
 
     # The contiguous NumPy allocation is retained by the CPU tensor. No
     # additional full-buffer conversion/copy is needed here.
-    return _poca_cpu_tensor(observations, torch.float32)
+    return pinned if pinned is not None else _poca_cpu_tensor(observations, torch.float32)
 
 
 POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES = 2048
