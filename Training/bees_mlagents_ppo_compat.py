@@ -4104,7 +4104,8 @@ def _new_poca_prepared_buffer(trainer, keys, parts):
         1, int(getattr(trainer.trainer_settings, "time_horizon", 1)))
     spare = getattr(trainer, "_bees_idle_target_tensor", None)
     trainer._bees_idle_target_tensor = None
-    if (spare is not None and (spare.ndim != 2 or spare.shape[0] != 7
+    target_rows = len(_PocaPreparedUpdateBuffer._optimizer_target_keys()) + 3
+    if (spare is not None and (spare.ndim != 2 or spare.shape[0] != target_rows
             or not capacity <= spare.shape[1] <= capacity * 5 // 4)):
         spare = None
     # Only the completed optimizer can publish an idle pinned target pack.
