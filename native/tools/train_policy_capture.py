@@ -563,6 +563,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     # Resolve learner ownership only for episodes whose terminal boundaries
     # are being processed, rather than retaining IDs for the whole run.
     learner_agents_by_episode = {}
+    decision_members_by_episode = {}
     # Keep only active episodes in memory. The writer emits a final
     # observation frame for each completed world before recycling it.
     # Preserve the original first-decision episode order for optimizer input.
@@ -814,6 +815,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             admissions.pop(key, None)
             admission_periods.pop(key, None)
             rebindings.pop(key, None)
+            decision_members_by_episode.pop(key, None)
             for team in set(rollout[1].values()):
                 rewards.pop((key, team), None)
             yield rollout
@@ -901,8 +903,15 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     raise ValueError("ML-Agents decision lacks captured behavior statistics")
                 tick, agent = int(row["tick"]), int(row["group_agent"])
                 team = int(row["team"])
+                members_by_team = decision_members_by_episode.get(key)
+                if members_by_team is None:
+                    members_by_team = {
+                        side: frozenset(members)
+                        for side, members in context["group_agents_by_team"].items()
+                    }
+                    decision_members_by_episode[key] = members_by_team
                 if (tick >= terminal["tick"] or
-                        str(team) not in context["group_agents_by_team"] or
+                        str(team) not in members_by_team or
                         row["model_slot"] != context["model_slots_by_team"][str(team)]):
                     raise ValueError("decision disagrees with its authored episode")
                 if stats is not None:
@@ -922,7 +931,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                             stats.get("ungrouped_policy_decision_rows", 0) + 1
                         )
                     continue
-                if agent not in context["group_agents_by_team"][str(team)]:
+                if agent not in members_by_team[str(team)]:
                     raise ValueError("decision references an unregistered MA-POCA group agent")
                 if key not in frames:
                     frames[key] = bytearray()
