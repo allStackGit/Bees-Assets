@@ -2483,13 +2483,15 @@ def main():
         curriculum.get("rotation", {}).get("monitor_run_configs", [])
         if curriculum is not None else []
     )
+    primary_holdout_pin = (pinned(args.evaluation_run_config)
+                           if args.evaluation_run_config is not None else None)
     if automatic_monitors:
         if args.evaluation_run_config is None:
             parser.error(
                 "rotated native holdout monitoring needs a fixed primary "
                 "--evaluation-run-config for the base physical Stage"
             )
-        if _monitor_environment(run["path"]) != _monitor_environment(args.evaluation_run_config):
+        if _monitor_environment(run) != _monitor_environment(primary_holdout_pin):
             parser.error(
                 "native primary holdout must match the original base Stage "
                 "physics/palette/fragment configuration"
@@ -2567,7 +2569,7 @@ def main():
         if args.hub_dispatch_plan is not None:
             recipe["hub_dispatch_plan"] = pinned(args.hub_dispatch_plan)
     if args.evaluation_run_config is not None:
-        recipe["evaluation_config"] = pinned(args.evaluation_run_config)
+        recipe["evaluation_config"] = primary_holdout_pin
         recipe["evaluation_side"] = args.evaluation_side
         recipe["evaluation_policy_seed"] = args.evaluation_policy_seed
         if args.evaluation_every != 1:
