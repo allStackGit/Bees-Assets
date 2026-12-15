@@ -185,24 +185,17 @@ def main():
         input_archive = args.input_archive
         previous_archive = None
         if args.input_url:
-            previous_archive = prior_pinned_input_archive(scratch, attempt, args)
-            if previous_archive is not None:
-                input_archive = previous_archive
-                print(json.dumps({
-                    "kind": "native_collector_inputs_archive_reused",
-                    "collector_id": args.collector_id,
-                    "archive": str(input_archive),
-                }, sort_keys=True), flush=True)
-            else:
-                # A crash may have left a truncated prior download at the
-                # canonical path. Never overwrite it before a fresh archive
-                # has passed its authenticated manifest/source verification.
-                input_archive = attempt / f"issued-inputs-{uuid.uuid4().hex}.tar"
-                received = download_input_archive(
-                    args.input_url, args.collector_id, input_archive,
-                    token=transport_token,
-                )
-                print(json.dumps(received, sort_keys=True), flush=True)
+            candidate = prior_pinned_input_archive(scratch, attempt, args)
+            # Never replace a previous archive until the learner's identity
+            # and the ordinary import checks have verified the new one.
+            input_archive = attempt / f"issued-inputs-{uuid.uuid4().hex}.tar"
+            received = download_input_archive(
+                args.input_url, args.collector_id, input_archive,
+                token=transport_token, cached_archive=candidate,
+            )
+            input_archive = Path(received["archive"])
+            previous_archive = input_archive if received.get("reused") else None
+            print(json.dumps(received, sort_keys=True), flush=True)
         try:
             imported = import_inputs(input_archive, inputs,
                                      args.policy_worker, args.python, args.collector_id,

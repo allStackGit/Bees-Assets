@@ -307,7 +307,7 @@ def _upload_bundle_archive(stream, size, sha256, collector_id, base_url, token, 
     raise RuntimeError("collector upload retries exhausted")
 
 
-def download_input_archive(base_url, collector_id, destination, token=None):
+def download_input_archive(base_url, collector_id, destination, token=None, *, cached_archive=None):
     """Fetch immutable inputs, resuming a SHA-pinned prefix across restarts.
 
     The published archive is never made visible before full verification.
@@ -356,6 +356,37 @@ def download_input_archive(base_url, collector_id, destination, token=None):
         if query is not None:
             query.close()
 
+    # A previous collector may have downloaded the shared round archive.
+    # Reuse it only after binding its bytes to this job's authenticated HEAD.
+    # Older receivers without HEAD support still use the normal GET path.
+    if size is not None and cached_archive is not None:
+        candidate = Path(cached_archive).absolute()
+        try:
+            metadata = candidate.lstat()
+            if stat.S_ISREG(metadata.st_mode) and metadata.st_size == size:
+                flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+                         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                with os.fdopen(os.open(candidate, flags), "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if stat.S_ISREG(opened.st_mode) and os.path.samestat(metadata, opened):
+                        cached_hash = hashlib.sha256()
+                        while block := stream.read(CHUNK):
+                            cached_hash.update(block)
+                        finished = os.fstat(stream.fileno())
+                        if ((opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) ==
+                                (finished.st_size, finished.st_mtime_ns, finished.st_ctime_ns) and
+                                cached_hash.hexdigest() == digest):
+                            return {
+                                "kind": "native_collector_inputs_archive_reused",
+                                "collector_id": collector_id, "archive": str(candidate),
+                                "archive_bytes": size, "archive_sha256": digest,
+                                "wall_seconds": time.perf_counter() - started,
+                                "download_attempts": 0, "reused": True,
+                            }
+        except OSError:
+            # An unavailable or redirected cache entry cannot authorize reuse.
+            pass
+
     temporary = None
     persistent = size is not None
     discard_partial = False
@@ -374,11 +405,11 @@ def download_input_archive(base_url, collector_id, destination, token=None):
             if temporary.is_symlink():
                 raise ValueError("native collector input staging file is a symlink")
             if temporary.exists():
-                stat = temporary.stat()
+                stage_stat = temporary.stat()
                 if not temporary.is_file() or (
-                        os.name == "posix" and stat.st_mode & 0o077):
+                        os.name == "posix" and stage_stat.st_mode & 0o077):
                     raise ValueError("native collector input stage must be a private regular file")
-                if stat.st_size > size:
+                if stage_stat.st_size > size:
                     temporary.unlink()
                 else:
                     with temporary.open("rb") as stream:
