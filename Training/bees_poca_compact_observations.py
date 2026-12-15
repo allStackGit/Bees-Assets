@@ -1207,10 +1207,10 @@ class SegmentedCompactObservationPool(CompactObservationPool):
                     storage = staging[slot]
                     if storage is None or len(storage)<hi-lo:
                         try:
-                            storage = torch.empty((hi-lo,BLOCK),dtype=torch.float32,
+                            storage = torch.empty((max(hi-lo,min(slab_blocks,len(positions)-lo)),BLOCK),dtype=torch.float32,
                                                   device="cpu",pin_memory=stream is not None)
                         except RuntimeError:
-                            storage = torch.empty((hi-lo,BLOCK),dtype=torch.float32,device="cpu")
+                            storage = torch.empty((max(hi-lo,min(slab_blocks,len(positions)-lo)),BLOCK),dtype=torch.float32,device="cpu")
                         staging[slot] = storage
                     slab = storage[:hi-lo]
                     gather(first,last,slab.numpy())
