@@ -15780,6 +15780,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         frozen_buffer._bees_optimizer_ready = ready
         gate = {"lock":threading.Lock(),"open":False,"started":False,"peak_before":0}
         frozen_buffer._bees_preload_gate = gate
+        # Snapshot the authoritative span before the update worker can
+        # detach its source descriptors.
+        frozen_actions = _poca_buffer_action_span(frozen_buffer, frozen_experiences)
         future = trainer._bees_poca_update_executor.submit(
             _run_poca_async_update,
             trainer,
@@ -15787,7 +15790,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         future._bees_optimizer_ready = ready
         future._bees_preload_gate = gate
-        frozen_actions = _poca_buffer_action_span(frozen_buffer, frozen_experiences)
         if frozen_actions is not None and frozen_actions[1].start == 0:
             future._bees_frozen_action_storage = (
                 frozen_actions[0], frozen_actions[1].stop)
