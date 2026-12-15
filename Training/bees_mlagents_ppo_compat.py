@@ -1838,6 +1838,71 @@ def _record_poca_trajectory_batch_timing(
 
 
 
+def _poca_packed_group_obs_tensors(field, counts, shape, device):
+    """Transfer bounded groups of real observation rows in one device copy."""
+    import numpy as np
+    import torch
+
+    # Bound temporary host and device storage independently of the number
+    # of groupmates. A single position can use the ordinary path instead.
+    max_bytes = 128 * 1024 * 1024
+    row_bytes = int(np.prod(shape, dtype=np.int64)) * np.dtype(np.float32).itemsize
+    if row_bytes <= 0:
+        return None
+    max_rows = max_bytes // row_bytes
+    size = len(counts)
+    positions = int(counts.max()) if size else 0
+    if positions < 2 or max_rows < size * 2:
+        return None
+    result = []
+    position = 0
+    while position < positions:
+        selected = []
+        total = 0
+        while position + len(selected) < positions:
+            slot = position + len(selected)
+            rows = np.flatnonzero(counts > slot).astype(np.int64, copy=False)
+            if selected and total + len(rows) > max_rows:
+                break
+            selected.append(rows)
+            total += len(rows)
+        packed = np.empty((total, *shape), dtype=np.float32)
+        offset = 0
+        for slot, rows in enumerate(selected, position):
+            end = offset + len(rows)
+            values = [
+                np.asarray(field[int(row)][slot], dtype=np.float32) for row in rows
+            ]
+            try:
+                np.stack(values, axis=0, out=packed[offset:end])
+            except TypeError:
+                # NumPy versions without stack(out=...) still validate the
+                # source shape before copying into the bounded allocation.
+                packed[offset:end] = np.stack(values, axis=0)
+            offset = end
+        values = torch.as_tensor(packed, device=device)
+        all_full = all(len(rows) == size for rows in selected)
+        indices = (None if all_full else
+                   torch.as_tensor(np.concatenate(selected), dtype=torch.long, device=device))
+        offset = 0
+        for rows in selected:
+            end = offset + len(rows)
+            part = values[offset:end]
+            if len(rows) == size:
+                # A view would keep the entire packed chunk alive when
+                # other positions need separate padded allocations.
+                result.append([part if all_full else part.clone()])
+            else:
+                padded = torch.full(
+                    (size, *shape), float("nan"), dtype=values.dtype, device=device,
+                )
+                padded.index_copy_(0, indices[offset:end], part)
+                result.append([padded])
+            offset = end
+        position += len(selected)
+    return result
+
+
 def _poca_group_obs_tensors_from_buffer(
     policy,
     buffer,
@@ -1870,6 +1935,15 @@ def _poca_group_obs_tensors_from_buffer(
     max_groupmates = int(counts.max()) if counts.size else 0
     if max_groupmates <= 0:
         return []
+
+    if (not factorized and len(policy.behavior_spec.observation_specs) == 1 and
+            torch.device(device).type == "cuda"):
+        packed = _poca_packed_group_obs_tensors(
+            get_group_field(0), counts,
+            tuple(policy.behavior_spec.observation_specs[0].shape), device,
+        )
+        if packed is not None:
+            return packed
 
     separated = []
     for obs_index, spec in enumerate(policy.behavior_spec.observation_specs):
