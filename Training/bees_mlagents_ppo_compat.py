@@ -6094,7 +6094,8 @@ def _prepare_poca_observation_union(chunks):
     return chunks.finish_segmented(),time.perf_counter()-started
 
 
-def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, build_lookup=False):
+def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, build_lookup=False,
+                                   active_update=None):
     """Overlap immutable observations, actions and masks with the preceding update.
 
     The CPU cache remains authoritative until exact FIFO admission. Only
@@ -6103,10 +6104,16 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
     from mlagents.torch_utils import torch
     from bees_poca_compact_observations import CompactObservationPool
 
-    if (cache is None or device is None or workspace is None
-            or _POCA_OPTIMIZATIONS.cuda_graphs or not sys.platform.startswith("linux")
-            or device.type!="cuda"):
+    gate = getattr(active_update,"_bees_preload_gate",None)
+    if (cache is None or device is None or workspace is None or gate is None
+            or not sys.platform.startswith("linux") or device.type!="cuda"):
         return
+    # The optimizer opens this gate only after its workspace baseline and
+    # execution route have been established. No new capture can start on
+    # an update which permits overlap.
+    with gate["lock"]:
+        if not gate["open"]:
+            return
     pool = cache["current_obs"][0]
     groups = cache.get("groupmate_obs")
     if (not isinstance(pool,CompactObservationPool) or pool.device.type!="cpu"
@@ -6128,6 +6135,13 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
         # workspace reserve, including the fixed input transfer.
         if not comparable or pool.device_bytes+fixed_bytes+2*reserve>free:
             return
+        with gate["lock"]:
+            if not gate["open"] or gate["started"]:
+                return
+            # Mark even failed allocations: global allocator peaks no
+            # longer measure only the current optimizer after this point.
+            gate["peak_before"] = int(torch.cuda.max_memory_allocated(device))
+            gate["started"] = True
         started = time.perf_counter()
         stream = getattr(_POCA_PREPARATION_LOCAL,"observation_preload_stream",None)
         if stream is None or stream.device != device:
@@ -6162,7 +6176,7 @@ def _prepare_poca_static_lookahead(optimizer, source, observation_future,
                                                 observation_future=observation_future)
         if active_update is not None and not active_update.done():
             _preload_poca_observation_pool(cache,preload_device,workspace,batch_size,
-                                           build_lookup=build_lookup)
+                                           build_lookup=build_lookup,active_update=active_update)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
@@ -6487,7 +6501,6 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     preloaded_bytes = 0
     if (preloaded is not None and shared_pool and preloaded.device==device
             and preloaded.shape==cache["current_obs"][0].shape
-            and not _POCA_OPTIMIZATIONS.cuda_graphs
             and cache_bytes-preloaded.device_bytes-preloaded_fixed_bytes+reserve_bytes<=free_bytes):
         preloaded_bytes = preloaded.device_bytes+preloaded_fixed_bytes
     else:
@@ -11279,7 +11292,9 @@ def _poca_full_cuda_graph_update(
         "_bees_full_cuda_graph_state",
         None,
     )
-    if getattr(optimizer, "_bees_full_cuda_graph_disabled", False):
+    if (getattr(optimizer, "_bees_full_cuda_graph_disabled", False)
+            or (getattr(_POCA_UPDATE_CACHE_STATE,"graph_replay_only",False)
+                and (existing_state is None or existing_state.get("graph") is None))):
         optimizer._bees_full_cuda_graph_managed = False
         return None
     optimizer._bees_full_cuda_graph_managed = False
@@ -12932,6 +12947,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             with torch.device(device):
                 return trainer._update_policy()
         finally:
+            gate = getattr(frozen_buffer,"_bees_preload_gate",None)
+            if gate is not None:
+                with gate["lock"]:
+                    gate["open"] = False
             _POCA_ASYNC_UPDATE_STATE.buffer = None
 
     def _abort_stuck_poca_update(future, started_at):
@@ -13365,9 +13384,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
         union = executor.submit(_prepare_poca_observation_union,source._bees_observation_chunks)
         from bees_hub_live_metrics import secondary_learner_share
-        # Use the existing lookahead worker. Restrict transfer overlap to
-        # a dedicated learner GPU and an already measured workspace;
-        # graph capture and dual-device ownership retain their old path.
+        # The existing lookahead worker uses the active update's admission
+        # gate. Dedicated-device eager execution and retained graph replay
+        # can overlap transfers; capture and workspace sampling cannot.
         active = getattr(trainer,"_bees_poca_update_future",None)
         preload_device = (next(trainer.policy.actor.parameters()).device
                           if active is not None and not active.done()
@@ -14006,15 +14025,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # targets and resident GPU cache are on the immediate critical path.
         # Existing preparation tasks and broker/collector ingestion continue.
         ready = (threading.Event() if isinstance(frozen_buffer, _PocaPreparedUpdateBuffer)
-                 and getattr(frozen_buffer, "_bees_prepared_update_future", None) is not None
                  else None)
         frozen_buffer._bees_optimizer_ready = ready
+        gate = {"lock":threading.Lock(),"open":False,"started":False,"peak_before":0}
+        frozen_buffer._bees_preload_gate = gate
         future = trainer._bees_poca_update_executor.submit(
             _run_poca_async_update,
             trainer,
             frozen_buffer,
         )
         future._bees_optimizer_ready = ready
+        future._bees_preload_gate = gate
         if ready is not None:
             # Also wake on cancellation or an exception before promotion.
             # The existing update future propagates the original failure.
@@ -14778,11 +14799,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                   f"copy_seconds={device_cache['copy_seconds']:.6f}", flush=True)
         from mlagents.torch_utils import default_device, torch
         _poca_pack_resident_scalar_fields(tensor_cache)
-        ready = getattr(update_buffer, "_bees_optimizer_ready", None)
-        if ready is not None:
-            ready.set()
-        # Resume next-buffer staging concurrently with resident lookup
-        # construction and the actual GPU minibatches.
         # A resident compact pool already owns the exact input features.
         # Index its original rows directly instead of scattering a fresh
         # block lookup for every minibatch. Charge the one shared lookup
@@ -14811,6 +14827,32 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if workspace_shape is not None and default_device().type == "cuda":
             workspace_baseline = int(torch.cuda.memory_allocated())
             torch.cuda.reset_peak_memory_stats()
+        gate = getattr(update_buffer,"_bees_preload_gate",None)
+        _POCA_UPDATE_CACHE_STATE.graph_replay_only = False
+        overlap_workspace = getattr(self.optimizer,"_bees_single_device_workspace",None)
+        adam = self.optimizer.optimizer
+        graph = getattr(adam,"_bees_full_cuda_graph_state",None)
+        # Retain a stable graph or run eager while the next buffer transfers.
+        # New graph discovery and clean workspace sampling run without
+        # concurrent lookahead allocation.
+        from bees_hub_live_metrics import completed_ppo_work
+        update_index = completed_ppo_work()["completed_ppo_updates"]
+        if (gate is not None and workspace_baseline is not None and overlap_workspace is not None
+                and overlap_workspace["peak_extra_bytes"]>0
+                and _poca_workspace_covers(overlap_workspace,workspace_shape)
+                and not requested_secondary_share and not self.optimizer.bc_module
+                and update_index%16!=0 and not _poca_profile_pending()
+                and (not _POCA_OPTIMIZATIONS.cuda_graphs
+                     or (not _POCA_OPTIMIZATIONS.graph_eager_diagnostic
+                         and fused_adam in ("enabled","already-enabled")
+                         and (getattr(adam,"_bees_full_cuda_graph_disabled",False)
+                              or (graph is not None and graph.get("graph") is not None))))):
+            _POCA_UPDATE_CACHE_STATE.graph_replay_only = _POCA_OPTIMIZATIONS.cuda_graphs
+            with gate["lock"]:
+                gate["open"] = True
+        ready = getattr(update_buffer,"_bees_optimizer_ready",None)
+        if ready is not None:
+            ready.set()
         if diagnostics_enabled:
             workload_profile.update(
                 {
@@ -15322,6 +15364,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _POCA_UPDATE_CACHE_STATE.minibatch = None
             _POCA_UPDATE_CACHE_STATE.defer_stats = False
             _POCA_UPDATE_CACHE_STATE.actor_update = True
+            _POCA_UPDATE_CACHE_STATE.graph_replay_only = False
+            if gate is not None:
+                with gate["lock"]:
+                    gate["open"] = False
 
         if getattr(default_device(), "type", None) == "cuda":
             # Complete device work exactly once, also resolving the timing
@@ -15580,9 +15626,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         peak_workspace = None
         if workspace_baseline is not None:
-            # Cache tensors remain live until return, so peak minus the
-            # post-promotion baseline measures extra optimizer workspace.
-            peak_workspace = max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline)
+            # Global allocator peaks include allocations on the lookahead
+            # stream. Do not feed the next batch's residency back into the
+            # optimizer's workspace reserve. Use the uncontaminated prefix
+            # and the last measured envelope; every 16th update refreshes
+            # the envelope without overlap.
+            if gate is not None and gate["started"]:
+                peak_workspace = max(
+                    int(overlap_workspace["peak_extra_bytes"]),
+                    int(gate["peak_before"])-workspace_baseline)
+            else:
+                peak_workspace = max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline)
             self.optimizer._bees_workspace = {
                 **workspace_shape,
                 "peak_extra_bytes": peak_workspace,
