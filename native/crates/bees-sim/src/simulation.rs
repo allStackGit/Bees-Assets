@@ -1036,7 +1036,10 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
                 match summary {
                     Ok(summary) => summary,
                     Err(_) => {
+                        // Only selected worlds could have been mutated by
+                        // this batch. Unselected arenas remain independent.
                         for (index, world) in self.worlds.iter_mut().enumerate() {
+                            if !active_worlds[index] { continue; }
                             world.failed = true;
                             report.failed_worlds.push((index,
                                 StepError::WorkerPanicked { id: world.id }));
@@ -1097,10 +1100,11 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         match outcome_result {
             Ok(()) => {}
             Err(_) => {
-                // A worker panic may have left arbitrary world scratch and
-                // policy state partly mutated. Retire and report the complete
-                // batch so the host can reset it without losing the process.
+                // A worker panic may have left selected worlds partly
+                // mutated. Retire the whole selected batch, preserving worlds
+                // that were never dispatched.
                 for (index, world) in self.worlds.iter_mut().enumerate() {
+                    if !active_worlds[index] { continue; }
                     world.failed = true;
                     report.failed_worlds.push((index,
                         StepError::WorkerPanicked { id: world.id }));
