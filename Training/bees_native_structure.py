@@ -81,13 +81,28 @@ class NativeNormalizer(nn.Module):
 
     def update(self, inputs):
         with torch.no_grad():
+            if inputs.ndim != 2 or inputs.shape[1] != self.running_mean.numel():
+                raise ValueError("normalization expects a matrix of matching width")
+            if inputs.shape[0] == 0:
+                return
             steps = self.normalization_steps + inputs.shape[0]
-            delta = inputs - self.running_mean
-            mean = self.running_mean + (delta / steps).sum(0)
-            variance = self.running_variance + ((inputs - mean) * delta).sum(0)
-            self.running_mean = mean
-            self.running_variance = variance
-            self.normalization_steps = steps
+            # Large trajectory batches contain many observation columns. Limit
+            # temporary tensors to a column block while retaining the same
+            # batch statistics and update order for each column.
+            columns = max(1, 2_097_152 // inputs.shape[0])
+            for start in range(0, inputs.shape[1], columns):
+                end = min(start + columns, inputs.shape[1])
+                values = inputs[:, start:end]
+                old_mean = self.running_mean[start:end]
+                delta = values - old_mean
+                mean = old_mean + (delta / steps).sum(0)
+                variance = self.running_variance[start:end] + (
+                    (values - mean) * delta
+                ).sum(0)
+                old_mean.copy_(mean)
+                self.running_variance[start:end].copy_(variance)
+            # Keep registered buffers stable for consumers retaining references.
+            self.normalization_steps.copy_(steps)
 
     def copy_from(self, other):
         with torch.no_grad():
