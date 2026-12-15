@@ -258,10 +258,11 @@ class NativePocaPolicy:
     def increment_step(self, steps):
         if type(steps) is not int or steps < 0:
             raise ValueError("native POCA step increments must be nonnegative integers")
-        if self.get_current_step() + steps > (1 << 63) - 1:
+        current_step = self.get_current_step()
+        if current_step + steps > (1 << 63) - 1:
             raise OverflowError("native POCA global step exceeds signed 64-bit range")
         self.global_step.increment(steps)
-        return self.get_current_step()
+        return current_step + steps
 
     def get_modules(self):
         return {"Policy": self.actor, "global_step": self.global_step}
@@ -382,9 +383,11 @@ class NativePocaRound:
 
     def record_trajectory(self, trajectory):
         steps = trajectory.step_count
-        self._step += steps
+        if type(steps) is not int or steps < 0:
+            raise ValueError("native POCA trajectory steps must be nonnegative integers")
         if self.policy is not None:
             self.policy.increment_step(steps)
+        self._step += steps
 
     def append_trajectory_buffer(self, trajectory_buffer):
         if not self.should_accept_trajectory:
