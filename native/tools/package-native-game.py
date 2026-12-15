@@ -1268,6 +1268,13 @@ def verify_workspace_embedded_inputs(directory: Path, inventory: dict) -> None:
                 raise ValueError(f"native workspace embedded input is missing: {relative}")
 
 
+def linux_release_executables(names):
+    """Root entry points that must remain executable after transfer."""
+    binaries = {"bees", "bees-server", "policy_rollout", "policy_manifest"}
+    return {name for name in names if "/" not in name and
+            (name in binaries or name.endswith(".sh"))}
+
+
 def verify_native_package(directory: Path) -> dict:
     """Verify every released byte and that game/model links are self-contained.
 
@@ -1352,6 +1359,10 @@ def verify_native_package(directory: Path) -> dict:
         generator if generator.is_file() else None,
         headless if dedicated_server else None,
     )
+    if target[0] == "linux" and os.name == "posix":
+        for name in linux_release_executables(expected):
+            if not (directory / name).stat().st_mode & stat.S_IXUSR:
+                raise ValueError(f"native Linux release entry point is not executable: {name}")
     steam_runtime = manifest.get("steam_runtime")
     if manifest["version"] == 2 and "steam_runtime" not in manifest:
         raise ValueError("native release manifest is missing its Steam runtime declaration")
@@ -1625,6 +1636,14 @@ def verify_native_archive(archive: Path) -> dict:
             if total > 32 * 1024**3:
                 raise ValueError("native archive exceeds the 32 GiB extraction limit")
 
+        # ZIP extraction does not normally restore POSIX permissions. Check
+        # the archive's own metadata even when verifying on Windows.
+        files = {member.filename: member for member in members if not member.is_dir()}
+        if "bees" in files:
+            for name in linux_release_executables(files):
+                if not (files[name].external_attr >> 16) & stat.S_IXUSR:
+                    raise ValueError(f"native archive entry point is not executable: {name}")
+
         with tempfile.TemporaryDirectory(prefix="bees-native-verify-") as temporary:
             root = Path(temporary)
             for member in members:
@@ -1635,6 +1654,8 @@ def verify_native_archive(archive: Path) -> dict:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with source.open(member) as payload, destination.open("xb") as output:
                     shutil.copyfileobj(payload, output, 1024 * 1024)
+                if os.name == "posix" and member.filename in linux_release_executables((member.filename,)):
+                    destination.chmod(0o755)
             return verify_native_package(root)
 
 
