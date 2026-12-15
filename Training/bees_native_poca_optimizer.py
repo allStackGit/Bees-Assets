@@ -1129,6 +1129,27 @@ class NativePocaOptimizer:
             checks[device] = condition if previous is None else torch.logical_and(previous, condition)
 
         for group in self.optimizer.param_groups:
+            # Loading Adam state also replaces parameter-group settings.
+            # Reject values that would invalidate the native minimization
+            # update before the first minibatch can consume them.
+            betas = group.get("betas")
+            if (not isinstance(betas, (tuple, list)) or len(betas) != 2 or
+                    any(type(beta) not in (int, float) or
+                        not math.isfinite(beta) or not 0 <= beta < 1
+                        for beta in betas)):
+                raise ValueError("native POCA checkpoint has invalid Adam betas")
+            for name in ("lr", "eps", "weight_decay"):
+                value = group.get(name)
+                if torch.is_tensor(value):
+                    if value.numel() != 1 or value.is_complex() or value.dtype == torch.bool:
+                        raise ValueError(f"native POCA checkpoint has invalid Adam {name}")
+                    value = value.detach().reshape(())
+                    check(value.device, torch.isfinite(value) & (value >= 0))
+                elif (type(value) not in (int, float) or
+                      not math.isfinite(value) or value < 0):
+                    raise ValueError(f"native POCA checkpoint has invalid Adam {name}")
+            if group.get("maximize", False) or group.get("differentiable", False):
+                raise ValueError("native POCA checkpoint uses unsupported Adam update mode")
             for parameter in group["params"]:
                 state = self.optimizer.state.get(parameter)
                 # Adam initializes state lazily for parameters without gradients.
