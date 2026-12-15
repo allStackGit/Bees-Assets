@@ -547,7 +547,7 @@ function bundleUrl(endpoint,machineId,learnerId,sourceId,relative,kind='bundle')
 }
 
 async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
-    relative,expectedSha,folder,kind='bundle',budget={reserved:0n}) {
+    relative,expectedSha,folder,kind='bundle',budget={reserved:0n},verified=null) {
     if(kind==='model'?!safeNativeModelPath(relative):!safeNativeCollectorPath(relative))
         fail('Invalid native transfer path.');
     if(expectedSha===null
@@ -560,7 +560,7 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
     const file=await fs.promises.open(destination,
         fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|
             (fs.constants.O_NOFOLLOW||0),0o600);
-    let ok=false,receivedSha,reservation=0n;
+    let ok=false,receivedSha,writtenStat,reservation=0n;
     try {
         receivedSha=await new Promise((resolve,reject)=>{
             let hasResponse=false;
@@ -616,6 +616,7 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
                     if(offset!==size||digest.digest('hex')!==advertised)
                         throw Error('Native artifact content differs from its pinned SHA-256.');
                     await file.sync();
+                    if(verified)writtenStat=await file.stat({bigint:true});
                     resolve(advertised);
                 }catch(error){reject(error);}
             });
@@ -631,11 +632,22 @@ async function downloadFile(endpoint,machineId,token,learnerId,sourceId,
         await file.close();
         if(!ok)await fs.promises.rm(destination,{force:true});
     }
+    if(verified) {
+        // Windows may finalize timestamps on close. Check the file identity
+        // against the open descriptor, then retain the closed-file metadata.
+        regular(destination);
+        const stat=fs.statSync(destination,{bigint:true});
+        const identityKeys=process.platform==='win32'
+            ?['dev','ino','size']:['dev','ino','size','mtimeNs','ctimeNs'];
+        if(identityKeys.some(key=>stat[key]!==writtenStat[key]))
+            fail('Native downloaded artifact changed during close.');
+        verified.set(relative,{sha:receivedSha,stat});
+    }
     return receivedSha;
 }
 
 async function downloadFiles(endpoint,machineId,token,learnerId,sourceId,
-    files,folder,kind='bundle') {
+    files,folder,kind='bundle',verified=null) {
     // Wait for every active transfer before the caller can remove its staging
     // directory. Stop issuing new requests as soon as one transfer fails.
     const queue=Array.from(files),budget={reserved:0n};
@@ -645,12 +657,27 @@ async function downloadFiles(endpoint,machineId,token,learnerId,sourceId,
             const [relative,digest]=queue[next++];
             try {
                 await downloadFile(endpoint,machineId,token,learnerId,sourceId,
-                    relative,digest,folder,kind,budget);
+                    relative,digest,folder,kind,budget,verified);
             }catch(error){failure??=error;}
         }
     }
     await Promise.all(Array.from({length:Math.min(4,queue.length)},worker));
     if(failure)throw failure;
+}
+
+function verifyDownloadedFiles(folder,expected,verified) {
+    // The stream was hashed while writing its exclusive file descriptor.
+    // Bind that evidence to the same regular files before publication.
+    for(const [relative,sha] of expected) {
+        const evidence=verified.get(relative);
+        const file=path.join(folder,...relative.split('/'));
+        if(!evidence||evidence.sha!==sha||!publishedPathExists(file))return false;
+        regular(file);
+        const current=fs.statSync(file,{bigint:true});
+        if(['dev','ino','size','mtimeNs','ctimeNs'].some(
+            key=>current[key]!==evidence.stat[key]))return false;
+    }
+    return true;
 }
 
 async function verifyLocalBundle(directory,expectedReceiptSha) {
@@ -793,8 +820,10 @@ async function syncNativeModels(job,adapter,endpoint,machineId,token) {
     // when the complete manifest and every dependency are unchanged.
     const stage=fs.mkdtempSync(path.join(inbox,'.native-model-'));
     try {
+        const verified=new Map();
         const manifestSha=await downloadFile(endpoint,machineId,token,job.id,sourceId,
-            'learner/manifest.json',job.expected_parent_manifest_sha256??null,stage,'model');
+            'learner/manifest.json',job.expected_parent_manifest_sha256??null,stage,'model',
+            undefined,verified);
         const matchingModel=async()=>{
             const cached=path.join(destination,'learner','manifest.json');
             return publishedPathExists(cached)&&regular(cached).size<=1024*1024&&
@@ -810,8 +839,9 @@ async function syncNativeModels(job,adapter,endpoint,machineId,token) {
             path.join(stage,'learner','manifest.json'),'utf8'));
         const dependencies=modelDependencies(document,job.expected_parent_model_sha256);
         await downloadFiles(endpoint,machineId,token,job.id,sourceId,
-            dependencies,stage,'model');
-        if(!await verifyLocalModelPackage(stage,job.expected_parent_model_sha256))
+            dependencies,stage,'model',verified);
+        dependencies.set('learner/manifest.json',manifestSha);
+        if(!verifyDownloadedFiles(stage,dependencies,verified))
             fail('Transferred native model package is incomplete or differs from its SHA-256 manifest.');
         await publishOrReusePackage(stage,destination,matchingModel);
     }finally {
@@ -847,13 +877,16 @@ async function syncNativeBundles(job,adapter,endpoint,machineId,token) {
         }
         const stage=fs.mkdtempSync(path.join(inbox,'.native-bundle-'));
         try {
+            const verified=new Map();
             await downloadFile(endpoint,machineId,token,job.id,pin.job_id,
-                'rollout-bundle.json',pin.sha256,stage);
+                'rollout-bundle.json',pin.sha256,stage,'bundle',undefined,verified);
             const receipt=JSON.parse(fs.readFileSync(
                 path.join(stage,'rollout-bundle.json'),'utf8'));
+            const files=capturePaths(receipt);
             await downloadFiles(endpoint,machineId,token,job.id,pin.job_id,
-                capturePaths(receipt),stage);
-            if(!await verifyLocalBundle(stage,pin.sha256))
+                files,stage,'bundle',verified);
+            files.set('rollout-bundle.json',pin.sha256);
+            if(!verifyDownloadedFiles(stage,files,verified))
                 fail('Staged native collector bundle failed final verification.');
             await publishOrReusePackage(stage,destination,matchingBundle);
             delivered++;
