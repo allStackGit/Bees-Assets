@@ -2831,6 +2831,16 @@ def _build_poca_group_obs_cache(
         packed_limit = min(packed_limit, max(0, int(max_bytes)))
     available_ram = _poca_available_ram_bytes()
     if available_ram is not None:
+        if native_buffer:
+            from bees_native_poca_buffer import NativePocaDenseField
+
+            field = buffer[observation_key(0)]
+            source = field._numeric_array_view() if isinstance(field, NativePocaDenseField) else None
+            if (source is not None and source.dtype == np.float32 and
+                    source.flags.c_contiguous and
+                    source.shape == (size, *policy.behavior_spec.observation_specs[0].shape)):
+                # The CPU tensor borrows this allocation.
+                observation_bytes = 0
         ram_headroom = max(
             0,
             available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
@@ -3519,8 +3529,15 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     # The focal cache and (when packed) group cache now own the observations
     # needed for every PPO epoch. Drop source row lists before tensorizing the
     # remaining PPO fields to lower the cache construction peak.
+    from bees_native_poca_buffer import NativePocaDenseField
     for index in range(len(policy.behavior_spec.observation_specs)):
-        release_source_field(observation_key(index))
+        key = observation_key(index)
+        field = buffer.get(key)
+        source = field._numeric_array_view() if isinstance(field, NativePocaDenseField) else None
+        borrowed = (source is not None and current_obs[index].device.type == "cpu" and
+                    current_obs[index].data_ptr() == source.__array_interface__["data"][0])
+        # Retain the allocation for the next round when the cache borrows it.
+        release_source_field(key, retain_for_reuse=borrowed)
         release_source_field(next_observation_key(index))
     if not isinstance(groupmate_obs, _PocaRaggedGroupObs):
         for index in range(len(policy.behavior_spec.observation_specs)):

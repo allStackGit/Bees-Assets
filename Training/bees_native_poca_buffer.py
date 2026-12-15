@@ -587,6 +587,59 @@ class NativePocaPreallocatedField:
         return field
 
 
+class NativePocaDenseField(NativePocaPreallocatedField):
+    """Preallocated numeric rows for the focal observations of an update."""
+
+    @classmethod
+    def _small_numeric_row(cls, value):
+        import numpy as np
+
+        if (not isinstance(value, np.ndarray) or value.ndim == 0 or
+                not value.size or value.dtype.kind not in "biuf"):
+            return None
+        return value.shape, value.dtype
+
+    def extend(self, values):
+        import numpy as np
+
+        count = len(values)
+        end = self._length + count
+        if end > self._capacity:
+            raise OverflowError("native POCA dense field capacity exceeded")
+        if not count:
+            return
+        first = values[0]
+        if self._small_numeric_row(first) is None or not self._prepare_value_storage(first):
+            raise ValueError("native POCA dense field requires numeric rows of one shape")
+        destination = self._rows[self._length:end]
+        view = getattr(values, "_numeric_array_view", None)
+        source = values if isinstance(values, np.ndarray) else view() if callable(view) else None
+        if source is not None:
+            if source.shape != destination.shape:
+                raise ValueError("native POCA dense field row shape changed")
+            destination[:] = source
+        elif callable(getattr(values, "copy_rows_to", None)):
+            values.copy_rows_to(destination)
+        elif isinstance(values, NativePocaPreallocatedField):
+            try:
+                np.stack(values._rows[:count], axis=0, out=destination)
+            except (TypeError, ValueError):
+                self._copy_dense_rows(values, destination)
+        else:
+            self._copy_dense_rows(values, destination)
+        self._length = end
+
+    @staticmethod
+    def _copy_dense_rows(values, destination):
+        import numpy as np
+
+        for index, row in enumerate(values):
+            row = np.asarray(row)
+            if row.shape != destination.shape[1:]:
+                raise ValueError("native POCA dense field row shape changed")
+            destination[index] = row
+
+
 class NativePocaFieldView:
     """Read-only row window used while an optimizer consumes a minibatch."""
 
@@ -1428,6 +1481,18 @@ class NativePocaBuffer(MutableMapping):
     def _append_field_segment(self, key, source):
         if not len(source):
             return
+        if (self._capacity is not None and self._preallocate_small_fields and
+                key == (NativePocaObservationPrefix.OBSERVATION, 0) and
+                _large_numeric_row(source[0]) is not None):
+            target = self._fields.get(key)
+            if target is None:
+                target = NativePocaDenseField(
+                    self._capacity, padding_value=getattr(source, "padding_value", 0.0),
+                )
+                self._fields[key] = target
+            if isinstance(target, NativePocaDenseField):
+                target.extend(source)
+                return
         if (key not in self._fields and self._capacity is not None and
                 _large_numeric_row(source[0]) is not None):
             target = NativePocaSegmentedField(
