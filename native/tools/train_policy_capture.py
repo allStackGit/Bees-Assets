@@ -5,7 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 from itertools import chain, pairwise
 import json
@@ -539,7 +539,7 @@ def split_rebound_policy_lifetimes(
 
 def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                        learner_slot=None, stats=None, capture_digest=None,
-                       journal_digest=None):
+                       journal_digest=None, prepare_barrier=False):
     models = {entry["slot"]: entry for entry in manifest["models"]}
     matching = {
         slot for slot, entry in models.items()
@@ -795,6 +795,12 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     queued_decisions = 0
     selected_terminal_count = len(terminals)
     all_episodes_match = selected_terminal_count == len(all_terminals)
+
+    if prepare_barrier:
+        # The next input's journal can be validated while the current input's
+        # capture is consumed. Resume this generator on the ordered reader
+        # thread before decoding any capture rows.
+        yield None
 
     def retain_capture_frame(rows):
         if reusable_capture_frame_slots:
@@ -2080,6 +2086,90 @@ def verified_training_inputs(inputs, pins):
                     raise ValueError(f"native rollout artifact differs from its pin: {path}")
 
 
+_CAPTURE_MAX_STATISTICS = frozenset({
+    "peak_inflight_decisions", "peak_inflight_episodes",
+    "dynamic_policy_decision_phases_max", "dynamic_policy_peak_live_agents",
+})
+
+
+def merge_capture_statistics(destination, incoming):
+    """Combine per-input counters in source order, retaining high-water marks."""
+    for key, value in incoming.items():
+        if isinstance(value, dict):
+            merge_capture_statistics(destination.setdefault(key, {}), value)
+        elif key in _CAPTURE_MAX_STATISTICS:
+            destination[key] = max(destination.get(key, 0), value)
+        else:
+            destination[key] = destination.get(key, 0) + value
+
+
+def prefetched_training_inputs(inputs, pins, manifests, checkpoint_sha, learner_slot,
+                               statistics, consumed, timing):
+    """Validate one upcoming journal while consuming the current capture.
+
+    At most two input journals are resident. Capture decoding, trajectory
+    ordering and final file verification remain on the ordered reader.
+    """
+    def prepare(item):
+        started = time.thread_time()
+        files = verified_training_inputs((item,), pins)
+        source = None
+        try:
+            capture, journal, path, digests = next(files)
+            manifest, manifest_sha = manifests[path]
+            local_stats = {}
+            source = completed_rollouts(
+                capture, journal, manifest, manifest_sha, checkpoint_sha, learner_slot,
+                stats=local_stats, capture_digest=digests[0], journal_digest=digests[1],
+                prepare_barrier=True,
+            )
+            if next(source) is not None:
+                raise RuntimeError("invalid native journal preparation barrier")
+            return (source, files, local_stats, digests, manifest_sha,
+                    time.thread_time() - started)
+        except BaseException:
+            if source is not None:
+                source.close()
+            files.close()
+            raise
+
+    def close_prepared(prepared):
+        source, files = prepared[:2]
+        source.close()
+        files.close()
+
+    items = iter(inputs)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-journal-prepare") as pool:
+        first = next(items, None)
+        pending = pool.submit(prepare, first) if first is not None else None
+        try:
+            while pending is not None:
+                prepared = pending.result()
+                pending = None
+                source, files, local_stats, digests, manifest_sha, cpu = prepared
+                try:
+                    following = next(items, None)
+                    if following is not None:
+                        pending = pool.submit(prepare, following)
+                    timing["preparation_cpu"] += cpu
+                    yield source
+                    # Advancing the file iterator checks the exact handles
+                    # consumed by the journal and capture against their pins.
+                    if next(files, None) is not None:
+                        raise RuntimeError("unexpected additional native input")
+                    merge_capture_statistics(statistics, local_stats)
+                    consumed.append((digests[0].hexdigest(), digests[1].hexdigest(), manifest_sha))
+                finally:
+                    close_prepared(prepared)
+        finally:
+            if pending is not None and not pending.cancel():
+                try:
+                    close_prepared(pending.result())
+                except BaseException:
+                    # Preserve the error that stopped ordered ingestion.
+                    pass
+
+
 def synchronized_native_model_digest(modules, torch):
     """Fingerprint the complete source-owned PPO checkpoint on every rank.
 
@@ -2547,7 +2637,7 @@ def main(argv=None):
         ):
             capture_stats = {}
             reader_stats = {}
-            reader_timing = {"wall": 0.0, "cpu": 0.0}
+            reader_timing = {"wall": 0.0, "cpu": 0.0, "preparation_cpu": 0.0}
             action_mask_cache = OrderedDict()
             capture_read_wall_seconds = 0.0
             trajectory_ingest_wall_seconds = 0.0
@@ -2582,23 +2672,12 @@ def main(argv=None):
                         close()
 
             def all_trajectory_events():
-                # One reader owns every input in receipt order. Opening and
-                # decoding the next journal can overlap consumption of the
-                # preceding input's final trajectory batch.
-                for capture, journal, path, digests in verified_training_inputs(
-                    inputs, input_pins,
-                ):
-                    manifest, manifest_sha = manifests[path]
-                    source = completed_rollouts(
-                        capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
-                        stats=reader_stats, capture_digest=digests[0], journal_digest=digests[1],
-                    )
-                    yield from trajectory_events(source)
-                    # The input iterator verifies the same open handles before
-                    # advancing. A failed verification aborts the entire round.
-                    consumed_input_digests.append((
-                        digests[0].hexdigest(), digests[1].hexdigest(), manifest_sha,
-                    ))
+                with closing(prefetched_training_inputs(
+                    inputs, input_pins, manifests, input_sha, args.learner_slot,
+                    reader_stats, consumed_input_digests, reader_timing,
+                )) as prepared_inputs:
+                    for source in prepared_inputs:
+                        yield from trajectory_events(source)
 
             chunks = chunked_native_trajectory_events(all_trajectory_events())
             with prefetched_native_rollouts(chunks, reader_timing) as prepared_chunks:
@@ -2640,7 +2719,9 @@ def main(argv=None):
             raise RuntimeError("native reader and trajectory statistics overlap")
         capture_stats.update(reader_stats)
         capture_read_wall_seconds = max(0.0, reader_timing["wall"] - trajectory_build_timing["wall"])
-        capture_read_cpu_seconds = max(0.0, reader_timing["cpu"] - trajectory_build_timing["cpu"])
+        capture_read_cpu_seconds = max(
+            0.0, reader_timing["cpu"] + reader_timing["preparation_cpu"] - trajectory_build_timing["cpu"],
+        )
         trajectory_ingest_wall_seconds += trajectory_build_timing["wall"]
         trajectory_ingest_cpu_seconds += trajectory_build_timing["cpu"]
         opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
