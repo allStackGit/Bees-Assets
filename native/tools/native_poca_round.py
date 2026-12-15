@@ -387,16 +387,14 @@ class NativePocaRound:
         policy.restore_current_step()
         optimizer = self._optimizer_factory(policy)
         optimizer_modules = optimizer.get_modules()
-        present_optimizer_modules = optimizer_modules.keys() & checkpoint.keys()
-        if (present_optimizer_modules and
-                present_optimizer_modules != optimizer_modules.keys()):
-            missing = ", ".join(sorted(optimizer_modules.keys() - checkpoint.keys()))
+        missing_optimizer_modules = optimizer_modules.keys() - checkpoint.keys()
+        if missing_optimizer_modules:
+            missing = ", ".join(sorted(missing_optimizer_modules))
             raise ValueError(
                 f"native POCA checkpoint has incomplete optimizer state: {missing}"
             )
-        if present_optimizer_modules:
-            for name, module in optimizer_modules.items():
-                module.load_state_dict(checkpoint[name])
+        for name, module in optimizer_modules.items():
+            module.load_state_dict(checkpoint[name])
         self._install_policy(policy, optimizer)
         return optimizer_modules
 
