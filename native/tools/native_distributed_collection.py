@@ -355,24 +355,38 @@ def balanced_round_plan(root, baseline, completed, round_number):
                             reverse=True))
 
     old_makespan = objective(counts)[0]
-    transfers = []
+    transfers = 0
+    ordered_ids = sorted(ids)
     while True:
         current_score = objective(counts)
         best = None
         best_score = current_score
-        for donor in sorted(ids):
+        # For a fixed donor, the best recipient has the lowest completion
+        # time after receiving one world. If those times tie, prefer the
+        # recipient with the higher current time, then the original ID order.
+        # This removes the pairwise search without changing the sorted
+        # makespan objective or its deterministic tie breaking.
+        recipients = sorted(
+            (name for name in ordered_ids if remaining_in[name] > 0),
+            key=lambda name: (
+                (counts[name] + 1) / medians[name],
+                -counts[name] / medians[name],
+                name,
+            ),
+        )
+        for donor in ordered_ids:
             if remaining_out[donor] <= 0:
                 continue
-            for recipient in sorted(ids):
-                if donor == recipient or remaining_in[recipient] <= 0:
-                    continue
-                candidate = counts.copy()
-                candidate[donor] -= 1
-                candidate[recipient] += 1
-                score = objective(candidate)
-                if score < best_score:
-                    best = donor, recipient
-                    best_score = score
+            recipient = next((name for name in recipients if name != donor), None)
+            if recipient is None:
+                continue
+            candidate = counts.copy()
+            candidate[donor] -= 1
+            candidate[recipient] += 1
+            score = objective(candidate)
+            if score < best_score:
+                best = donor, recipient
+                best_score = score
         if best is None:
             break
         donor, recipient = best
@@ -380,7 +394,7 @@ def balanced_round_plan(root, baseline, completed, round_number):
         counts[recipient] += 1
         remaining_out[donor] -= 1
         remaining_in[recipient] -= 1
-        transfers.append((donor, recipient))
+        transfers += 1
 
     best_makespan = objective(counts)[0]
     if not transfers or best_makespan > old_makespan * 0.98:
@@ -401,7 +415,7 @@ def balanced_round_plan(root, baseline, completed, round_number):
     _validate_collector_plan(plan)
     return plan, {
         "reason": "measured_straggler_reduction",
-        "worlds_transferred": len(transfers),
+        "worlds_transferred": transfers,
         "world_count_changes": {name: counts[name] - by_id[name]["world_count"]
                                 for name in sorted(ids)},
         "predicted_longest_seconds_before": old_makespan,
