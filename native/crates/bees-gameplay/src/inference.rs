@@ -628,21 +628,23 @@ impl NativeLevelInferenceBatch {
             .ok_or(NativeInferenceError::Batch(
                 PolicyBatchError::CapacityOverflow,
             ))?;
-        let world_row_count = self.world_rows.get(&world.id)
-            .map_or(0, |rows| rows.len())
-            .checked_add(1)
-            .ok_or(NativeInferenceError::Batch(
-                PolicyBatchError::CapacityOverflow,
-            ))?;
         // Reserve every row-aligned destination before the observation
         // writer commits its row. This keeps allocation failures from
         // publishing a batch with missing routes or ownership metadata.
         self.reserve_agents(next_rows)?;
-        self.reserve_world_rows(world.id, world_row_count)?;
+        let world_rows = self.world_rows.entry(world.id).or_default();
+        let next_world_rows = world_rows.len().checked_add(1)
+            .ok_or(NativeInferenceError::Batch(
+                PolicyBatchError::CapacityOverflow,
+            ))?;
+        world_rows.try_reserve(next_world_rows - world_rows.len())
+            .map_err(|_| NativeInferenceError::Batch(
+                PolicyBatchError::AllocationFailed,
+            ))?;
         let key = PolicyAgentKey::from_world(world, agent);
         self.writer.push_to_batch(&mut self.batch, key, mask, snapshot, frame)?;
         let row = self.batch.keys().len() - 1;
-        self.world_rows.entry(world.id).or_default().push(row);
+        world_rows.push(row);
         self.routes.push(route);
         self.group_agent_ids.push(group_agent_id);
         if let Some(group_agent) = group_agent_id {
