@@ -149,6 +149,7 @@ class DeviceExchange:
         state = {}
         pairs = []
         copies = []
+        next_layouts = {}
         for (source, dtype), entries in groups.items():
             length = sum(value.numel() for _, value, _ in entries)
             # Value-only and actor/critic calls alternate between PPO
@@ -165,7 +166,9 @@ class DeviceExchange:
             versions = tuple(None if torch.is_inference(value) else
                              (value._version, self.revisions.get(id(value), 0))
                              for _,value,_ in entries)
-            previous = self.layouts.get(key)
+            # A partially prepared snapshot must never remain marked
+            # current if allocation or packing fails before the transfer.
+            previous = self.layouts.pop(key,None)
             with torch.no_grad():
                 if target is None or target.numel() < length:
                     # Value/bootstrap calls may run inside inference_mode.
@@ -222,7 +225,7 @@ class DeviceExchange:
                 self.transferred_bytes += copied*item_size
                 deferred = sum(value.numel() for name,value,_ in entries if name in defer_names)
                 self.skipped_bytes += (length-copied-deferred)*item_size
-                self.layouts[key] = (layout,versions)
+                next_layouts[key] = (layout,versions)
             cached = self.views.get(key)
             if cached is None or cached[0] != layout:
                 views = []
@@ -287,6 +290,7 @@ class DeviceExchange:
             # Never report partially transferred replica state as current.
             self.invalidate()
             raise
+        self.layouts.update(next_layouts)
         return state, pairs
 
     def pack_gradients(self, pairs):
