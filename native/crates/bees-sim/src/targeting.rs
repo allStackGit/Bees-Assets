@@ -23,6 +23,12 @@ pub struct NativeEnemyTargetStats {
     pub firepower: f32,
     pub max_range: i32,
     pub speed: f32,
+    /// Filled from the live CombatWorld once before health/TSV sorting.
+    /// These comparison keys are scratch and do not alter checkpoint data.
+    #[serde(skip)]
+    pub ranking_health: i32,
+    #[serde(skip)]
+    pub ranking_tsv: i32,
 }
 
 impl NativeEnemyTargetStats {
@@ -39,8 +45,18 @@ pub fn sort_shooting_targets(
     targets: &mut [NativeEnemyTargetStats], distance_to_target: impl Fn(i64) -> f32,
 ) -> Result<(), TargetRankingError> {
     if !(1..=40).contains(&strategy_id) { return Err(TargetRankingError::InvalidStrategy); }
-    if targets.iter().any(|target| !target.valid() || world.ship(target.ship_id).is_none()) {
-        return Err(TargetRankingError::InvalidTarget);
+    for target in targets.iter_mut() {
+        if !target.valid() {
+            return Err(TargetRankingError::InvalidTarget);
+        }
+        let Some(ship) = world.ship(target.ship_id) else {
+            return Err(TargetRankingError::InvalidTarget);
+        };
+        match strategy_id {
+            5 | 6 => target.ranking_health = ship.vitals.health(),
+            15 | 16 => target.ranking_tsv = ship.vitals.tsv(),
+            _ => {}
+        }
     }
     if strategy_id == 1 { return Ok(()); }
     if strategy_id == 2 {
@@ -60,14 +76,10 @@ pub fn sort_shooting_targets(
             3 => b.last_killed.cmp(&a.last_killed),
             4 => b.fleet_damage_done.cmp(&a.fleet_damage_done),
             5 | 6 => {
-                let health_a = world.ship(a.ship_id)
-                    .expect("preflight validated target identity").vitals.health();
-                let health_b = world.ship(b.ship_id)
-                    .expect("preflight validated target identity").vitals.health();
                 if strategy_id == 5 {
-                    health_b.cmp(&health_a)
+                    b.ranking_health.cmp(&a.ranking_health)
                 } else {
-                    health_a.cmp(&health_b)
+                    a.ranking_health.cmp(&b.ranking_health)
                 }
             }
             // C# float.CompareTo treats -0.0 and +0.0 as equal.
@@ -92,14 +104,10 @@ pub fn sort_shooting_targets(
             14 => a.speed.partial_cmp(&b.speed)
                 .expect("validated finite speed"),
             15 | 16 => {
-                let tsv_a = world.ship(a.ship_id)
-                    .expect("preflight validated target identity").vitals.tsv();
-                let tsv_b = world.ship(b.ship_id)
-                    .expect("preflight validated target identity").vitals.tsv();
                 if strategy_id == 15 {
-                    tsv_b.cmp(&tsv_a)
+                    b.ranking_tsv.cmp(&a.ranking_tsv)
                 } else {
-                    tsv_a.cmp(&tsv_b)
+                    a.ranking_tsv.cmp(&b.ranking_tsv)
                 }
             }
             17..=40 => {

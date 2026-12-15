@@ -1545,6 +1545,7 @@ impl NativePhysicalScene {
                         last_killed: 0, fleet_damage_done: 0,
                         firepower: ship.firepower, max_range: ship.target_max_range,
                         speed: ship.base_speed,
+                        ranking_health: 0, ranking_tsv: 0,
                     },
                     // Rank history aliases physical owner IDs, not
                     // durable FleetShip numbers. Independent ships own

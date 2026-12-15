@@ -8436,6 +8436,7 @@ impl NativePhysicalScene {
                         ship_id: ship.entity_id, ship_type_letter: source.ship_type_letter,
                         last_killed: source.last_killed, fleet_damage_done: i64::from(source.fleet_damage_done),
                         firepower: source.firepower, max_range: source.max_range, speed: source.speed,
+                        ranking_health: 0, ranking_tsv: 0,
                     };
                     if !stats.valid() || source.fleet_owner_ship_id <= 0 {
                         return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
