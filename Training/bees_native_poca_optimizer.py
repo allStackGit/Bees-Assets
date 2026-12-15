@@ -8,7 +8,7 @@ from bees_poca_runtime_state import (
 
 
 def native_poca_detached_numpy_fields(*fields):
-    """Transfer trajectory estimates once per device and dtype."""
+    """Transfer estimates by device and dtype with bounded GPU scratch space."""
     import torch
 
     result = [{name: None for name in field} for field in fields]
@@ -22,13 +22,37 @@ def native_poca_detached_numpy_fields(*fields):
                 groups.setdefault((value.device, value.dtype), []).append(
                     (field_index, name, value)
                 )
-    for entries in groups.values():
+    def transfer(entries):
+        if len(entries) == 1:
+            field_index, name, value = entries[0]
+            result[field_index][name] = value.cpu().numpy()
+            return
         packed = torch.cat([value.reshape(-1) for _, _, value in entries]).cpu().numpy()
         offset = 0
         for field_index, name, value in entries:
             count = value.numel()
             result[field_index][name] = packed[offset:offset + count].reshape(value.shape)
             offset += count
+
+    # A single large result can transfer directly. Smaller results share a
+    # transfer, without allocating an update-sized concatenation on the GPU.
+    scratch_limit = 8 << 20
+    for entries in groups.values():
+        pending = []
+        pending_bytes = 0
+        for entry in entries:
+            value = entry[2]
+            size = value.numel() * value.element_size()
+            if pending and pending_bytes + size > scratch_limit:
+                transfer(pending)
+                pending, pending_bytes = [], 0
+            if size >= scratch_limit:
+                transfer([entry])
+            else:
+                pending.append(entry)
+                pending_bytes += size
+        if pending:
+            transfer(pending)
     return tuple(result)
 
 
