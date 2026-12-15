@@ -2851,16 +2851,6 @@ def _build_poca_group_obs_cache(
         packed_limit = min(packed_limit, max(0, int(max_bytes)))
     available_ram = _poca_available_ram_bytes()
     if available_ram is not None:
-        if native_buffer:
-            from bees_native_poca_buffer import NativePocaDenseField
-
-            field = buffer[observation_key(0)]
-            source = field._numeric_array_view() if isinstance(field, NativePocaDenseField) else None
-            if (source is not None and source.dtype == np.float32 and
-                    source.flags.c_contiguous and
-                    source.shape == (size, *policy.behavior_spec.observation_specs[0].shape)):
-                # The CPU tensor borrows this allocation.
-                observation_bytes = 0
         ram_headroom = max(
             0,
             available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
@@ -3445,6 +3435,16 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             int(np.prod(spec.shape, dtype=np.int64))
             for spec in policy.behavior_spec.observation_specs
         ) * np.dtype(np.float32).itemsize
+        if native_buffer:
+            from bees_native_poca_buffer import NativePocaDenseField
+
+            field = buffer[observation_key(0)]
+            source = field._numeric_array_view() if isinstance(field, NativePocaDenseField) else None
+            if (source is not None and source.dtype == np.float32 and
+                    source.flags.c_contiguous and
+                    source.shape == (size, *policy.behavior_spec.observation_specs[0].shape)):
+                # The focal CPU tensor borrows this allocation.
+                observation_bytes = 0
         ram_headroom = max(
             0,
             available_ram - POCA_CACHE_MIN_RAM_RESERVE_BYTES,
