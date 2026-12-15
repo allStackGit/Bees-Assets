@@ -8,6 +8,7 @@ import time
 
 import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import native_distributed_shuffle_seed
+from bees_native_poca_optimizer import native_poca_normalize_buffer_advantages
 from bees_learner_stall_diagnostics import learner_stage
 from bees_mlagents_ppo_compat import (
     BEES_OBSERVATION_SIZE,
@@ -27,7 +28,6 @@ from bees_mlagents_ppo_compat import (
     _native_poca_average_gradients,
     _native_poca_distributed_context,
     _native_poca_global_loss_scales,
-    _normalize_poca_advantages,
     _poca_average_timing,
     _poca_communication_activity,
     _poca_cuda_graph_minibatch_eligible,
@@ -203,13 +203,12 @@ def native_poca_update_policy(self):
         if tensor_cache is None:
             # Preserve the low-memory minibatch path, which reads from
             # the source buffer after tensor-cache construction declines.
-            _normalize_poca_advantages(self.policy, update_buffer)
+            native_poca_normalize_buffer_advantages(update_buffer)
         else:
             # The source rows are released after caching. Normalize the
             # CPU tensor in place instead of materializing and rewriting
             # a second update-sized NumPy field before the cache copy.
-            _normalize_poca_advantages(
-                self.policy,
+            native_poca_normalize_buffer_advantages(
                 update_buffer,
                 cached_advantages=tensor_cache["advantages"].numpy(),
                 groupmate_counts=tensor_cache["groupmate_counts"],

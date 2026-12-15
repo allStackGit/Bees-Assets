@@ -269,6 +269,37 @@ def native_poca_normalize_advantages(advantages, weights=None):
     return advantages
 
 
+def native_poca_normalize_buffer_advantages(
+    buffer, *, cached_advantages=None, groupmate_counts=None, loss_masks=None,
+):
+    """Normalize native rollout advantages in their owning storage."""
+    import numpy as np
+
+    from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey as FieldKey
+
+    if not isinstance(buffer, NativePocaBuffer):
+        raise TypeError("native POCA normalization requires a NativePocaBuffer")
+    advantages = np.asarray(
+        buffer[FieldKey.ADVANTAGES] if cached_advantages is None else cached_advantages,
+        dtype=np.float32,
+    )
+    if advantages.size == 0:
+        return advantages
+    count = int(advantages.shape[0])
+    counts = (
+        native_poca_groupmate_counts(buffer, count)
+        if groupmate_counts is None else groupmate_counts
+    )
+    masks = buffer[FieldKey.MASKS] if loss_masks is None else loss_masks
+    weights = native_poca_group_size_weights(counts, count, masks)
+    normalized = native_poca_normalize_advantages(advantages, weights)
+    if cached_advantages is None:
+        buffer[FieldKey.ADVANTAGES].set(normalized)
+    else:
+        cached_advantages[...] = normalized
+    return normalized
+
+
 def native_poca_groupmate_counts(buffer, batch_size):
     """Count native POCA teammates from the unpadded group-observation rows."""
     import numpy as np
