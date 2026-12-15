@@ -514,7 +514,10 @@ class SecondaryLearnerLease:
             import fcntl
             demand = open(self.path + ".learner-demand", "a+b")
             try:
-                fcntl.flock(demand, fcntl.LOCK_SH)
+                fcntl.flock(demand, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                demand.close()
+                return
             except BaseException:
                 demand.close()
                 raise
