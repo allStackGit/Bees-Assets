@@ -912,9 +912,12 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         if scheduled as u128 > u128::from(u64::MAX - self.measurements.ticks) {
             return Err("native Simulation tick count exhausted");
         }
-        let parallel_count = active_worlds.iter().enumerate().filter(|(index, active)|
-            **active && serialized_indices.binary_search(index).is_err()
-        ).count();
+        // The validated serialized list is usually much smaller than the
+        // arena cohort. Count only its active entries after counting all
+        // scheduled worlds, avoiding a second full-cohort scan and search.
+        let serialized_active = serialized_indices.iter()
+            .filter(|&&index| active_worlds[index]).count();
+        let parallel_count = scheduled - serialized_active;
         let workers = worker_count.get().min(parallel_count);
         // An arena allocation is stable across episode resets, whereas the
         // number of active arenas is not. Keep the pool at the smaller of the
