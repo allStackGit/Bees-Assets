@@ -6,6 +6,8 @@ learner-versus-opponent result exists only when their policy slots differ.
 
 import numpy as np
 
+from native_mission_contract import AUTHORED_GOAL_KEYS
+
 
 def record_combat_hit(combat_by_side, hit):
     """Accumulate the durable physical combat event; never retain hit rows."""
@@ -103,7 +105,8 @@ def accumulate_training_outcome(
     mission = payload.get("mission")
     if mission is not None:
         if (not isinstance(mission, dict) or
-                mission.get("kind") not in ("survival", "demolition", "escort", "extraction") or
+                type(mission.get("kind")) is not str or
+                mission.get("kind") not in AUTHORED_GOAL_KEYS or
                 type(mission.get("objective_side")) is not int or
                 mission["objective_side"] not in (bee_side, human_side) or
                 type(mission.get("completed")) is not bool):

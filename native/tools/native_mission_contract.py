@@ -19,6 +19,8 @@ OBJECTIVE_WIDTH = 16
 # collection admission. Do not silently change the learner's tensor ABI.
 MISSION_KEYS = ("survival", "demolition", "escort", "extraction")
 AUTHORED_GOAL_KEYS = (*MISSION_KEYS, "target_ship")
+MISSION_FEATURE_SLOTS = {kind: index + 1 for index, kind in enumerate(MISSION_KEYS)}
+MISSION_FEATURE_SLOTS["target_ship"] = MISSION_FEATURE_SLOTS["demolition"]
 COUNT_KEYS = (
     "rows_encoded", "native_mission_rows", "allies_encoded",
     "enemies_encoded", "map_objects_encoded",

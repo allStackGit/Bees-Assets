@@ -30,7 +30,7 @@ from native_training_artifacts import sync_directory, read_pinned_rollout_list
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
     OBJECTIVE_START as NATIVE_MISSION_ACTIVE_INDEX,
-    OBJECTIVE_WIDTH, verified_policy_observations,
+    MISSION_FEATURE_SLOTS, OBJECTIVE_WIDTH, verified_policy_observations,
 )
 
 _RESIDENT_LEARNER = None
@@ -692,17 +692,9 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # Ordinary v26 non-mission rows remain source-compatible.
             mission = terminals[key]["payload"].get("mission")
             if mission is not None:
-                kinds = {
-                    "survival": 1, "demolition": 2,
-                    "escort": 3, "extraction": 4,
-                    # The physical target-ship mission uses the SAME
-                    # authored target-destruction channel as demolition.
-                    # The original v26 actor tensor and checkpoint remain
-                    # unchanged; only its actual terminal kind differs.
-                    "target_ship": 2,
-                }
                 if (not isinstance(mission, dict) or
-                        mission.get("kind") not in kinds or
+                        type(mission.get("kind")) is not str or
+                        mission.get("kind") not in MISSION_FEATURE_SLOTS or
                         type(mission.get("objective_side")) is not int):
                     raise ValueError("native mission terminal has invalid kind or owner")
                 context = terminals[key]["evaluation_context"]
@@ -723,7 +715,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                             NATIVE_MISSION_ACTIVE_INDEX + OBJECTIVE_WIDTH
                         ]
                         role = 1.0 if team_side[rollout[1][agent]] == mission["objective_side"] else -1.0
-                        kind_slot = kinds[mission["kind"]]
+                        kind_slot = MISSION_FEATURE_SLOTS[mission["kind"]]
                         if (goal[0] != 1.0 or goal[kind_slot] != 1.0 or
                                 np.count_nonzero(goal[1:5]) != 1 or
                                 goal[5] != role or not np.isfinite(goal).all()):
