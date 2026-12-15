@@ -375,6 +375,22 @@ def native_poca_distributed_context():
     return 0, 1
 
 
+def _native_poca_trainable_parameters(poca_optimizer):
+    """Reuse the fixed native optimizer topology between distributed minibatches."""
+    optimizer = poca_optimizer.optimizer
+    cached = getattr(poca_optimizer, "_bees_trainable_parameters", None)
+    if cached is None or cached[0] is not optimizer:
+        parameters = tuple(
+            parameter for group in optimizer.param_groups
+            for parameter in group["params"] if parameter.requires_grad
+        )
+        if not parameters:
+            raise RuntimeError("Native distributed learner has no trainable PPO parameters")
+        cached = optimizer, parameters
+        poca_optimizer._bees_trainable_parameters = cached
+    return cached[1]
+
+
 def native_poca_global_loss_scales(poca_optimizer, denominators):
     """Scale rank-local losses to the exact global masked denominators."""
     import time
@@ -388,16 +404,7 @@ def native_poca_global_loss_scales(poca_optimizer, denominators):
         raise RuntimeError(
             "Native distributed MA-POCA loss lacks masked normalization evidence"
         )
-    parameters = [
-        parameter
-        for group in poca_optimizer.optimizer.param_groups
-        for parameter in group["params"]
-        if parameter.requires_grad
-    ]
-    if not parameters:
-        raise RuntimeError(
-            "Native distributed learner has no trainable PPO parameters"
-        )
+    parameters = _native_poca_trainable_parameters(poca_optimizer)
     device = parameters[0].device
     backend = distributed.get_backend()
     collective_device = torch.device("cpu") if backend == "gloo" else device
@@ -480,29 +487,16 @@ def native_poca_average_gradients(poca_optimizer):
     if world_size <= 1:
         return
     sync_started = time.perf_counter()
-    optimizer = poca_optimizer.optimizer
-    parameters = [
-        parameter
-        for group in optimizer.param_groups
-        for parameter in group["params"]
-        if parameter.requires_grad
-    ]
-    if (not parameters or
-            any(parameter.device.type != "cuda" for parameter in parameters)):
-        raise RuntimeError(
-            "Native distributed MA-POCA needs CUDA/ROCm actor and critic parameters"
-        )
+    parameters = _native_poca_trainable_parameters(poca_optimizer)
     device = parameters[0].device
-    if any(parameter.device != device for parameter in parameters):
-        raise RuntimeError(
-            "Native distributed optimizer parameters span local devices"
-        )
     backend = distributed.get_backend()
     collective_device = torch.device("cpu") if backend == "gloo" else device
-    signature = (backend, tuple((id(parameter), parameter.dtype, parameter.device)
-                                for parameter in parameters))
     cache = getattr(poca_optimizer, "_bees_gradient_packing", None)
-    if cache is None or cache[0] != signature:
+    if cache is None or cache[0] != backend or cache[1] is not parameters:
+        if device.type != "cuda" or any(parameter.device.type != "cuda" for parameter in parameters):
+            raise RuntimeError("Native distributed MA-POCA needs CUDA/ROCm actor and critic parameters")
+        if any(parameter.device != device for parameter in parameters):
+            raise RuntimeError("Native distributed optimizer parameters span local devices")
         groups = {}
         for parameter in parameters:
             groups.setdefault(parameter.dtype, []).append(parameter)
@@ -523,9 +517,9 @@ def native_poca_average_gradients(poca_optimizer):
             reduced = (torch.empty_like(packed, device=collective_device)
                        if collective_device != device else packed)
             packing.append((entries, gradient_size, packed, views, reduced))
-        cache = (signature, packing)
+        cache = (backend, parameters, packing)
         poca_optimizer._bees_gradient_packing = cache
-    for entries, gradient_size, packed, views, reduced in cache[1]:
+    for entries, gradient_size, packed, views, reduced in cache[2]:
         # Pack presence alongside gradients so each dtype needs only one
         # collective. Globally unused parameters must keep grad=None: Adam
         # treats that differently from a zero gradient.
@@ -1299,6 +1293,10 @@ class NativePocaOptimizer:
         import math
         import torch
 
+        # Loading can replace parameter groups. Rebuild distributed packing
+        # and its parameter topology after the restored state is validated.
+        self._bees_trainable_parameters = None
+        self._bees_gradient_packing = None
         checks = {}
 
         def check(device, condition):
