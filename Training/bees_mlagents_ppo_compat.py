@@ -16103,11 +16103,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 flush=True,
             )
             self._bees_poca_update_future.result()
-            deadline = getattr(self, "_bees_poca_update_deadline", None)
-            if deadline is not None:
-                deadline.cancel()
-                self._bees_poca_update_deadline = None
-            self._bees_poca_update_future = None
+            # One completion boundary owns recycling, curriculum capture and
+            # worker policy publication, including during an intermediate save.
+            _finish_poca_async_update(self)
             print(
                 f"[Bees checkpoint] PPO optimizer finished in "
                 f"{time.perf_counter() - started:.3f}s.",
