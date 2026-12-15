@@ -89,9 +89,9 @@ def release_target(triple: str | None) -> tuple[str | None, str]:
     raise ValueError("native releases require a supported Windows or Linux Rust target")
 
 
-def cargo_build(cargo: str, target: Path, triple: str | None, *flags: str) -> None:
+def cargo_build(cargo: str, target: Path, triple: str | None, *flags: str) -> dict[str, Path]:
     command = [
-        cargo, "build", "--release", "--locked",
+        cargo, "build", "--release", "--locked", "--message-format=json-render-diagnostics",
         "-p", "bees-host", *flags,
     ]
     if triple is not None:
@@ -99,18 +99,43 @@ def cargo_build(cargo: str, target: Path, triple: str | None, *flags: str) -> No
     environment = os.environ.copy()
     environment["CARGO_TARGET_DIR"] = str(target)
     print("Native build:", " ".join(command), flush=True)
-    subprocess.run(command, cwd=WORKSPACE, env=environment, check=True)
+    executables = {}
+    conflicts = set()
+    # Cargo owns artifact locations, including paths selected by Cargo config
+    # and environment variables. Only accept executables from this build.
+    with subprocess.Popen(command, cwd=WORKSPACE, env=environment,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
+        for line in process.stdout:
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                print(line, end="", file=sys.stderr)
+                continue
+            if (not isinstance(message, dict) or message.get("reason") != "compiler-artifact" or
+                    not message.get("executable")):
+                continue
+            artifact = message["target"]
+            if not set(artifact["kind"]).intersection(("bin", "example")):
+                continue
+            name = artifact["name"]
+            path = Path(message["executable"])
+            if name in executables and executables[name] != path:
+                conflicts.add(name)
+            executables[name] = path
+        if process.wait() != 0:
+            raise subprocess.CalledProcessError(process.returncode, command)
+    if conflicts:
+        raise ValueError(f"Cargo reported conflicting executables: {sorted(conflicts)}")
+    return executables
 
 
-def copy_binary(target: Path, location: Path, name: str, triple: str | None,
-                *, example: bool = False) -> Path:
-    release = (target / triple if triple else target) / "release"
-    # Cargo places examples under release/examples, including cross-target builds.
-    executable = (release / "examples" if example else release) / name
-    if executable.is_symlink() or not executable.is_file():
+def copy_binary(executables: dict[str, Path], location: Path, name: str, suffix: str) -> Path:
+    executable = executables.get(name)
+    if (executable is None or executable.is_symlink() or not executable.is_file() or
+            executable.name != name + suffix):
         raise ValueError(f"native build did not produce {name}")
     location.mkdir(parents=True, exist_ok=True)
-    published = location / name
+    published = location / (name + suffix)
     shutil.copy2(executable, published)
     return published
 
@@ -388,27 +413,25 @@ def main(argv: list[str] | None = None) -> None:
                 sys.executable, str(ORIGINAL_AUTHOR), str(original_manifest),
                 str(collection), *original_args,
             ], cwd=ROOT, check=True)
-        cargo_build(args.cargo, target, triple, "--bin", "bees", "--features", "client")
-        graphical = copy_binary(target, stage / "game", "bees" + suffix, triple)
+        artifacts = cargo_build(args.cargo, target, triple, "--bin", "bees", "--features", "client")
+        graphical = copy_binary(artifacts, stage / "game", "bees", suffix)
 
         # Cargo feature unification may reuse a target artifact filename.
         # Copy the graphical binary BEFORE the separate no-client rebuild,
         # retaining incremental compiler caches in one target directory.
         headless = None
         if not args.without_server:
-            cargo_build(args.cargo, target, triple, "--bin", "bees", "--no-default-features")
-            headless = copy_binary(target, stage / "server", "bees" + suffix, triple)
+            artifacts = cargo_build(args.cargo, target, triple, "--bin", "bees", "--no-default-features")
+            headless = copy_binary(artifacts, stage / "server", "bees", suffix)
 
         manifest = rollout = None
         if args.include_training:
-            cargo_build(
+            artifacts = cargo_build(
                 args.cargo, target, triple, "--no-default-features",
                 "--example", "policy_rollout", "--example", "policy_manifest",
             )
-            rollout = copy_binary(target, stage / "training", "policy_rollout" + suffix, triple,
-                                  example=True)
-            manifest = copy_binary(target, stage / "training", "policy_manifest" + suffix, triple,
-                                   example=True)
+            rollout = copy_binary(artifacts, stage / "training", "policy_rollout", suffix)
+            manifest = copy_binary(artifacts, stage / "training", "policy_manifest", suffix)
 
         package = [
             sys.executable, str(PACKAGER),
