@@ -239,6 +239,29 @@ def export_inputs(orders_file, collector_id, run, trainer, checkpoint, manifest,
             "wall_seconds": time.perf_counter() - started}
 
 
+def _materialize_verified_model(source, alias, digest, root, files):
+    """Alias a verified staged file, hashing only if a copy is necessary."""
+    if alias.exists():
+        name = alias.relative_to(root).as_posix()
+        if files.get(name, {}).get("sha256") != digest:
+            raise ValueError("portable model-store alias differs from pinned weights")
+        return
+    try:
+        os.link(source, alias)
+        return
+    except OSError:
+        pass
+    copied = hashlib.sha256()
+    with source.open("rb") as src, alias.open("xb") as dst:
+        while block := src.read(CHUNK):
+            dst.write(block)
+            copied.update(block)
+        dst.flush()
+        os.fsync(dst.fileno())
+    if copied.hexdigest() != digest:
+        raise ValueError("portable model-store copy differs from pinned weights")
+
+
 def import_inputs(archive_path, destination, policy_worker, interpreter=None,
                   collector_id=None, *, reuse_existing=False):
     started = time.perf_counter()
@@ -256,7 +279,8 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
         root = Path(staging) / "bundle"
         root.mkdir()
         with tarfile.open(archive_path, mode="r|") as tar:
-            first = next(iter(tar), None)
+            members = iter(tar)
+            first = next(members, None)
             if first is None or first.name != "inputs.json" or not first.isfile() or first.size > 256 * 1024:
                 raise ValueError("native collector input archive has no bounded manifest")
             header_stream = tar.extractfile(first)
@@ -272,7 +296,7 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
             legacy_archive = "collection_ids" not in info
             remaining = set(files)
             total = 0
-            for item in tar:
+            for item in members:
                 name = item.name
                 if name not in remaining or not item.isfile():
                     raise ValueError(f"unexpected or duplicate native collector artifact: {name}")
@@ -391,24 +415,14 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
                 if digest == checkpoint_sha or digest in verified_aliases:
                     continue
                 alias = models_dir / (digest + ".model")
-                if not alias.exists():
-                    try:
-                        os.link(root / legacy_model_artifact_name(model["path"]), alias)
-                    except OSError:
-                        import shutil
-                        shutil.copyfile(root / legacy_model_artifact_name(model["path"]), alias)
-                if file_sha256(alias) != digest:
-                    raise ValueError("legacy model-store alias differs from pinned weights")
+                _materialize_verified_model(
+                    root / legacy_model_artifact_name(model["path"]), alias, digest, root, files,
+                )
                 verified_aliases.add(digest)
         checkpoint_alias = models_dir / (checkpoint_sha + ".model")
-        if not checkpoint_alias.exists():
-            try:
-                os.link(root / "checkpoint.pt", checkpoint_alias)
-            except OSError:
-                import shutil
-                shutil.copyfile(root / "checkpoint.pt", checkpoint_alias)
-        if file_sha256(checkpoint_alias) != checkpoint_sha:
-            raise ValueError("portable model-store checkpoint alias changed")
+        _materialize_verified_model(
+            root / "checkpoint.pt", checkpoint_alias, checkpoint_sha, root, files,
+        )
         if len(run.get("levels", [])) != len([
                 name for name in files if re.fullmatch(r"scene/[0-9]{4}\.json", name)]):
             raise ValueError("collector Level source count changed")
@@ -434,7 +448,9 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
                               orders.get("source_run_config_sha256"))
         if actual != expected or info.get("source_contract_sha256") != expected:
             raise ValueError("local native collector scene or policy worker differs from issued task")
-        check_learner(root / "manifest.json", root / "checkpoint.pt", orders["learner_slot"])
+        # The extracted checkpoint and manifest were already hashed against
+        # the issued order while streaming into this private staging root.
+        check_learner_manifest(models, checkpoint_sha, orders["learner_slot"])
         if existing:
             # The old native rollout has hardcoded absolute model and scene
             # paths inside its immutable run.json. Reconstruct the approved
