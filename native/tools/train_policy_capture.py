@@ -65,6 +65,15 @@ def native_learner_numerical_environment(torch, device):
     }
 
 
+def seed_native_learner_streams(torch, device, seed):
+    """Set the round's sampling streams independently of model construction."""
+    random.seed(seed)
+    np.random.seed(seed & 0xffffffff)
+    torch.manual_seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+
+
 def clear_resident_learner():
     """Discard in-memory learner state after an unsuccessful service request."""
     global _RESIDENT_LEARNER
@@ -2214,11 +2223,7 @@ def main(argv=None):
     # reproducible while a successor checkpoint receives a fresh minibatch
     # permutation stream. Policy.seed alone does not seed these globals.
     learner_seed = int(input_sha[:16], 16)
-    random.seed(learner_seed)
-    np.random.seed(learner_seed & 0xffffffff)
-    torch.manual_seed(learner_seed)
-    if device.type == "cuda":
-        torch.cuda.manual_seed_all(learner_seed)
+    seed_native_learner_streams(torch, device, learner_seed)
     partitions = defaultdict(list)
     input_pins = {}
     for receipt, digest in bundles:
@@ -2268,6 +2273,10 @@ def main(argv=None):
         )
         trainer.load_checkpoint(NativeBeesBehaviorSpec(), checkpoint)
     policy = trainer.policy
+    # Fresh construction initializes modules and consumes Torch RNG values.
+    # Resident reuse skips that construction. Begin ingestion with identical
+    # sampling streams in both cases for the same verified checkpoint.
+    seed_native_learner_streams(torch, device, learner_seed)
     # The CPU checkpoint is needed only when initializing a fresh learner.
     # Resident rounds already hold the verified checkpoint state in place.
     del checkpoint
