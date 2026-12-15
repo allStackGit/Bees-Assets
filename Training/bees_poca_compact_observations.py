@@ -732,10 +732,15 @@ class CompactObservationPool:
         value_ids[-1] = len(self.positions)
         value_indices = torch.as_tensor(value_ids, dtype=torch.long, device=self.device)
         if pin and self.device.type == "cpu":
-            # Gather immutable compact blocks straight into pinned storage.
-            # Avoid a pageable selected pool plus a second complete copy.
-            values = torch.empty((len(value_ids), BLOCK), dtype=self.values.dtype,
-                                 device="cpu", pin_memory=True)
+            # Gather directly into pinned storage when available. Only the
+            # allocation may fall back; indexing failures must propagate.
+            try:
+                values = torch.empty((len(value_ids), BLOCK), dtype=self.values.dtype,
+                                     device="cpu", pin_memory=True)
+            except RuntimeError:
+                values = torch.empty((len(value_ids), BLOCK), dtype=self.values.dtype,
+                                     device="cpu")
+                pin = False
             with torch.no_grad():
                 torch.index_select(self.values, 0, value_indices, out=values)
         else:
