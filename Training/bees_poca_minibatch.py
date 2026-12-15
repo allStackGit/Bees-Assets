@@ -344,6 +344,9 @@ class _PocaMinibatchPrefetcher:
 
         self.cache = cache
         self.device = default_device()
+        self.timing_enabled = (
+            getattr(_POCA_TIMING_STATE, "cuda_events", None) is not None
+        )
         self.enabled = bool(
             requested
             and self.device.type == "cuda"
@@ -370,9 +373,10 @@ class _PocaMinibatchPrefetcher:
         import torch
 
         with torch.cuda.stream(self.stream):
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
+            start = torch.cuda.Event(enable_timing=True) if self.timing_enabled else None
+            end = torch.cuda.Event(enable_timing=self.timing_enabled)
+            if start is not None:
+                start.record()
             selected = _select_poca_update_tensor_cache(
                 self.cache,
                 indices,
@@ -380,8 +384,8 @@ class _PocaMinibatchPrefetcher:
                 non_blocking=True,
             )
             end.record()
-        # Keep temporary pinned sources alive until all asynchronous copies finish.
-        end.synchronize()
+        # PyTorch's pinned-memory allocator tracks asynchronous copies. The
+        # consumer stream waits on this event before using the selected tensors.
         return selected, ("prefetch", start, end)
 
     def consume(self, future):
@@ -396,9 +400,10 @@ class _PocaMinibatchPrefetcher:
             time.perf_counter() - wait_started,
         )
         events = getattr(_POCA_TIMING_STATE, "cuda_events", None)
-        if events is not None:
+        if events is not None and marker[1] is not None:
             events.append(marker)
         stream = torch.cuda.current_stream(self.device)
+        stream.wait_event(marker[2])
 
         def record_consumer(tensor):
             if tensor.device.type == "cuda":
