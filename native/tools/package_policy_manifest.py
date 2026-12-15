@@ -108,7 +108,9 @@ def export_model(source_manifest, destination, target_device=None):
             written.add(relative)
         model["path"] = relative.as_posix()
         if target_device is not None:
-            if backend == "onnx":
+            # Each slot may use a different backend. The planning loop's
+            # final backend does not describe every exported model.
+            if model["backend"] == "onnx":
                 model["providers"] = ["CPUExecutionProvider"]
             else:
                 model["device"] = target_device
