@@ -2592,6 +2592,8 @@ def main():
             complete_generations(root, recipe, completed,
                 final=len(completed) == args.rounds or bool(stop_state and stop_state["stop"]))
         first_pending_round = len(completed) + 1
+        service_process = None
+        service_info = None
         if (not distributed and args.learner_gpus == 1 and
                 args.rounds - first_pending_round >= 1 and
                 not (stop_state is not None and stop_state["stop"]) and
@@ -2634,6 +2636,17 @@ def main():
                 # as its original invocation from immutable evaluations.
                 # No extra collectors, learner update or work orders start.
                 break
+            if service_process is not None and service_process.poll() is not None:
+                # Only replace a confirmed exited service between rounds. The
+                # checkpoint is the authority for restoring its learner state.
+                service_info.unlink(missing_ok=True)
+                service_process, service_info = start_resident_learner_service(
+                    root, round_python,
+                )
+                os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = str(service_info)
+                print(json.dumps({
+                    "kind": "native_resident_learner_restarted", "round": index,
+                }), flush=True)
             # A source scene, trainer settings, or rollout binary changed
             # between rounds would make throughput and learning quality
             # incomparable, even when the model lineage remains intact.
