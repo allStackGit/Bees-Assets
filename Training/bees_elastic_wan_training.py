@@ -516,7 +516,7 @@ class _ExperienceFrameQueue(queue.Queue):
     def _account(self, item, sign):
         self.bytes += sign * int(item.get("estimated_bytes", 1024))
         self.steps += sign * int(item.get("step_count", 0))
-        self.local_frames += sign * int(item.get("_local_mapping",False)
+        self.local_frames += sign * int(item.get("_local_mapping",0)
                                         or hasattr(item.get("serialized_payload"), "fd"))
 
     def _put(self, item):
@@ -1462,9 +1462,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 int(batch.get("step_count", 0) or 0)
             )
 
-    def _pool_fd_full_locked(self):
+    def _pool_fd_full_locked(self, incoming=1):
         _, _, frames = self._trajectory_batches.usage()
-        return self._pool_fd_capacity > 0 and frames >= self._pool_fd_capacity
+        return self._pool_fd_capacity > 0 and frames+incoming > self._pool_fd_capacity
 
     def _pool_handoff_room_locked(self):
         _, queued_steps, _ = self._trajectory_batches.usage()
@@ -1766,14 +1766,15 @@ class ElasticWanBroker(base.WanActorBroker):
             # The wire pickle includes every real groupmate, action and
             # trajectory field, unlike the focal-observation estimate.
             item["estimated_bytes"] = max(estimated_bytes,len(serialized_payload))
+            # A scatter publication may hold several independent file leases.
+            # Budget those, not just the number of upload envelopes.
+            item["_local_mapping"] = getattr(serialized_payload,"mapping_count",
+                                               int(hasattr(serialized_payload,"fd")))
             if getattr(self,"retain_decoded_trajectories",False):
                 # Admission and PPO ingress share an address space. The
                 # actual canonical arrays, not their serialized stream,
                 # are authoritative from this point onward.
                 item["trajectories"] = trajectories
-                from bees_wan_transport import LocalScatterFrame
-                item["_local_mapping"] = (hasattr(serialized_payload,"fd")
-                                          or isinstance(serialized_payload,LocalScatterFrame))
             else:
                 item["serialized_payload"] = serialized_payload
         else:
@@ -1816,7 +1817,8 @@ class ElasticWanBroker(base.WanActorBroker):
                     # The HTTP finally block safely releases unused claims.
                     self.release_decode_admission(decode_admission)
                 if self._pool_memory is not None:
-                    if (hasattr(serialized_payload, "fd") and self._pool_fd_full_locked()):
+                    if (item.get("_local_mapping",0)
+                            and self._pool_fd_full_locked(item["_local_mapping"])):
                         pool_limited = True
                         raise queue.Full
                 else:
