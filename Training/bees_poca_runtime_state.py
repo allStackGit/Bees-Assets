@@ -74,6 +74,7 @@ def poca_learner_optimization_options() -> PocaLearnerOptimizationOptions:
 POCA_ENCODER_CHUNK_ROWS = 2048
 _POCA_TIMING_STATE = threading.local()
 _POCA_GROUP_BATCH_STATE = threading.local()
+_POCA_UPDATE_CACHE_STATE = threading.local()
 _POCA_ASYNC_UPDATE_STATE = threading.local()
 
 
