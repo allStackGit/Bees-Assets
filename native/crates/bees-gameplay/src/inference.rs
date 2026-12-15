@@ -731,7 +731,7 @@ impl NativeLevelInferenceBatch {
     }
 
     /// Dispatch only this world's indexed rows. Check all keys against
-    /// current episode/tick BEFORE changing the caller's output.
+    /// current episode/tick and reserve output before changing its contents.
     /// Interleaved world rows retain their insertion order.
     pub fn decisions_for_world<M, A>(
         &self,
@@ -754,9 +754,13 @@ impl NativeLevelInferenceBatch {
                 }
             }
         }
+        let row_count = rows.map_or(0, |indices| indices.len());
+        output.try_reserve(row_count.saturating_sub(output.len()))
+            .map_err(|_| NativeInferenceError::Batch(
+                PolicyBatchError::AllocationFailed,
+            ))?;
         output.clear();
         if let Some(rows) = rows {
-            output.reserve(rows.len());
             for &row in rows {
                 output.push(self.keyed_decisions[row].1);
             }
