@@ -732,7 +732,26 @@ class NativePocaFieldView:
             if self._indices is None:
                 destination[:] = rows[self._start:self._stop]
             elif rows.dtype == destination.dtype:
-                np.take(rows, self._indices, axis=0, out=destination)
+                # All views in this minibatch share the same indices. Check
+                # and normalize them once per source length before using
+                # clip mode, which avoids NumPy's buffered output copy.
+                key = ("validated_indices", len(rows))
+                indices = (self._selection_cache.get(key)
+                           if self._selection_cache is not None else None)
+                if indices is None:
+                    indices = np.asarray(self._indices)
+                    if indices.ndim != 1 or indices.dtype.kind not in "iu":
+                        np.take(rows, self._indices, axis=0, out=destination)
+                        return
+                    minimum, maximum = int(indices.min()), int(indices.max())
+                    if minimum < -len(rows) or maximum >= len(rows):
+                        raise IndexError("native POCA field view index out of range")
+                    indices = indices.astype(np.intp, copy=False)
+                    if minimum < 0:
+                        indices = np.where(indices < 0, indices + len(rows), indices)
+                    if self._selection_cache is not None:
+                        self._selection_cache[key] = indices
+                np.take(rows, indices, axis=0, out=destination, mode="clip")
             else:
                 destination[:] = rows[self._indices]
             return
