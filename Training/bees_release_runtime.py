@@ -49,6 +49,7 @@ REQUIRED_RUNTIME_FILES = (
     "bees_native_poca_update.py",
     "bees_poca_runtime_state.py",
     "bees_poca_group_cache.py",
+    "bees_poca_minibatch.py",
     "bees_learner_stall_diagnostics.py",
     "bees_native_learner_requirements.txt",
     "bees_remote_requirements.txt",

@@ -37,7 +37,7 @@ from package_policy_manifest import (
     POLICY_WORKER_SOURCES, MLAGENTS_ACTOR_SOURCES,
 )
 from original_source_manifest import challenge_authoring_sha256
-from native_training_artifacts import publish_new_directory
+from native_training_artifacts import NATIVE_LEARNER_SOURCES, publish_new_directory
 from native_binary_target import executable_target
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1439,8 +1439,10 @@ def verify_native_package(directory: Path) -> dict:
             "Training/experiment_hub_resources.js",
             "Training/experiment_hub_native_portable_adapter.js",
         )
-        if any(name not in expected for name in required):
-            raise ValueError("native training release lacks canonical runtime inputs")
+        missing = sorted(set((*required, *NATIVE_LEARNER_SOURCES)) - expected.keys())
+        if missing:
+            raise ValueError("native training release lacks canonical runtime inputs: "
+                             + ", ".join(missing))
         verify_workspace_embedded_inputs(directory, expected)
         optional_rollout = "policy_rollout.exe" if (
             directory / "bees.exe").is_file() else "policy_rollout"
