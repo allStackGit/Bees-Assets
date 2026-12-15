@@ -8805,7 +8805,7 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
                 return None
             try:
                 target = tensor.subset(ids, pin=True)
-            except (RuntimeError, MemoryError):
+            except MemoryError:
                 return None
             bytes_used += target.nbytes
             return target
@@ -8813,14 +8813,14 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
         if size > budget-bytes_used:
             return None
         try:
-            # Gather directly into pinned storage rather than copying a
-            # second full-width pageable temporary after index_select.
-            with torch.no_grad():
-                target = torch.empty((len(ids), *tensor.shape[1:]),
-                                     dtype=tensor.dtype, device="cpu", pin_memory=True)
-                torch.index_select(tensor, 0, torch.as_tensor(ids,dtype=torch.long,device="cpu"), out=target)
+            # Only pinned allocation is optional. A broken index or source
+            # tensor is not a reason to silently abandon forward prefetch.
+            target = torch.empty((len(ids), *tensor.shape[1:]),
+                                 dtype=tensor.dtype, device="cpu", pin_memory=True)
         except (RuntimeError, MemoryError):
             return None
+        with torch.no_grad():
+            torch.index_select(tensor, 0, torch.as_tensor(ids,dtype=torch.long,device="cpu"), out=target)
         bytes_used += size
         return target
 
