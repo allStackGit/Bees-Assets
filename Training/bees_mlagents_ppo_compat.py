@@ -7458,6 +7458,7 @@ def install_inactive_continuous_action_masking(
         if next_buffer is None:
             next_buffer = NativePocaBuffer(
                 capacity=_native_poca_update_buffer_capacity(trainer),
+                preallocate_small_fields=not trainer.policy.use_recurrent,
             )
         elif next_buffer.num_experiences:
             raise RuntimeError("recycled native POCA update buffer is not empty")
