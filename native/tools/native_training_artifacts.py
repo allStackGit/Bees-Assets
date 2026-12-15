@@ -301,10 +301,11 @@ def normalized_python_source_sha256(path: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def policy_runtime_sha256() -> str:
+def policy_runtime_sha256(*, root: Path | None = None) -> str:
     """Identify the packaged inference worker's complete Python source inventory."""
-    inventory_path = Path(__file__).resolve().with_name("policy_runtime_sources.json")
-    root = inventory_path.parents[2]
+    if root is None:
+        root = Path(__file__).resolve().parents[2]
+    inventory_path = root / "native" / "tools" / "policy_runtime_sources.json"
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     sources = sorted(set(inventory["worker"] + inventory["mlagents"]))
     entries = [(name, normalized_python_source_sha256(root / name)) for name in sources]

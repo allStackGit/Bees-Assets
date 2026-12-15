@@ -19,7 +19,9 @@ from experiment_hub_eval_io import SHA256, SUITE_ID, UUID, publish, read_bounded
 
 _NATIVE_TOOLS = Path(__file__).resolve().parents[1] / "native" / "tools"
 sys.path.insert(0, str(_NATIVE_TOOLS))
-from native_training_artifacts import file_sha256, normalized_python_source_sha256
+from native_training_artifacts import (
+    file_sha256, normalized_python_source_sha256, policy_runtime_sha256,
+)
 from native_mission_contract import level_has_goal
 from native_session_selection import verified_mission_holdout
 from evaluate_policy import evaluate as evaluate_native_policy
@@ -83,31 +85,12 @@ def pinned_source(suite_file: Path, relative: str, digest: str) -> Path:
 
 
 def policy_runtime_sources_sha256(worker: Path) -> str:
-    """Pin repository-local imports used by native v26 model inference.
-
-    The worker installs the repository's structured actor and sampler at
-    runtime. Pinning its entrypoint alone would allow those imported
-    modules to change while an old Hub suite continued to claim the same
-    model evaluation contract. Normalize checkout line endings for parity.
-    The labels, not absolute paths, define the portable identity.
-    """
-    root = worker.resolve(strict=True).parents[2]
-    sources = (
-        "native/tools/native_gpu_allocation.py",
-        "native/tools/native_training_artifacts.py",
-        "Training/bees_mlagents_structured_policy.py",
-        "Training/bees_mlagents_ppo_compat.py",
-        "Training/bees_learner_stall_diagnostics.py",
-        "Training/bees_log_categories.py",
-    )
-    digest = hashlib.sha256(b"bees-native-policy-runtime-v1\\0")
-    for label in sources:
-        path = (root / label).resolve(strict=True)
-        if not path.is_file():
-            raise ValueError(f"Missing native policy runtime source: {label}")
-        digest.update(label.encode("utf-8") + b"\0")
-        digest.update(normalized_python_source_sha256(path).encode("ascii"))
-        digest.update(b"\n")
+    """Bind evaluation to the same inference inventory used by collectors."""
+    worker = worker.resolve(strict=True)
+    root = worker.parents[2]
+    digest = hashlib.sha256(b"bees-native-evaluation-runtime-v2\0")
+    digest.update(normalized_python_source_sha256(worker).encode("ascii"))
+    digest.update(policy_runtime_sha256(root=root).encode("ascii"))
     return digest.hexdigest()
 
 
