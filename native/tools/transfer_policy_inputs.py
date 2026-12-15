@@ -109,13 +109,16 @@ def source_files(run_path, trainer_path, checkpoint_path, manifest_path, orders)
     # Ship verified bytes under content addresses instead; the resident
     # policy worker resolves these on the collector without rewriting the
     # pinned manifest or its Rust ABI handshake.
+    verified_models = {}
     for model in models["models"]:
         if not isinstance(model, dict):
             raise ValueError("native model manifest contains an invalid slot")
         digest = model.get("sha256")
         name = model_artifact_name(digest)
         artifact = resolve_source(manifest_path.parent, model.get("path"))
-        if file_sha256(artifact) != digest:
+        if artifact not in verified_models:
+            verified_models[artifact] = file_sha256(artifact)
+        if verified_models[artifact] != digest:
             raise ValueError("manifest model weights differ from pinned digest")
         if digest == orders["input_checkpoint_sha256"]:
             continue  # checkpoint.pt already travels once in the archive
@@ -339,9 +342,11 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
                     for entry in orders["jobs"])
             ):
                 raise ValueError("shared collector archive differs from issued round")
-        if file_sha256(root / "manifest.json") != orders["input_manifest_sha256"] or (
-            file_sha256(root / "checkpoint.pt") != orders["input_checkpoint_sha256"]
-        ):
+        # Every extracted file was hashed against its record while streaming
+        # into the private staging directory. Bind those verified digests to
+        # the issued order without rereading large weights for every slot.
+        if (files.get("manifest.json", {}).get("sha256") != orders["input_manifest_sha256"] or
+                files.get("checkpoint.pt", {}).get("sha256") != orders["input_checkpoint_sha256"]):
             raise ValueError("native collector model inputs differ from its issued order")
         models = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         if models.get("format") != "bees-native-model-v1" or not isinstance(models.get("models"), list):
@@ -355,15 +360,13 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
             name = (legacy_model_artifact_name(model.get("path"))
                     if legacy_archive else model_artifact_name(digest))
             if digest == checkpoint_sha:
-                if file_sha256(root / "checkpoint.pt") != digest:
-                    raise ValueError("portable learner checkpoint changed")
                 if legacy_archive and name != "checkpoint.pt":
                     expected_files.add(name)
-                    if file_sha256(root / name) != digest:
+                    if files.get(name, {}).get("sha256") != digest:
                         raise ValueError("legacy learner model artifact changed")
             else:
                 expected_files.add(name)
-                if file_sha256(root / name) != digest:
+                if files.get(name, {}).get("sha256") != digest:
                     raise ValueError("portable frozen model weights failed verification")
         run = json.loads((root / "run.json").read_text(encoding="utf-8"))
         for index in range(len(run.get("levels", []))):
@@ -378,9 +381,10 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
         models_dir = root / "models"
         models_dir.mkdir(exist_ok=True)
         if legacy_archive:
+            verified_aliases = set()
             for model in models["models"]:
                 digest = model["sha256"]
-                if digest == checkpoint_sha:
+                if digest == checkpoint_sha or digest in verified_aliases:
                     continue
                 alias = models_dir / (digest + ".model")
                 if not alias.exists():
@@ -391,6 +395,7 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
                         shutil.copyfile(root / legacy_model_artifact_name(model["path"]), alias)
                 if file_sha256(alias) != digest:
                     raise ValueError("legacy model-store alias differs from pinned weights")
+                verified_aliases.add(digest)
         checkpoint_alias = models_dir / (checkpoint_sha + ".model")
         if not checkpoint_alias.exists():
             try:
