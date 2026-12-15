@@ -229,7 +229,9 @@ class NativeGroupStatusView:
 class NativeGroupObservationView:
     """Read cached teammate observations without copying a whole group row."""
 
-    __slots__ = ("_members", "_observations", "_excluded_agent_id", "_length")
+    __slots__ = (
+        "_members", "_observations", "_excluded_agent_id", "_excluded_index", "_length",
+    )
 
     def __init__(self, members, observations, excluded_agent_id,
                  excluded_agent_present=True):
@@ -237,6 +239,7 @@ class NativeGroupObservationView:
         self._observations = observations
         self._excluded_agent_id = excluded_agent_id
         self._length = len(members) - int(excluded_agent_present)
+        self._excluded_index = None if excluded_agent_present else -1
 
     def __len__(self):
         return self._length
@@ -246,11 +249,26 @@ class NativeGroupObservationView:
                 zip(self._members, self._observations)
                 if agent_id != self._excluded_agent_id)
 
+    def __getitem__(self, index):
+        from operator import index as integer_index
+
+        index = integer_index(index)
+        if index < 0:
+            index += self._length
+        if not 0 <= index < self._length:
+            raise IndexError("native group observation index out of range")
+        if self._excluded_index is None:
+            self._excluded_index = self._members.index(self._excluded_agent_id)
+        if self._excluded_index >= 0 and index >= self._excluded_index:
+            index += 1
+        return self._observations[index]
+
     def clear(self):
         """Release this trajectory's view without mutating shared cache rows."""
         self._members = ()
         self._observations = ()
         self._length = 0
+        self._excluded_index = -1
 
 
 class NativePocaTrajectory:

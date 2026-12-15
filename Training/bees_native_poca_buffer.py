@@ -1774,6 +1774,9 @@ def build_native_poca_bootstrap_buffer(trajectories, n_obs):
             trajectory.next_obs
         )
         buffer[(NativePocaObservationPrefix.GROUP_OBSERVATION, 0)].append(
-            list(trajectory.next_group_obs)
+            # Bootstrap evaluation completes before the trajectory releases
+            # this view. Keep shared native rows alive without copying each
+            # teammate list for every focal agent.
+            trajectory.next_group_obs
         )
     return buffer
