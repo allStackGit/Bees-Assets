@@ -10398,7 +10398,11 @@ def _poca_graph_layout_workspace_admitted(optimizer, device, shape):
     index = int(index)
     admissions = getattr(_POCA_UPDATE_CACHE_STATE, "graph_layout_admissions", None)
     cached = None if admissions is None else admissions.get(index)
-    if cached is not None and _poca_workspace_covers(cached[0], shape):
+    if (cached is not None and _poca_workspace_covers(cached[0], shape)
+            # A new graph pool can change VRAM residency mid-update. The
+            # allocator counter is host-side; only growth needs another HIP
+            # free-memory query.
+            and torch.cuda.memory_reserved(index) <= cached[2]):
         return cached[1]
 
     envelope = getattr(_POCA_UPDATE_CACHE_STATE, "graph_layout_envelope", None)
@@ -10409,7 +10413,7 @@ def _poca_graph_layout_workspace_admitted(optimizer, device, shape):
         getattr(optimizer, "_bees_single_device_workspace", None), envelope, total)
     admitted = bool(comparable and free >= reserve)
     if admissions is not None:
-        admissions[index] = (envelope, admitted)
+        admissions[index] = (envelope, admitted, torch.cuda.memory_reserved(index))
     return admitted
 
 
