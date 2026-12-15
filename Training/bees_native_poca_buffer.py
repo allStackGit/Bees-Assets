@@ -1611,9 +1611,13 @@ def merge_native_poca_buffers(buffers):
     merged = NativePocaBuffer()
     keys = dict.fromkeys(key for buffer in buffers for key in buffer)
     for key in keys:
+        # The focal observations are copied directly into the critic's
+        # contiguous tensor while the source trajectories remain alive.
+        # Packing each segment here would allocate a second dense copy first.
+        borrow_focal_rows = key == (NativePocaObservationPrefix.OBSERVATION, 0)
         merged[key] = NativePocaSegmentedField(
             (buffer[key] for buffer in buffers if key in buffer),
-            compact_large_numeric_rows=True,
+            compact_large_numeric_rows=not borrow_focal_rows,
         )
     return merged
 
