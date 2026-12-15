@@ -290,7 +290,7 @@ def native_poca_update_policy(self):
     # retired factorized-critic logic.
     total_minibatches = num_epoch * (buffer_length // batch_size)
     cpu_preparer = (
-        _PocaCpuMinibatchPreparer(tensor_cache)
+        _PocaCpuMinibatchPreparer(tensor_cache, shard_batch_size)
         if tensor_cache is not None
         else None
     )

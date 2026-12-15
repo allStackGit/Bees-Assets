@@ -50,6 +50,7 @@ POCA_GROUP_COMPACT_PROJECT_CHUNK_ROWS = 512
 POCA_GPU_CACHE_MIN_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
 POCA_GPU_CACHE_RESERVE_FRACTION = 0.30
 POCA_CPU_PREPARE_RESERVED_LOGICAL_CPUS = 2
+POCA_CPU_PREPARE_MAX_IN_FLIGHT = 8
 POCA_DEDUP_MIN_SAVED_ROWS = 8
 POCA_HARDWARE_SAMPLE_SECONDS = 2.0
 POCA_VARIABILITY_HISTORY_LIMIT = 64
@@ -5312,7 +5313,7 @@ def _poca_parallel_forward(
 class _PocaCpuMinibatchPreparer:
     """Prepare and pin CPU minibatches concurrently; CUDA stays on its default stream."""
 
-    def __init__(self, cache):
+    def __init__(self, cache, batch_size=None):
         from concurrent.futures import ThreadPoolExecutor
         from bees_native_policy_contract import default_device
         import torch
@@ -5356,6 +5357,27 @@ class _PocaCpuMinibatchPreparer:
             and self.device.type == "cuda"
             and torch.cuda.is_available()
         )
+        if self.enabled:
+            # Selection, deduplication and pinning can temporarily coexist.
+            # Estimate from full-width observations and reserve headroom for
+            # the other learner ranks and the active optimizer minibatch.
+            available = _poca_available_ram_bytes()
+            depth_limit = 1
+            if available is not None and batch_size is not None:
+                row_bytes = sum(
+                    math.prod(tensor.shape[1:]) * tensor.element_size()
+                    for tensor in self.group_source["current_obs"]
+                )
+                counts = self.group_source["groupmate_counts"]
+                max_groupmates = int(counts.max()) if len(counts) else 0
+                estimated_bytes = max(
+                    1, batch_size * row_bytes * (1 + max_groupmates) * 4,
+                )
+                headroom = max(0, available - POCA_CACHE_MIN_RAM_RESERVE_BYTES)
+                depth_limit = max(1, headroom // (4 * estimated_bytes))
+            self.workers = min(
+                self.workers, POCA_CPU_PREPARE_MAX_IN_FLIGHT, depth_limit,
+            )
         self.executor = (
             ThreadPoolExecutor(
                 max_workers=self.workers,
