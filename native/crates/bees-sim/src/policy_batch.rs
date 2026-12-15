@@ -111,6 +111,9 @@ pub struct PolicyBatch {
     observations: Vec<f32>,
     continuous: Vec<f32>,
     discrete: Vec<u8>,
+    /// Largest fully reserved logical row count. Buffer capacity is retained
+    /// across clear(), making subsequent per-row reserve checks constant-time.
+    reserved_agent_rows: usize,
 }
 
 impl PolicyBatch {
@@ -119,6 +122,9 @@ impl PolicyBatch {
     /// Preallocate once, before a high-throughput rollout. Does not change
     /// logical row count or allocate when existing capacity is sufficient.
     pub fn reserve_agents(&mut self, total: usize) -> Result<(), PolicyBatchError> {
+        if total <= self.reserved_agent_rows {
+            return Ok(());
+        }
         let observations = total.checked_mul(OBSERVATION_FLOATS)
             .ok_or(PolicyBatchError::CapacityOverflow)?;
         let continuous = total.checked_mul(CONTINUOUS_ACTIONS)
@@ -131,6 +137,7 @@ impl PolicyBatch {
             self.observations.capacity() >= observations &&
             self.continuous.capacity() >= continuous &&
             self.discrete.capacity() >= discrete {
+            self.reserved_agent_rows = total;
             return Ok(());
         }
         self.keys.try_reserve(total.saturating_sub(self.keys.len()))
@@ -145,6 +152,7 @@ impl PolicyBatch {
             .map_err(|_| PolicyBatchError::AllocationFailed)?;
         self.discrete.try_reserve(discrete.saturating_sub(self.discrete.len()))
             .map_err(|_| PolicyBatchError::AllocationFailed)?;
+        self.reserved_agent_rows = total;
         Ok(())
     }
 
