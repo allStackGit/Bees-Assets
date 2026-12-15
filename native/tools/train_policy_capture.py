@@ -28,13 +28,19 @@ if _TRAINING_DIRECTORY not in sys.path:
 from policy_worker import file_sha256, stream_sha256
 from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
-from native_training_artifacts import sync_directory, read_pinned_rollout_list, publish_new_file
+from native_training_artifacts import (
+    sync_directory, read_pinned_rollout_list, publish_new_file, learner_runtime_sha256,
+)
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
     OBJECTIVE_START as NATIVE_MISSION_ACTIVE_INDEX,
     MISSION_FEATURE_SLOTS, OBJECTIVE_WIDTH, verified_policy_observations,
 )
 
+# A resident service retains imported Python modules across rounds. Pin their
+# source at process startup so a later round cannot attest to newer files
+# while executing the previously imported implementation.
+_LOADED_LEARNER_SOURCE_SHA = learner_runtime_sha256()
 _RESIDENT_LEARNER = None
 _TORCH_THREAD_COUNT = None
 _TORCH_THREAD_CONFIGURATION_SET = False
@@ -1938,6 +1944,9 @@ def main(argv=None):
 
     if args.torch_threads is not None and not 1 <= args.torch_threads <= 256:
         parser.error("--torch-threads must be between 1 and 256")
+    learner_source_sha = _LOADED_LEARNER_SOURCE_SHA
+    if learner_runtime_sha256() != learner_source_sha:
+        raise ValueError("native learner source changed; restart the resident learner")
     import torch
     global _TORCH_THREAD_COUNT, _TORCH_THREAD_CONFIGURATION_SET
     if not _TORCH_THREAD_CONFIGURATION_SET:
@@ -2284,6 +2293,7 @@ def main(argv=None):
         # any gradient reduction or Adam update. The scan is one-time per
         # round, never part of an optimizer minibatch.
         source_identity = {
+            "learner_runtime_sha256": learner_source_sha,
             "checkpoint": input_sha,
             "manifest": primary_manifest_sha,
             "trainer": file_sha256(args.config),
@@ -2464,6 +2474,15 @@ def main(argv=None):
                 verifier=verifier,
             ):
                 pass
+    # Every rank checks its installed source before any output is published.
+    # Gather the decision so a changed source on one node cannot strand peers.
+    source_unchanged = learner_runtime_sha256() == learner_source_sha
+    if learner_workers > 1:
+        source_checks = [None] * learner_workers
+        torch.distributed.all_gather_object(source_checks, source_unchanged)
+        source_unchanged = all(source_checks)
+    if not source_unchanged:
+        raise ValueError("native learner implementation changed during the update")
     modules = trainer.checkpoint_modules()
     next_model_consensus_sha = None
     if learner_workers > 1:
@@ -2485,6 +2504,7 @@ def main(argv=None):
                 node_receipt = {
                     "schema_version": 1,
                     "kind": "native_distributed_optimizer_node_complete",
+                    "learner_runtime_sha256": learner_source_sha,
                     "node_rank": args.learner_node_rank,
                     "node_count": args.learner_nodes,
                     "optimizer_group_id": args.learner_group_id,
@@ -2612,6 +2632,7 @@ def main(argv=None):
     metrics = {
         "schema_version": 1,
         "source": "bees-native-ma-poca-v1",
+        "learner_runtime_sha256": learner_source_sha,
         "input_checkpoint_sha256": input_sha,
         "learner_seed": learner_seed,
         "input_manifest_sha256": primary_manifest_sha,

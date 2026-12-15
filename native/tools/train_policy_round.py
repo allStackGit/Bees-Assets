@@ -36,7 +36,7 @@ from native_training_artifacts import (
     native_manifest_model_dependencies, combined_rollout_lifecycle_metrics,
     verified_physics_collision_work, combined_physics_collision_work,
     RolloutProcessSampler, native_cargo_release_args, publish_new_file,
-    policy_runtime_sha256,
+    policy_runtime_sha256, learner_runtime_sha256,
 )
 from native_distributed_collection import (
     verify_bundle, aggregate_collection_metrics, load_unique_json,
@@ -1233,6 +1233,8 @@ def optimizer_attempt_identity(args, trainer_config, result):
         "input_checkpoint_sha256": result["input_checkpoint_sha256"],
         "input_manifest_sha256": result["input_manifest_sha256"],
         "trainer_sha256": file_sha256(trainer_config),
+        **({"learner_runtime_sha256": result["learner_runtime_sha256"]}
+           if "learner_runtime_sha256" in result else {}),
         "rollout_receipts": [
             [item["sha256"], Path(item["path"]).parent.name]
             for item in result["rollout_bundles"]
@@ -1252,6 +1254,7 @@ def optimizer_attempt_identity(args, trainer_config, result):
 
 def prepare_optimizer_attempt(args, output, trainer_config, result):
     receipt = output / "optimizer-attempt.json"
+    result["learner_runtime_sha256"] = learner_runtime_sha256()
     if args.resume_optimizer:
         if receipt.is_symlink() or not receipt.is_file():
             raise ValueError("no immutable optimizer attempt to finalize")
@@ -1262,6 +1265,8 @@ def prepare_optimizer_attempt(args, output, trainer_config, result):
         if not isinstance(saved, dict) or not isinstance(saved.get("run_id"), str):
             raise ValueError("invalid saved native optimizer attempt")
         result["run_id"] = saved["run_id"]
+        if "learner_runtime_sha256" not in saved:
+            result.pop("learner_runtime_sha256")
         if saved != optimizer_attempt_identity(args, trainer_config, result):
             raise ValueError("native optimizer inputs, rank or GPU allocation changed")
     else:
@@ -1294,6 +1299,9 @@ def require_optimizer_attempt(output, result, trainer_config):
             attempt.get("learner_group_id") != result.get("optimizer_group_id") or
             attempt.get("collection_orders_sha256") != result.get("collection_orders_sha256") or
             attempt.get("trainer_sha256") != file_sha256(trainer_config) or
+            ("learner_runtime_sha256" in attempt and
+             (attempt["learner_runtime_sha256"] != result.get("learner_runtime_sha256") or
+              attempt["learner_runtime_sha256"] != learner_runtime_sha256())) or
             attempt.get("run_config_sha256") != file_sha256(Path(result["run_config"])) or
             attempt.get("rollout_receipts") != [
                 [item["sha256"], Path(item["path"]).parent.name]
@@ -1314,6 +1322,11 @@ def require_optimizer_attempt(output, result, trainer_config):
 
 
 def optimize(args, output, python, manifest, checkpoint, trainer_config, result, rollout_args):
+    if not args.resume_optimizer and "learner_runtime_sha256" not in result:
+        result["learner_runtime_sha256"] = learner_runtime_sha256()
+    if ("learner_runtime_sha256" in result and
+            result["learner_runtime_sha256"] != learner_runtime_sha256()):
+        raise ValueError("native learner implementation changed before optimization")
     # Pin every model consumed by the native learner, including opponent slots.
     # Imported rollout bundles bypass local collection, so this boundary must
     # independently check their model inputs as well.
@@ -1435,6 +1448,9 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
                             )
         else:
             run_stage(train_command, output / "optimizer.log" if args.stage_diagnostics else None)
+    if ("learner_runtime_sha256" in result and
+            result["learner_runtime_sha256"] != learner_runtime_sha256()):
+        raise ValueError("native learner implementation changed during optimization")
     # A successful optimizer subprocess is not enough if source weights or
     # their resolved paths changed while gradients were being computed.
     if native_manifest_model_dependencies(
@@ -1444,6 +1460,9 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
     if args.learner_node_rank != 0:
         worker_file = learner_dir / "node-result.json"
         worker = json.loads(worker_file.read_text(encoding="utf-8"))
+        if ("learner_runtime_sha256" in result and
+                worker.get("learner_runtime_sha256") != result["learner_runtime_sha256"]):
+            raise ValueError("native optimizer node used a different learner implementation")
         rows = worker.get("gpu_per_device")
         if (worker.get("schema_version") != 1 or
                 worker.get("kind") != "native_distributed_optimizer_node_complete" or
@@ -1481,6 +1500,9 @@ def optimize(args, output, python, manifest, checkpoint, trainer_config, result,
     next_checkpoint = learner_dir / "checkpoint.pt"
     next_manifest = learner_dir / "manifest.json"
     metrics = json.loads((learner_dir / "metrics.json").read_text(encoding="utf-8"))
+    if ("learner_runtime_sha256" in result and
+            metrics.get("learner_runtime_sha256") != result["learner_runtime_sha256"]):
+        raise ValueError("native optimizer used a different learner implementation")
     input_checkpoint_sha = result["input_checkpoint_sha256"]
     input_manifest_sha = result["input_manifest_sha256"]
     if (file_sha256(checkpoint) != input_checkpoint_sha or
