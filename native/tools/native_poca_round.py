@@ -301,14 +301,17 @@ class NativePocaPolicy:
                 with torch.no_grad():
                     self._GlobalSteps__global_step.fill_(value)
 
-            def increment(self, value):
-                with torch.no_grad():
-                    self._GlobalSteps__global_step.add_(value)
-
         self.global_step = GlobalStepState()
+        self._current_step = 0
 
     def get_current_step(self):
-        return self.global_step.current_step
+        return self._current_step
+
+    def restore_current_step(self):
+        """Adopt the step stored in a newly loaded checkpoint."""
+        self._current_step = self.global_step.current_step
+        if self._current_step < 0:
+            raise ValueError("native POCA checkpoint has a negative global step")
 
     def increment_step(self, steps):
         if type(steps) is not int or steps < 0:
@@ -316,10 +319,13 @@ class NativePocaPolicy:
         current_step = self.get_current_step()
         if current_step + steps > (1 << 63) - 1:
             raise OverflowError("native POCA global step exceeds signed 64-bit range")
-        self.global_step.increment(steps)
-        return current_step + steps
+        self._current_step = current_step + steps
+        return self._current_step
 
     def get_modules(self):
+        # The tensor is the checkpoint representation. Keep trajectory and
+        # schedule accounting in Python between checkpoint boundaries.
+        self.global_step.current_step = self._current_step
         return {"Policy": self.actor, "global_step": self.global_step}
 
 
@@ -347,7 +353,6 @@ class NativePocaRound:
         self.cumulative_returns_since_policy_update = NativeEpisodeReturnSummary()
         self.group_returns_since_policy_update = NativeEpisodeReturnSummary()
         self.reward_buffer = deque(maxlen=100)
-        self._step = 0
         self._update_policy_impl = update_policy
         self._optimizer_factory = optimizer_factory
         self._policy_factory = policy_factory
@@ -366,7 +371,6 @@ class NativePocaRound:
         self.optimizer = optimizer
         for name in self.optimizer.reward_signals:
             self.collected_rewards[name] = defaultdict(float)
-        self._step = policy.get_current_step()
 
     def load_checkpoint(self, behavior_spec, checkpoint):
         """Initialize this round's resident policy and optimizer from weights."""
@@ -380,6 +384,7 @@ class NativePocaRound:
             )
         for name, module in policy_modules.items():
             module.load_state_dict(checkpoint[name])
+        policy.restore_current_step()
         optimizer = self._optimizer_factory(policy)
         optimizer_modules = optimizer.get_modules()
         present_optimizer_modules = optimizer_modules.keys() & checkpoint.keys()
@@ -417,7 +422,6 @@ class NativePocaRound:
         self.cumulative_returns_since_policy_update.clear()
         self.group_returns_since_policy_update.clear()
         self.reward_buffer.clear()
-        self._step = self.policy.get_current_step()
         self.is_training = True
 
     @property
@@ -434,15 +438,16 @@ class NativePocaRound:
 
     @property
     def should_accept_trajectory(self):
-        return self.is_training and self._step <= self.max_steps
+        return (self.is_training and self.policy is not None and
+                self.policy.get_current_step() <= self.max_steps)
 
     def record_trajectory(self, trajectory):
         steps = trajectory.step_count
         if type(steps) is not int or steps < 0:
             raise ValueError("native POCA trajectory steps must be nonnegative integers")
-        if self.policy is not None:
-            self.policy.increment_step(steps)
-        self._step += steps
+        if self.policy is None:
+            raise RuntimeError("native POCA round has no initialized learner")
+        self.policy.increment_step(steps)
 
     def append_trajectory_buffer(self, trajectory_buffer):
         if not self.should_accept_trajectory:
@@ -467,7 +472,9 @@ class NativePocaRound:
 
     def ensure_trajectory_batch_capacity(self, trajectories):
         """Preflight rows that will be retained before critic batch work starts."""
-        step = self._step
+        if self.policy is None:
+            raise RuntimeError("native POCA round has no initialized learner")
+        step = self.policy.get_current_step()
         incoming = 0
         for trajectory in trajectories:
             step += trajectory.step_count
