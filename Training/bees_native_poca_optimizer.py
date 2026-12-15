@@ -1,6 +1,141 @@
 """Native MA-POCA optimizer state and checkpoint contract."""
 
 
+class NativePocaAction:
+    """Torch action view consumed by the shared actor and critic networks."""
+
+    __slots__ = ("continuous_tensor", "discrete_list")
+
+    def __init__(self, continuous_tensor, discrete_list):
+        self.continuous_tensor = continuous_tensor
+        self.discrete_list = discrete_list
+
+    @property
+    def discrete_tensor(self):
+        import torch
+
+        if self.discrete_list:
+            return torch.stack(self.discrete_list, dim=-1)
+        return torch.empty(0)
+
+    def to_flat(self, discrete_branches):
+        import torch
+
+        if self.discrete_list:
+            one_hot = [
+                torch.nn.functional.one_hot(actions, size).float()
+                for actions, size in zip(self.discrete_list, discrete_branches)
+            ]
+            discrete = torch.cat(one_hot, dim=1)
+        else:
+            discrete = torch.empty(0)
+        return torch.cat([self.continuous_tensor, discrete], dim=-1)
+
+
+class NativePocaActionLogProbs:
+    """Flatten behavior log-probability fields for PPO's clipped objective."""
+
+    __slots__ = ("continuous_tensor", "discrete_list")
+
+    def __init__(self, continuous_tensor, discrete_list):
+        self.continuous_tensor = continuous_tensor
+        self.discrete_list = discrete_list
+
+    def flatten(self):
+        import torch
+
+        values = []
+        if self.continuous_tensor is not None:
+            values.append(self.continuous_tensor)
+        if self.discrete_list is not None:
+            values.append(torch.stack(self.discrete_list, dim=-1))
+        return torch.cat(values, dim=1)
+
+
+def native_poca_action_from_buffer(buffer):
+    """Convert one native focal action row set to the shared network contract."""
+    import numpy as np
+    import torch
+
+    from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+    continuous = None
+    discrete = None
+    if FieldKey.CONTINUOUS_ACTION in buffer:
+        continuous = torch.as_tensor(
+            np.asanyarray(buffer[FieldKey.CONTINUOUS_ACTION]),
+            dtype=torch.float32,
+        )
+    if FieldKey.DISCRETE_ACTION in buffer:
+        discrete_tensor = torch.as_tensor(
+            np.asanyarray(buffer[FieldKey.DISCRETE_ACTION]),
+            dtype=torch.long,
+        )
+        discrete = [
+            discrete_tensor[..., index]
+            for index in range(discrete_tensor.shape[-1])
+        ]
+    return NativePocaAction(continuous, discrete)
+
+
+def native_poca_group_actions_from_buffer(buffer):
+    """Convert ragged native group actions with framework-equivalent padding."""
+    from itertools import zip_longest
+
+    import numpy as np
+    import torch
+
+    from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+    continuous = []
+    discrete = []
+    if FieldKey.GROUP_CONTINUOUS_ACTION in buffer:
+        continuous = [
+            torch.as_tensor(np.asanyarray(rows), dtype=torch.float32)
+            for rows in buffer[FieldKey.GROUP_CONTINUOUS_ACTION].padded_to_batch()
+        ]
+    if FieldKey.GROUP_DISCRETE_ACTION in buffer:
+        discrete = [
+            torch.as_tensor(np.asanyarray(rows), dtype=torch.long)
+            for rows in buffer[FieldKey.GROUP_DISCRETE_ACTION].padded_to_batch(
+                dtype=np.int64,
+            )
+        ]
+    actions = []
+    for cont, disc in zip_longest(continuous, discrete):
+        if disc is not None:
+            disc = [disc[..., index] for index in range(disc.shape[-1])]
+        actions.append(NativePocaAction(cont, disc))
+    return actions
+
+
+def native_poca_log_probs_from_buffer(buffer):
+    """Convert native behavior log-probability fields for PPO."""
+    import numpy as np
+    import torch
+
+    from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+    continuous = None
+    discrete = None
+    if FieldKey.CONTINUOUS_LOG_PROBS in buffer:
+        continuous = torch.as_tensor(
+            np.asanyarray(buffer[FieldKey.CONTINUOUS_LOG_PROBS]),
+            dtype=torch.float32,
+        )
+    if FieldKey.DISCRETE_LOG_PROBS in buffer:
+        discrete_tensor = torch.as_tensor(
+            np.asanyarray(buffer[FieldKey.DISCRETE_LOG_PROBS]),
+            dtype=torch.float32,
+        )
+        if discrete_tensor.shape[1] > 0:
+            discrete = [
+                discrete_tensor[..., index]
+                for index in range(discrete_tensor.shape[-1])
+            ]
+    return NativePocaActionLogProbs(continuous, discrete)
+
+
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 

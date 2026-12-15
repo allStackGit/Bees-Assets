@@ -2148,9 +2148,7 @@ def _evaluate_poca_trajectory_batch(
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
     from mlagents.torch_utils import torch
-    from mlagents.trainers.torch_entities.agent_action import AgentAction
     from mlagents.trainers.torch_entities.utils import ModelUtils
-    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
     from bees_mlagents_structured_policy import (
         reset_training_slot_limits,
         set_training_slot_limits,
@@ -2199,7 +2197,11 @@ def _evaluate_poca_trajectory_batch(
                 current_obs[0].device,
                 factorized=factorized_poca,
             )
-            groupmate_actions = AgentAction.group_from_buffer(merged)
+            from bees_native_poca_optimizer import (
+                native_poca_group_actions_from_buffer,
+            )
+
+            groupmate_actions = native_poca_group_actions_from_buffer(merged)
             current_valid_rows = (
                 _poca_groupmate_valid_row_indices(current_counts)
             )
@@ -2230,7 +2232,7 @@ def _evaluate_poca_trajectory_batch(
                         non_blocking=False,
                     )
                     for field, spec in zip(
-                        ObsUtil.from_buffer(next_buffer, n_obs),
+                        next_buffer.observation_fields(n_obs),
                         trainer.policy.behavior_spec.observation_specs,
                     )
                 ]
@@ -8632,13 +8634,12 @@ def install_inactive_continuous_action_masking(
                     )
 
             import numpy as np
-            from mlagents.trainers.torch_entities.agent_action import (
-                AgentAction,
-            )
             from mlagents.trainers.torch_entities.utils import (
                 ModelUtils,
             )
-            from mlagents.trainers.trajectory import ObsUtil
+            from bees_native_poca_optimizer import (
+                native_poca_group_actions_from_buffer,
+            )
             from bees_mlagents_factorized_poca import (
                 compact_group_observation_numpy,
                 reset_factorized_group_valid_rows,
@@ -8650,7 +8651,7 @@ def install_inactive_continuous_action_masking(
             )
             current_obs = [
                 ModelUtils.list_to_tensor(obs)
-                for obs in ObsUtil.from_buffer(batch, n_obs)
+                for obs in batch.observation_fields(n_obs)
             ]
             current_counts = _poca_groupmate_counts(
                 self.policy,
@@ -8664,7 +8665,7 @@ def install_inactive_continuous_action_masking(
                 current_obs[0].device,
                 factorized=True,
             )
-            groupmate_actions = AgentAction.group_from_buffer(batch)
+            groupmate_actions = native_poca_group_actions_from_buffer(batch)
             current_valid_rows = (
                 _poca_groupmate_valid_row_indices(
                     current_counts
@@ -8783,8 +8784,6 @@ def install_inactive_continuous_action_masking(
         """Pinned ML-Agents 1.1.0 POCA update with non-overlapping phase timing."""
 
         from mlagents.trainers.buffer import RewardSignalUtil
-        from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
-        from mlagents.trainers.torch_entities.agent_action import AgentAction
         from mlagents.torch_utils import torch
         from bees_native_poca_buffer import NativePocaBuffer
 
@@ -8863,19 +8862,35 @@ def install_inactive_continuous_action_masking(
         _poca_record_timing("action_masks", time.perf_counter() - started)
 
         started = time.perf_counter()
-        actions = (
-            AgentAction.from_buffer(batch)
-            if cached is None
-            else cached["actions"]
-        )
+        if cached is None:
+            if native_buffer:
+                from bees_native_poca_optimizer import (
+                    native_poca_action_from_buffer,
+                )
+
+                actions = native_poca_action_from_buffer(batch)
+            else:
+                from mlagents.trainers.torch_entities.agent_action import AgentAction
+
+                actions = AgentAction.from_buffer(batch)
+        else:
+            actions = cached["actions"]
         _poca_record_timing("current_actions", time.perf_counter() - started)
 
         started = time.perf_counter()
-        groupmate_actions = (
-            AgentAction.group_from_buffer(batch)
-            if cached is None
-            else cached["groupmate_actions"]
-        )
+        if cached is None:
+            if native_buffer:
+                from bees_native_poca_optimizer import (
+                    native_poca_group_actions_from_buffer,
+                )
+
+                groupmate_actions = native_poca_group_actions_from_buffer(batch)
+            else:
+                from mlagents.trainers.torch_entities.agent_action import AgentAction
+
+                groupmate_actions = AgentAction.group_from_buffer(batch)
+        else:
+            groupmate_actions = cached["groupmate_actions"]
         _poca_record_timing("group_actions", time.perf_counter() - started)
 
         started = time.perf_counter()
@@ -8917,7 +8932,18 @@ def install_inactive_continuous_action_masking(
 
         started = time.perf_counter()
         if cached is None:
-            old_log_probs = ActionLogProbs.from_buffer(batch).flatten()
+            if native_buffer:
+                from bees_native_poca_optimizer import (
+                    native_poca_log_probs_from_buffer,
+                )
+
+                old_log_probs = native_poca_log_probs_from_buffer(batch).flatten()
+            else:
+                from mlagents.trainers.torch_entities.action_log_probs import (
+                    ActionLogProbs,
+                )
+
+                old_log_probs = ActionLogProbs.from_buffer(batch).flatten()
             loss_masks = ModelUtils.list_to_tensor(
                 batch[BufferKey.MASKS],
                 dtype=torch.bool,
