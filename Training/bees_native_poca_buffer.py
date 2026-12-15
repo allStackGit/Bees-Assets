@@ -66,6 +66,12 @@ def _validate_native_poca_sequence_length(sequence_length):
     return sequence_length
 
 
+def native_poca_zero_reward_row(row):
+    """Recognize a shared native cohort whose scalar rewards are all zero."""
+    check = getattr(row, "is_zero_reward", None)
+    return callable(check) and check()
+
+
 def canonical_native_poca_key(key):
     """Normalize framework enum keys to the native buffer's stable labels."""
     if isinstance(key, tuple) and len(key) == 2:
@@ -135,8 +141,9 @@ class NativePocaField(list):
         for index in range(count):
             reward = np.float32(individual_rewards[index])
             if groupmate_rewards is not None:
+                row = groupmate_rewards[index]
                 reward = np.float32(
-                    reward + np.float32(sum(groupmate_rewards[index]))
+                    reward + np.float32(0 if native_poca_zero_reward_row(row) else sum(row))
                 )
             if group_rewards is not None:
                 reward = np.float32(reward + np.float32(group_rewards[index]))
@@ -477,10 +484,12 @@ class NativePocaPreallocatedField:
         output = self._rows[self._length:end]
         np.copyto(output, individual, casting="unsafe")
         if groupmate_rewards is not None:
-            for index, row in enumerate(groupmate_rewards):
-                output[index] = np.float32(
-                    output[index] + np.float32(sum(row))
-                )
+            if all(native_poca_zero_reward_row(row) for row in groupmate_rewards):
+                np.add(output, np.float32(0), out=output)
+            else:
+                for index, row in enumerate(groupmate_rewards):
+                    reward = 0 if native_poca_zero_reward_row(row) else sum(row)
+                    output[index] = np.float32(output[index] + np.float32(reward))
         if group_rewards is not None:
             group = numeric_rows(group_rewards)
             if group.shape != (count,):

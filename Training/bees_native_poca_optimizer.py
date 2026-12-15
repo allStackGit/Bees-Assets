@@ -709,7 +709,9 @@ def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
     """Reject malformed Bees reward rows before return and episode accounting."""
     import numpy as np
 
-    from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+    from bees_native_poca_buffer import (
+        NativePocaFieldKey as FieldKey, native_poca_zero_reward_row,
+    )
 
     for field_key, label in (
         (FieldKey.ENVIRONMENT_REWARDS, "individual rewards"),
@@ -739,6 +741,8 @@ def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
             "native POCA groupmate rewards do not match trajectory length"
         )
     for row in groupmate_rewards:
+        if native_poca_zero_reward_row(row):
+            continue
         try:
             values = np.asarray(row, dtype=np.float32)
         except (TypeError, ValueError, OverflowError) as error:

@@ -210,11 +210,12 @@ class NativeAgentExperience(NamedTuple):
 class NativeGroupStatusRows:
     """Shared immutable status rows with a lazily built agent index."""
 
-    __slots__ = ("_entries", "_indices")
+    __slots__ = ("_entries", "_indices", "_zero_rewards")
 
     def __init__(self, entries):
         self._entries = entries
         self._indices = None
+        self._zero_rewards = None
 
     def __len__(self):
         return len(self._entries)
@@ -231,6 +232,14 @@ class NativeGroupStatusRows:
                 agent_id: index for index, (agent_id, _) in enumerate(self._entries)
             }
         return self._indices[agent]
+
+    def rewards_are_zero(self):
+        if self._zero_rewards is None:
+            self._zero_rewards = all(
+                type(status.reward) in (int, float) and status.reward == 0
+                for _, status in self._entries
+            )
+        return self._zero_rewards
 
 
 class NativeGroupStatusView:
@@ -252,6 +261,10 @@ class NativeGroupStatusView:
     def __iter__(self):
         return (status for agent_id, status in self._entries
                 if agent_id != self._excluded_agent_id)
+
+    def rewards_are_zero(self):
+        return (isinstance(self._entries, NativeGroupStatusRows) and
+                self._entries.rewards_are_zero())
 
     def __getitem__(self, index):
         from operator import index as integer_index
@@ -298,6 +311,9 @@ class NativeGroupStatusColumn(Sequence):
 
     def __iter__(self):
         return (self._value(status) for status in self._statuses)
+
+    def is_zero_reward(self):
+        return self._column == "reward" and self._statuses.rewards_are_zero()
 
 
 class NativeGroupMembers:
