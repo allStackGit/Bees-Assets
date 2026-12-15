@@ -57,13 +57,26 @@ def load_unique_json(data):
     )
 
 
-# Shared by local collectors, archive imports, and learner collection barriers.
-# Capture artifacts are streamed separately and have independent limits.
+# Shared by distributed plans, source configs, local collectors, archive
+# imports, and learner collection barriers. Capture artifacts are streamed
+# separately and have independent limits.
+MAX_DISTRIBUTED_JSON_BYTES = 16 * 1024 * 1024
 MAX_BUNDLE_RECEIPT_BYTES = 2 * 1024 * 1024
+
+
+def read_unique_json(path):
+    """Bound a distributed JSON document before decoding or parsing it."""
+    path = Path(path)
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_DISTRIBUTED_JSON_BYTES + 1)
+    if not raw or len(raw) > MAX_DISTRIBUTED_JSON_BYTES:
+        raise ValueError(f"distributed JSON document is empty or oversized: {path}")
+    return load_unique_json(raw.decode("utf-8"))
+
 
 def read_plan(path):
     return _validate_collector_plan(
-        load_unique_json(path.read_text(encoding="utf-8"))
+        read_unique_json(path)
     )
 
 
@@ -167,7 +180,7 @@ def derive_hub_resource_plan(hub_plan, total_worlds):
 
 def _issued_allocations(path, baseline):
     """Recover the immutable allocations of an issued round, including on resume."""
-    orders = load_unique_json(path.read_text(encoding="utf-8"))
+    orders = read_unique_json(path)
     if (orders.get("kind") != "native_distributed_collection_orders" or
             type(orders.get("schema_version")) is not int or
             orders["schema_version"] != 1 or
@@ -394,9 +407,7 @@ def balanced_round_plan(root, baseline, completed, round_number):
 def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest, learner_slot):
     if type(round_number) is not int or round_number <= 0:
         raise ValueError("distributed round number must be positive")
-    source = load_unique_json(
-        Path(run["path"]).read_text(encoding="utf-8")
-    )
+    source = read_unique_json(run["path"])
     source_run_id = source.get("run_id")
     if not isinstance(source_run_id, str) or not source_run_id.strip():
         raise ValueError("distributed collectors require a source run ID")
@@ -463,7 +474,7 @@ def make_orders(root, round_number, seed_offset, plan, run, checkpoint, manifest
         })
     path = root / f"collection-round-{round_number:05d}.json"
     if path.exists():
-        previous = load_unique_json(path.read_text(encoding="utf-8"))
+        previous = read_unique_json(path)
         if "source_run_contract_sha256" not in previous:
             # Pre-portable work orders retain exact-byte source identity.
             legacy = {k: v for k, v in orders.items()
@@ -610,7 +621,7 @@ def verify_bundle(path, job, orders):
     source_run = Path(orders["source_run_config"])
     if file_sha256(source_run) != orders["source_run_config_sha256"]:
         raise ValueError("distributed source run changed after work-order issuance")
-    source = load_unique_json(source_run.read_text(encoding="utf-8"))
+    source = read_unique_json(source_run)
     start = job["world_start"]
     count = job["world_count"]
     authored = source.get("levels")
