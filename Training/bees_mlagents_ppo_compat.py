@@ -15444,7 +15444,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # Completed followers can wait for FIFO retirement without
             # occupying a CPU lane. Their rows still count against staging_limit.
             active_preparation = sum(not future.done() for future, _ in pending)
-            if active_preparation >= poca_stage_workers(os.cpu_count() or 1):
+            optimizer_ready = getattr(update, "_bees_optimizer_ready", None)
+            cpu_phase = optimizer_ready is not None and not optimizer_ready.is_set()
+            if ((cpu_phase and active_preparation)
+                    or active_preparation >= poca_stage_workers(os.cpu_count() or 1)):
+                # The one permitted CPU-phase staging lane is already busy.
+                # Avoid repeatedly sampling cgroups on blocked owner polls.
                 return queried
             cpus,available = resources if resources is not None else _poca_cpu_resources()
             # Preparation and optimizer input plans use distinct worker
@@ -15465,8 +15470,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # independent trajectory cohort instead of blocking the owner
             # or starting the entire staging pool. GPU execution restores
             # the normal CPU lane budget at the existing readiness event.
-            optimizer_ready = getattr(update, "_bees_optimizer_ready", None)
-            if optimizer_ready is not None and not optimizer_ready.is_set():
+            if cpu_phase:
                 width = min(width, 1)
             if active_preparation >= width:
                 return queried
