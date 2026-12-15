@@ -11337,6 +11337,18 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     from mlagents.torch_utils import torch
     from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
 
+    # No inference allocations can enter the device during this bounded
+    # lease. Reuse an admitted workspace for equal or smaller minibatches,
+    # rather than synchronizing HIP and rereading telemetry on every one.
+    lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
+    if lease is not None and lease.guard is not None:
+        admitted = lease.memory_admission
+        if (admitted is not None
+                and _poca_workspace_covers(admitted[0], shape)
+                and input_bytes <= admitted[1]):
+            return True
+        lease.memory_admission = None
+
     def reject():
         # Unknown headroom cannot authorize idle residency. The caller
         # already owns the secondary lease, so unused blocks can be returned.
@@ -11410,6 +11422,8 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
             torch.cuda.set_per_process_memory_fraction(budget/total, 1)
         optimizer._bees_secondary_budget = budget
     optimizer._bees_secondary_inference_reserve = inference_reserve
+    if lease is not None and lease.guard is not None:
+        lease.memory_admission = (dict(shape), input_bytes)
     return True
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
