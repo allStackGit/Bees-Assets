@@ -2820,6 +2820,10 @@ class _SmallWeaponSetGather(torch.autograd.Function):
     def forward(ctx, weapons, inverse):
         ctx.save_for_backward(inverse)
         ctx.rows = weapons.shape[0]
+        # A one-element exact unique set has only index zero. The next
+        # consumer concatenates the view, so a replicated gather is wasted.
+        if ctx.rows == 1:
+            return weapons.expand(inverse.numel(), -1)
         return weapons.index_select(0, inverse)
 
     @staticmethod
