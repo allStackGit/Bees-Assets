@@ -319,9 +319,9 @@ pub fn persist_atomic_json(
 }
 
 /// Publish an immutable completed-run receipt. Build the entire JSON in a
-/// private temporary inode and link it into place only after sync, so a
+/// private temporary file and publish it only after sync, so a
 /// process crash cannot strand a half-written run_final at its permanent
-/// path. Hard-link creation is exclusive: an already completed receipt is
+/// path. Create-only publication ensures a completed receipt is
 /// never silently replaced by a different recovery incarnation.
 pub fn persist_new_json(
     path: &Path, document: &impl serde::Serialize,
@@ -336,15 +336,14 @@ pub fn persist_new_json(
         writer.flush()?;
         writer.into_inner().map_err(|error| error.into_error())?
             .sync_all()?;
-        // Both paths are in the same directory/filesystem. This refuses an
-        // existing target on Linux and Windows rather than overwriting
-        // another committed gameplay or training result.
-        fs::hard_link(&temporary, &target)?;
+        // Both paths are in the same directory/filesystem. Publication
+        // refuses an existing target on Linux and Windows.
+        publish_new_file(&temporary, &target)?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    let cleanup = fs::remove_file(&temporary);
+    let cleanup = remove_temporary_file(&temporary);
     if result.is_ok() {
         cleanup?;
     }
@@ -354,8 +353,8 @@ pub fn persist_new_json(
 /// Preserve a recorded game's original input bytes without re-serializing
 /// JSON. The replay trace pins SHA-256 of the source RunConfig, so an
 /// equivalent serialization would still be a different historical game.
-/// The existing unique temporary inode and exclusive hard-link publication
-/// make this create-only copy crash-safe on Windows and Linux.
+/// Exclusive publication of the synced temporary file makes this
+/// create-only copy crash-safe on Windows and Linux.
 pub fn persist_new_bytes(path:&Path,bytes:&[u8])
     -> Result<(),CheckpointFileError>
 {
@@ -414,12 +413,12 @@ fn persist_new_file(
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        fs::hard_link(&temporary,&target)?;
+        publish_new_file(&temporary, &target)?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    let cleanup=fs::remove_file(&temporary);
+    let cleanup = remove_temporary_file(&temporary);
     if result.is_ok(){cleanup?;}
     result
 }
@@ -464,12 +463,46 @@ pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
+    move_file_windows(source, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(not(windows))]
+fn publish_new_file(source: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(source, target)
+}
+
+#[cfg(windows)]
+fn publish_new_file(source: &Path, target: &Path) -> io::Result<()> {
+    // Omit MOVEFILE_REPLACE_EXISTING to retain create-only publication.
+    move_file_windows(source, target, MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(windows)]
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+#[cfg(windows)]
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+fn remove_temporary_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn move_file_windows(source: &Path, target: &Path, flags: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL"));
+        }
+        wide.push(0);
+        Ok(wide)
+    };
+    let source = wide_path(source)?;
+    let target = wide_path(target)?;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -477,10 +510,9 @@ pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
     }
 
     // SAFETY: both buffers are valid, null-terminated UTF-16 paths for the
-    // duration of the call; the flags request atomic replacement and flush.
+    // duration of the call.
     let moved = unsafe {
-        MoveFileExW(source.as_ptr(), target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        MoveFileExW(source.as_ptr(), target.as_ptr(), flags)
     };
     if moved != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
