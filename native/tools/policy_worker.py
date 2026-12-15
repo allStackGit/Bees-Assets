@@ -866,8 +866,9 @@ class _InferenceInputGather:
     def __init__(self):
         self.observations = None
         self.allowed = None
+        self.pinned = False
 
-    def gather(self, observations, allowed, indices):
+    def gather(self, observations, allowed, indices, *, pin_limit=0):
         rows = len(indices)
         obs, mask = self.observations, self.allowed
         compatible = (
@@ -875,15 +876,41 @@ class _InferenceInputGather:
             obs.dtype == observations.dtype and mask.shape[1:] == allowed.shape[1:] and
             mask.dtype == allowed.dtype
         )
-        if not compatible or obs.shape[0] < rows:
+        pin_current = (compatible and self.pinned and
+                       obs.nbytes + mask.nbytes <= pin_limit)
+        if not compatible or obs.shape[0] < rows or (self.pinned and not pin_current):
             capacity = rows
             if compatible:
                 row_bytes = max(1, observations[0:1].nbytes + allowed[0:1].nbytes)
                 growth = min(max(1, obs.shape[0] // 2), max(1, (64 << 20) // row_bytes))
                 capacity = max(rows, min(MAX_BATCH_ROWS, len(observations), obs.shape[0] + growth))
             self.observations = self.allowed = None
-            obs = np.empty((capacity, *observations.shape[1:]), dtype=observations.dtype)
-            mask = np.empty((capacity, *allowed.shape[1:]), dtype=allowed.dtype)
+            self.pinned = False
+            obs_shape = (capacity, *observations.shape[1:])
+            mask_shape = (capacity, *allowed.shape[1:])
+            required = capacity * (observations[:1].nbytes + allowed[:1].nbytes)
+            if pin_limit and required <= pin_limit:
+                import torch
+
+                try:
+                    # The NumPy views keep the pinned allocations alive until
+                    # every queued prediction has finished its readback.
+                    pinned_obs = torch.empty(
+                        obs_shape, device="cpu", pin_memory=True,
+                        dtype=torch.from_numpy(np.empty(0, dtype=observations.dtype)).dtype,
+                    )
+                    pinned_mask = torch.empty(
+                        mask_shape, device="cpu", pin_memory=True,
+                        dtype=torch.from_numpy(np.empty(0, dtype=allowed.dtype)).dtype,
+                    )
+                    obs, mask = pinned_obs.numpy(), pinned_mask.numpy()
+                    self.pinned = True
+                except (RuntimeError, MemoryError):
+                    # Locked memory is optional on hosts with a low limit.
+                    pass
+            if not self.pinned:
+                obs = np.empty(obs_shape, dtype=observations.dtype)
+                mask = np.empty(mask_shape, dtype=allowed.dtype)
             self.observations, self.allowed = obs, mask
         # The route indices come from flatnonzero on the current batch.
         np.take(observations, indices, axis=0, out=obs[:rows], mode="clip")
@@ -907,6 +934,7 @@ class InferenceOutputBuffers:
         self.row_indices = np.empty(0, dtype=np.intp)
         self.input_gather = _InferenceInputGather()
         self.routed_gathers = {}
+        self.routed_pin_limit = 0
         self.behavior = None
         self.action_growths = 0
         self.behavior_allocations = 0
@@ -960,8 +988,12 @@ class InferenceOutputBuffers:
         # A queued route owns its workspace through readback. Drop workspaces
         # for models that have left the batch or been unloaded.
         active = set(identities)
+        self.routed_pin_limit = ObservationFrameStorage.PINNED_LIMIT // max(1, len(active))
         for identity in tuple(self.routed_gathers):
-            if identity not in active:
+            gather = self.routed_gathers[identity]
+            if (identity not in active or
+                    (gather.pinned and gather.observations.nbytes + gather.allowed.nbytes >
+                     self.routed_pin_limit)):
                 del self.routed_gathers[identity]
 
     def gather_inputs(self, observations, allowed, indices, *, route=None):
@@ -971,7 +1003,8 @@ class InferenceOutputBuffers:
             gather = self.routed_gathers.get(route)
             if gather is None:
                 gather = self.routed_gathers[route] = _InferenceInputGather()
-        return gather.gather(observations, allowed, indices)
+        return gather.gather(observations, allowed, indices,
+                             pin_limit=self.routed_pin_limit if route is not None else 0)
 
 
 def _partition_policy_routes(slots, groups):
