@@ -1362,6 +1362,22 @@ def _structured_training_slot_limits(
     }
 
 
+def _poca_prepared_group_counts(parts, size):
+    """One authoritative membership column, including empty duel groups."""
+    import numpy as np
+    counts = np.zeros(size, dtype=np.int32)
+    start = 0
+    for part in parts:
+        groups = part["groups"]
+        end = start + part["rows"]
+        if groups.shape[1]:
+            counts[start:end] = np.count_nonzero(groups >= 0, axis=1)
+        start = end
+    if start != size:
+        raise RuntimeError("Prepared POCA group counts do not cover the buffer.")
+    return counts
+
+
 def _poca_groupmate_counts(policy, batch, batch_size):
     """Return raw MA-POCA groupmate counts without padding any observations."""
 
@@ -1376,8 +1392,7 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     if isinstance(batch, _PocaPreparedUpdateBuffer):
         staged = batch._bees_observation_chunks
         if staged is not None and staged.rows == batch_size:
-            return np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
-                                   .astype(np.int32, copy=False) for part in staged.chunks])
+            return _poca_prepared_group_counts(staged.chunks, batch_size)
     group_field = batch[GroupObsUtil.get_name_at(0)]
     if len(group_field) != batch_size:
         return None
@@ -1391,8 +1406,7 @@ def _poca_groupmate_counts(policy, batch, batch_size):
     # during both advantage normalization and frozen cache construction.
     staged = getattr(batch,"_bees_observation_chunks",None)
     if staged is not None and staged.rows == batch_size:
-        return np.concatenate([np.count_nonzero(part["groups"]>=0,axis=1).astype(np.int32,copy=False)
-                               for part in staged.chunks])
+        return _poca_prepared_group_counts(staged.chunks, batch_size)
     try:
         counts = np.fromiter(
             (len(group_entry) for group_entry in group_field),
@@ -4284,10 +4298,11 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
     parts = [getattr(buffer, "_bees_prepared_observations", None) for buffer in buffers]
     if parts and all(part is not None and part["rows"] == buffer.num_experiences
                      for part, buffer in zip(parts, buffers)):
-        prepared_current_limits = {
-            key: max(part["limits"][key] for part in parts)
-            for key in parts[0]["limits"]
-        }
+        prepared_current_limits = (prepared_value_input["limits"]
+            if prepared_value_input is not None else {
+                key: max(part["limits"][key] for part in parts)
+                for key in parts[0]["limits"]
+            })
     with learner_stage("trajectory.merge_and_normalize"):
         from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
         critic_only = (prepared_current_limits is not None
@@ -9053,7 +9068,8 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
             return None
         _poca_copy_full_cuda_graph_inputs(state["inputs"], leaves)
         state["graph"].replay()
-        _poca_publish_graph_gradients(state["gradients"])
+        _poca_publish_graph_gradients(state["gradients"],
+                                      owned_buffers=state.setdefault("owned_gradients", {}))
         state["used_in_update"] = True
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
@@ -9151,7 +9167,8 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         return None
     # Replay produces explicit outputs; eager consumers get separate storage.
     graph.replay()
-    _poca_publish_graph_gradients(gradients)
+    _poca_publish_graph_gradients(gradients,
+                                  owned_buffers=state.setdefault("owned_gradients", {}))
     static_leaves = []
     _poca_graph_inputs_layout(static, static_leaves)
     state.update(
@@ -12943,8 +12960,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                   staging_budget=0):
         import numpy as np
         # No live model or device state is read on this worker.
-        counts = np.concatenate([np.count_nonzero(part["groups"] >= 0, axis=1)
-                                 .astype(np.int32, copy=False) for part in parts])
+        counts = _poca_prepared_group_counts(parts, sum(part["rows"] for part in parts))
         group_actions = (_poca_prepare_group_action_batch(buffers) if critic_only else None)
         merged = _merge_agent_buffers(buffers,critic_only=critic_only,
                                       prepared_group_actions=group_actions)
