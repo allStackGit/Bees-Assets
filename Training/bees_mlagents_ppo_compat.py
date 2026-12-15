@@ -3263,13 +3263,16 @@ def _evaluate_poca_trajectory_batch(
             primary_device = next(trainer.optimizer.critic.parameters()).device
             normalized_current = (normalized_device_inputs or {}).get((primary_device, torch.float32))
             with learner_stage("trajectory.dual_device_values"):
-                shared_values = (None if shared_indices is not None else _poca_try_dual_values(
+                shared_values = _poca_try_dual_values(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
                     current_counts, slot_limits, packed_groups=current_packed,
                     primary_observations=normalized_current, compact_source=compact_source,
-                    forward_plans=forward_plans,group_action_arrays=direct_group_arrays))
+                    forward_plans=forward_plans,group_action_arrays=direct_group_arrays,
+                    shared_indices=shared_indices,
+                    shared_fixed=(prepared_value_input["shared_fixed"]
+                                  if shared_indices is not None else None))
             packed_group_actions = []
-            if shared_indices is not None:
+            if shared_values is None and shared_indices is not None:
                 groupmate_actions,packed_group_actions = _poca_shared_group_actions(
                     prepared_value_input["shared_fixed"],shared_indices,
                     int(current_counts.max(initial=0)),primary_device)
@@ -9859,6 +9862,7 @@ def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
     *, forward_source=None, secondary_rows=None, shard_loss=None, shard_targets=None,
     value_executor=None, value_plans=None, group_action_arrays=None,
+    shared_group_fixed=None,
 ):
     """Two device-local shards of one logical minibatch.
 
@@ -10097,13 +10101,23 @@ def _poca_dual_device_forward(
                 else:
                     focal, groups, actor_plan, dedup = prepared.pop(start)
                     _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
-                args = (focal, None if actions is None else move_action(actions),
-                        None if act_masks is None else move(act_masks), groups,
-                        _poca_group_actions_from_arrays(
-                            group_action_arrays,device=device,start=start,stop=end,maximum=len(groups))
+                if shared_group_fixed is not None:
+                    # Each critic shard consumes the global FIFO indices
+                    # from the same immutable PPO action table. Do not
+                    # construct a cohort-wide intermediate action tensor.
+                    selected_actions,packed_actions = _poca_shared_group_actions(
+                        shared_group_fixed,forward_source[1][start:end],len(groups),device)
+                    if dedup is not None:
+                        dedup["trajectory_action_tensors"] = packed_actions
+                else:
+                    selected_actions = (_poca_group_actions_from_arrays(
+                        group_action_arrays,device=device,start=start,stop=end,maximum=len(groups))
                         if group_action_arrays is not None else
                         None if groupmate_actions is None else
-                        [move_action(a) for a in groupmate_actions[:len(groups)]], actor_plan)
+                        [move_action(a) for a in groupmate_actions[:len(groups)]])
+                args = (focal, None if actions is None else move_action(actions),
+                        None if act_masks is None else move(act_masks), groups,
+                        selected_actions, actor_plan)
                 if sample_timing:
                     event_start = torch.cuda.Event(enable_timing=True)
                     event_end = torch.cuda.Event(enable_timing=True)
@@ -10474,7 +10488,8 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
                           *, packed_groups=None, primary_observations=None, compact_source=None,
-                          forward_plans=None,group_action_arrays=None):
+                          forward_plans=None,group_action_arrays=None,
+                          shared_indices=None,shared_fixed=None):
     """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -10494,6 +10509,13 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             or not isinstance(optimizer.critic,torch.nn.Module)
             or not hasattr(getattr(optimizer.critic,"network_body",None),"_current_max_agents")):
         return None
+    if (shared_indices is not None and
+            (shared_fixed is None or compact_source["current_obs"][0].device.type!="cpu")):
+        # A preview already resident on the primary serves its local
+        # critic directly. Do not copy it back across devices if placement
+        # changed since the preview was admitted.
+        return None
+    indices = (np.arange(size,dtype=np.int64) if shared_indices is None else shared_indices)
     rows = secondary_row_count(counts,share)
     with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"),1) as admitted:
         if not admitted:
@@ -10531,9 +10553,9 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             def evaluate(executor=None):
                 return _poca_dual_device_forward(
                     optimizer, [], None, None, [], group_actions, metadata, share,
-                    forward_source=(source, np.arange(size, dtype=np.int64)),
+                    forward_source=(source, indices),
                     secondary_rows=rows, value_executor=executor,
-                    group_action_arrays=group_action_arrays,
+                    group_action_arrays=group_action_arrays,shared_group_fixed=shared_fixed,
                     value_plans=(forward_plans["dual"] if forward_plans is not None
                                  and rows==forward_plans["secondary_rows"] else None))
             # PPO owns its executor only for the optimizer loop. Large
@@ -13758,10 +13780,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
 
     def _poca_shared_critic_eligible(trainer):
-        from bees_hub_live_metrics import secondary_learner_share
         from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
         body = trainer.optimizer.critic.network_body
-        return (not secondary_learner_share()
+        return (next(trainer.optimizer.critic.parameters()).device.type=="cuda"
                 and type(body) is MultiAgentNetworkBody
                 and getattr(body.observation_encoder,"_bees",False)
                 and hasattr(body,"_current_max_agents")
@@ -13824,8 +13845,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         limits = {key:max(part["limits"][key] for part in parts)
                   for key in parts[0]["limits"]}
         device = next(trainer.optimizer.critic.parameters()).device
+        from bees_hub_live_metrics import secondary_learner_share
         preload = cache.get("_preloaded_static_inputs")
-        if (preload is not None and type(preload[0]) is CompactObservationPool
+        if (not secondary_learner_share() and preload is not None
+                and type(preload[0]) is CompactObservationPool
                 and preload[0].device==device
                 and preload[0]._device_offsets is not None
                 and preload[0]._device_positions is not None):
@@ -13884,18 +13907,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         }
         # A completed device preload is immutable; record its consumer
         # before any later freshness rejection can release the backing.
-        stream = torch.cuda.current_stream(device)
-        if pool.device==device and cache.get("_bees_critic_consumer_stream")!=stream:
-            for tensor in (pool.values,pool._device_offsets,pool._device_positions,
-                           getattr(pool,"_resident_feature_lookup",None)):
-                if tensor is not None:
-                    tensor.record_stream(stream)
-            def record(tensor):
-                if tensor.device.type=="cuda":
-                    tensor.record_stream(stream)
-                return tensor
-            _poca_transform_selected_minibatch(fixed,record)
-            cache["_bees_critic_consumer_stream"] = stream
+        if pool.device==device:
+            stream = torch.cuda.current_stream(device)
+            if cache.get("_bees_critic_consumer_stream")!=stream:
+                for tensor in (pool.values,pool._device_offsets,pool._device_positions,
+                               getattr(pool,"_resident_feature_lookup",None)):
+                    if tensor is not None:
+                        tensor.record_stream(stream)
+                def record(tensor):
+                    if tensor.device.type=="cuda":
+                        tensor.record_stream(stream)
+                    return tensor
+                _poca_transform_selected_minibatch(fixed,record)
+                cache["_bees_critic_consumer_stream"] = stream
         return {"merged":None,"counts":counts,"limits":limits,"source":source,
                 "forward_plans":None,"moments":None,
                 "valid_rows":_poca_groupmate_valid_row_indices(counts),
@@ -13918,11 +13942,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             pending = trainer._bees_poca_value_input = deque()
         if not staged or len(pending)>=2:
             return
+        from bees_hub_live_metrics import secondary_learner_share
         preview = getattr(trainer,"_bees_poca_next_cache",None)
         active = getattr(trainer,"_bees_poca_update_future",None)
         if (preview and preview[0] is not None and not preview[2].done()
                 and active is not None and not active.done()
                 and not trainer.update_buffer.num_experiences
+                and not secondary_learner_share()
                 and _poca_shared_critic_eligible(trainer)):
             # The previous optimizer still owns the model. Prefer the
             # one full-update numerical cache over duplicate cohort plans.
@@ -14026,7 +14052,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         critic_only = all(type(provider) is ExtrinsicRewardProvider
                           and getattr(provider.evaluate,"__func__",None) is ExtrinsicRewardProvider.evaluate
                           for provider in trainer.optimizer.reward_signals.values())
-        from bees_hub_live_metrics import secondary_learner_share
         share = secondary_learner_share() if _poca_secondary_retry_ready(trainer.optimizer) else 0
         for trajectories,buffers,parts in candidates[:capacity]:
             limits = {key:max(part["limits"][key] for part in parts)
@@ -14241,14 +14266,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         staged_experiences = int(trainer._bees_poca_staged_experiences)
         preparing = int(trainer._bees_poca_preparing_experiences)
         update = getattr(trainer, "_bees_poca_update_future", None)
+        # At the untouched FIFO boundary, admit the shared full-update
+        # cache before reserving separate critic or trajectory lanes.
+        # This also covers the final preparation retiring just as the
+        # preceding optimizer finishes. A projected step is not a boundary.
+        if trainer.threaded and value_step is None:
+            _schedule_poca_next_cache(trainer)
         if update is not None and update.done():
             return queried
         if trainer.threaded:
-            # At the untouched FIFO boundary, admit the shared full-update
-            # cache before reserving separate critic or trajectory lanes.
-            # A projected step during cohort retirement is not a boundary.
             if value_step is None:
-                _schedule_poca_next_cache(trainer)
                 value_step = trainer.get_step
                 value_boundary = _poca_bookkeeping_boundary(trainer)
             _schedule_poca_value_input(trainer,value_step,value_boundary)
@@ -14463,7 +14490,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     # projected step before filling trajectory workers.
                     _stage_poca_trajectories(trainer,value_step=next_step,
                                              value_boundary=boundary)
-                shared_input = _shared_poca_value_input(trainer,trajectories,buffers)
+                from bees_hub_live_metrics import secondary_learner_share
+                # A finished independent dual plan may already own its
+                # exact shard packing. Consume it instead of rebuilding
+                # that plan against the newly completed shared cache.
+                shared_input = (None if secondary_learner_share()
+                                and prepared_value_input is not None
+                                and prepared_value_input["forward_plans"] is not None
+                                else _shared_poca_value_input(trainer,trajectories,buffers))
                 if shared_input is not None and prepared_value_input is not None:
                     # A critic plan may have finished before the complete
                     # shared batch was ready. Its sufficient statistics
