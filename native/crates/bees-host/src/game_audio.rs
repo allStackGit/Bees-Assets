@@ -6,8 +6,8 @@
 //! startup, avoiding file I/O during combat frames.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -484,34 +484,14 @@ impl NativeGameAudio {
             io::ErrorKind::InvalidInput, "native audio preferences have no parent directory"
         ))?;
         fs::create_dir_all(parent)?;
-        let payload = serde_json::to_vec_pretty(&AudioPreferences {
+        let preferences = AudioPreferences {
             schema_version: 1, music_level: self.music_level,
             effects_level: self.effects_level, muted: self.muted,
-        }).map_err(io::Error::other)?;
-        // A tiny write only on user interaction, never from the combat tick.
-        // An exclusive temporary file avoids following an existing symlink;
-        // Atomic replacement publishes a complete JSON record on both Windows and Linux.
-        for attempt in 0..8 {
-            let temporary = path.with_extension(format!(
-                "tmp-{}-{attempt}", std::process::id()
-            ));
-            let file = OpenOptions::new().write(true).create_new(true)
-                .open(&temporary);
-            let mut file = match file {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            };
-            let saved = file.write_all(&payload)
-                .and_then(|_| file.sync_all())
-                .and_then(|_| crate::checkpoint_file::replace_file_atomically(&temporary, path));
-            if saved.is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-            return saved;
-        }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists,
-            "native audio preference temporary files are occupied"))
+        };
+        // Use the shared writer to close and sync the temporary file before
+        // replacement, and sync the parent directory on Unix.
+        crate::checkpoint_file::persist_atomic_json(path, &preferences)
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn record_preferences(&self) {
