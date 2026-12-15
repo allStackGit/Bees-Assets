@@ -214,7 +214,7 @@ pub struct NativeLevelInferenceBatch {
     world_rows: HashMap<WorldId, Vec<usize>>,
     /// Current cohort identity scratch. Retaining only these worlds' row
     /// caches bounds memory when a batch instance is reused for new arenas.
-    live_world_ids: Vec<WorldId>,
+    live_world_ids: std::collections::HashSet<WorldId>,
     routes: Vec<NativePolicyRoute>,
     /// Source MA-POCA Agent identity per inference row, distinct from
     /// PolicyAgentKey.agent which is always the current physical ship.
@@ -266,7 +266,7 @@ impl NativeLevelInferenceBatch {
         self.clear_batch_fields();
         let live_world_ids = &self.live_world_ids;
         self.world_rows.retain(|world, rows| {
-            if live_world_ids.binary_search_by_key(&world.0, |id| id.0).is_ok() {
+            if live_world_ids.contains(world) {
                 rows.clear();
                 true
             } else {
@@ -290,7 +290,6 @@ impl NativeLevelInferenceBatch {
             .try_reserve(world_ids.len())
             .map_err(|_| NativeInferenceError::Batch(PolicyBatchError::AllocationFailed))?;
         self.live_world_ids.extend(world_ids);
-        self.live_world_ids.sort_unstable_by_key(|world| world.0);
 
         self.clear();
         Ok(())
