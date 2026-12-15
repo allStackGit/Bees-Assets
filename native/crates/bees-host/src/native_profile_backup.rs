@@ -10,22 +10,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const MAX_BACKUP_BYTES: usize = 6 * 1024 * 1024;
+// Local files do not pass through HiveMind's 6 MiB data limit.
+const MAX_LOCAL_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 64;
 static NEXT_STAGING_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+const LOCAL_BACKUP_FORMAT: &str = "bees-native-local-profile-v1";
 
-/// Read the same bounded portable format used by the online backup service.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalProfileBackup {
+    format: String,
+    sha256: String,
+    profile: String,
+}
+
+/// Read a local backup or the portable format used by the online service.
 pub fn restore_profile_file(source: &Path, destination: &Path) -> io::Result<usize> {
     let (_, bytes) = crate::private_file::read_bounded_regular_file(
-        source, MAX_BACKUP_BYTES as u64, "native profile backup",
+        source, MAX_LOCAL_BACKUP_BYTES as u64, "native profile backup",
     )?;
     let contents = std::str::from_utf8(&bytes)
         .map_err(|error| invalid(format!("native profile backup is not UTF-8: {error}")))?;
-    restore_profile(contents, destination)
+    // Also accept the original portable format used by HiveMind.
+    match serde_json::from_str::<LocalProfileBackup>(contents) {
+        Ok(backup) => {
+            if backup.format != LOCAL_BACKUP_FORMAT ||
+                backup.sha256 != format!("{:x}", Sha256::digest(backup.profile.as_bytes()))
+            {
+                return Err(invalid("native profile backup integrity check failed"));
+            }
+            restore_profile_with_limit(&backup.profile, destination, MAX_LOCAL_BACKUP_BYTES)
+        }
+        Err(_) => restore_profile_with_limit(contents, destination, MAX_LOCAL_BACKUP_BYTES),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +69,24 @@ struct BackupFile {
 /// StoreUserData endpoint. Multiplayer credentials are stripped; no source
 /// files are modified.
 pub fn encode_profile(root: &Path) -> io::Result<String> {
+    encode_profile_with_limit(root, MAX_BACKUP_BYTES)
+}
+
+pub fn encode_local_profile(root: &Path) -> io::Result<String> {
+    let profile = encode_profile_with_limit(root, MAX_LOCAL_BACKUP_BYTES)?;
+    let backup = LocalProfileBackup {
+        format: LOCAL_BACKUP_FORMAT.to_owned(),
+        sha256: format!("{:x}", Sha256::digest(profile.as_bytes())),
+        profile,
+    };
+    let contents = serde_json::to_string(&backup).map_err(io::Error::other)?;
+    if contents.len() > MAX_LOCAL_BACKUP_BYTES {
+        return Err(invalid("native profile backup exceeds its size limit"));
+    }
+    Ok(contents)
+}
+
+fn encode_profile_with_limit(root: &Path, limit: usize) -> io::Result<String> {
     let metadata = fs::symlink_metadata(root)?;
     if !metadata.file_type().is_dir() {
         return Err(invalid("native profile source must be a real directory"));
@@ -104,9 +145,9 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         let separator_bytes = if files.is_empty() { 0 } else { 1 };
         if estimated_json_bytes.checked_add(separator_bytes)
             .and_then(|size| size.checked_add(preflight_entry_bytes))
-            .is_none_or(|size| size > MAX_BACKUP_BYTES)
+            .is_none_or(|size| size > limit)
         {
-            return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
+            return Err(invalid("native profile backup exceeds its size limit"));
         }
         let contents = if let Some(bytes) = sanitized_settings {
             bytes
@@ -123,8 +164,8 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
         let next_json_bytes = estimated_json_bytes.checked_add(separator_bytes)
             .and_then(|size| size.checked_add(entry_bytes))
             .ok_or_else(|| invalid("native profile backup size overflow"))?;
-        if next_json_bytes > MAX_BACKUP_BYTES {
-            return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
+        if next_json_bytes > limit {
+            return Err(invalid("native profile backup exceeds its size limit"));
         }
         estimated_json_bytes = next_json_bytes;
         files.push(BackupFile {
@@ -134,8 +175,8 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
     }
     let encoded = serde_json::to_string(&NativeProfileBackup { schema: 1, files })
         .map_err(io::Error::other)?;
-    if encoded.len() > MAX_BACKUP_BYTES {
-        return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
+    if encoded.len() > limit {
+        return Err(invalid("native profile backup exceeds its size limit"));
     }
     Ok(encoded)
 }
@@ -160,8 +201,12 @@ fn serialized_backup_file_size(path: &str, content_len: usize) -> io::Result<usi
 /// Validate the full backup before creating a destination, then unpack into
 /// a new private directory. Existing local progress is never overwritten.
 pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> {
-    if contents.len() > MAX_BACKUP_BYTES {
-        return Err(invalid("native profile backup exceeds HiveMind's 6 MiB limit"));
+    restore_profile_with_limit(contents, destination, MAX_BACKUP_BYTES)
+}
+
+fn restore_profile_with_limit(contents: &str, destination: &Path, limit: usize) -> io::Result<usize> {
+    if contents.len() > limit {
+        return Err(invalid("native profile backup exceeds its size limit"));
     }
     let backup: NativeProfileBackup = serde_json::from_str(contents)
         .map_err(|error| invalid(format!("invalid native profile backup: {error}")))?;
