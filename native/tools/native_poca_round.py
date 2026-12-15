@@ -534,13 +534,14 @@ class NativePocaRound:
 
         from bees_native_poca_buffer import (
             NativePocaFieldKey as FieldKey,
+            NativePocaRewardKeyPrefix as RewardPrefix,
         )
 
         agent_id = trajectory.agent_id
         reward_signals = self.reward_signals
         for name, values in value_estimates.items():
-            trajectory_buffer[("returns", name)].extend(values)
-            trajectory_buffer[("baselines", name)].extend(
+            trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)].extend(values)
+            trajectory_buffer[(RewardPrefix.BASELINES, name)].extend(
                 baseline_estimates[name]
             )
 
@@ -552,7 +553,7 @@ class NativePocaRound:
         )
 
         for name, reward_signal in reward_signals.items():
-            reward_field = trajectory_buffer[("rewards", name)]
+            reward_field = trajectory_buffer[(RewardPrefix.REWARDS, name)]
             if isinstance(reward_signal, NativePocaExtrinsicRewardProvider):
                 reward_total = reward_signal.evaluate_into(
                     trajectory_buffer, reward_field,
@@ -581,9 +582,9 @@ class NativePocaRound:
             return None
 
         for name, reward_signal in reward_signals.items():
-            reward_field = trajectory_buffer[("rewards", name)]
-            baseline_field = trajectory_buffer[("baselines", name)]
-            values_field = trajectory_buffer[("returns", name)]
+            reward_field = trajectory_buffer[(RewardPrefix.REWARDS, name)]
+            baseline_field = trajectory_buffer[(RewardPrefix.BASELINES, name)]
+            values_field = trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)]
             local_rewards = float32_field_view(reward_field)
             if local_rewards is None:
                 local_rewards = np.asarray(reward_field, dtype=np.float32)
@@ -609,7 +610,7 @@ class NativePocaRound:
                     self.lambd,
                     value_next[name],
                 )
-            advantage_field = trajectory_buffer[("advantage", name)]
+            advantage_field = trajectory_buffer[(RewardPrefix.ADVANTAGE, name)]
             set_difference = getattr(advantage_field, "set_difference", None)
             if callable(set_difference):
                 advantage = set_difference(returns, baseline)

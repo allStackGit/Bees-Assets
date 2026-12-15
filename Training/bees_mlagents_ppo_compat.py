@@ -8783,12 +8783,19 @@ def install_inactive_continuous_action_masking(
     def profiled_poca_update(self, batch, num_sequences):
         """Pinned ML-Agents 1.1.0 POCA update with non-overlapping phase timing."""
 
-        from mlagents.trainers.buffer import RewardSignalUtil
         from mlagents.torch_utils import torch
-        from bees_native_poca_buffer import NativePocaBuffer
+        from bees_native_poca_buffer import (
+            NativePocaBuffer, NativePocaRewardKeyPrefix,
+        )
 
         native_buffer = isinstance(batch, NativePocaBuffer)
-        if not native_buffer:
+        if native_buffer:
+            value_prefix = NativePocaRewardKeyPrefix.VALUE_ESTIMATES
+            returns_prefix = NativePocaRewardKeyPrefix.RETURNS
+            baselines_prefix = NativePocaRewardKeyPrefix.BASELINES
+        else:
+            from mlagents.trainers.buffer import RewardSignalUtil
+
             from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
 
         cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
@@ -8808,14 +8815,22 @@ def install_inactive_continuous_action_masking(
             old_values = {}
             old_baseline_values = {}
             for name in self.reward_signals:
+                if native_buffer:
+                    value_key = (value_prefix, name)
+                    returns_key = (returns_prefix, name)
+                    baseline_key = (baselines_prefix, name)
+                else:
+                    value_key = RewardSignalUtil.value_estimates_key(name)
+                    returns_key = RewardSignalUtil.returns_key(name)
+                    baseline_key = RewardSignalUtil.baseline_estimates_key(name)
                 old_values[name] = ModelUtils.list_to_tensor(
-                    batch[RewardSignalUtil.value_estimates_key(name)]
+                    batch[value_key]
                 )
                 returns[name] = ModelUtils.list_to_tensor(
-                    batch[RewardSignalUtil.returns_key(name)]
+                    batch[returns_key]
                 )
                 old_baseline_values[name] = ModelUtils.list_to_tensor(
-                    batch[RewardSignalUtil.baseline_estimates_key(name)]
+                    batch[baseline_key]
                 )
         else:
             returns = cached["returns"]

@@ -36,6 +36,16 @@ class NativePocaObservationPrefix:
     NEXT_GROUP_OBSERVATION = "next_group_obs"
 
 
+class NativePocaRewardKeyPrefix:
+    """Framework-independent reward and value field prefixes."""
+
+    REWARDS = "rewards"
+    VALUE_ESTIMATES = "returns"
+    RETURNS = "returns"
+    ADVANTAGE = "advantage"
+    BASELINES = "baselines"
+
+
 _FRAMEWORK_TO_NATIVE_POCA_KEYS = {
     "groupmate_reward": NativePocaFieldKey.GROUPMATE_REWARDS,
     "group_discrete_aaction": NativePocaFieldKey.GROUP_DISCRETE_ACTION,
