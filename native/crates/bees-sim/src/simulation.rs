@@ -607,7 +607,10 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
     /// workers across unrelated experiments or the headless model backend.
     /// A new pool is fully constructed before replacing the current one.
     fn ensure_physics_pool(&mut self, workers: usize) -> Result<(), &'static str> {
-        if self.physics_pool.as_ref().is_some_and(|(capacity, _)| *capacity == workers) {
+        // Windows can request fewer workers as arenas become inactive.
+        // Retain the largest pool already created instead of tearing down
+        // and recreating persistent threads on each smaller window.
+        if self.physics_pool.as_ref().is_some_and(|(capacity, _)| *capacity >= workers) {
             return Ok(());
         }
         let pool = rayon::ThreadPoolBuilder::new()
