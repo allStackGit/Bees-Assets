@@ -213,7 +213,7 @@ class NativePocaPreallocatedField:
         dtype = np.asarray(value).dtype
         return dtype if dtype.kind in "biuf" else None
 
-    @classmethod
+    @staticmethod
     def _small_numeric_row(value):
         import numpy as np
 
