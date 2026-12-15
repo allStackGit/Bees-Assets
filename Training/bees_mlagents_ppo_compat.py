@@ -3752,6 +3752,7 @@ class _PocaCpuMinibatchPreparer:
         observation_source = _poca_select_group_prepare_source(
             self.group_source,
             indices,
+            pin_current=self.full_minibatch,
         )
         selection_seconds = time.perf_counter() - started
         dedup_started = time.perf_counter()

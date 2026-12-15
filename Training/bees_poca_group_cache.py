@@ -953,7 +953,7 @@ def _poca_group_obs_placeholders(prepared, device, dedup_plan):
     return members
 
 
-def _poca_select_group_prepare_source(source, indices):
+def _poca_select_group_prepare_source(source, indices, *, pin_current=False):
     """Select CPU observations used by group padding and row deduplication."""
 
     import numpy as np
@@ -965,10 +965,20 @@ def _poca_select_group_prepare_source(source, indices):
         source["groupmate_counts"][indices],
         dtype=np.int32,
     )
-    current_obs = [
-        tensor.index_select(0, index_tensor)
-        for tensor in source["current_obs"]
-    ]
+    def select_current(tensor):
+        if pin_current and tensor.device.type == "cpu":
+            # The CPU preparer subsequently transfers these same focal rows
+            # to CUDA. Gather into pinned memory once, retaining its NumPy
+            # view for deduplication and packing without another full copy.
+            result = torch.empty(
+                (len(indices), *tensor.shape[1:]), dtype=tensor.dtype,
+                device="cpu", pin_memory=True,
+            )
+            torch.index_select(tensor, 0, index_tensor, out=result)
+            return result
+        return tensor.index_select(0, index_tensor)
+
+    current_obs = [select_current(tensor) for tensor in source["current_obs"]]
     return {
         "current_obs": current_obs,
         "prepared_groupmate_obs": _poca_prepare_compact_group_obs(
