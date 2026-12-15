@@ -2091,7 +2091,7 @@ def main(argv=None):
     from bees_native_poca_update import native_poca_update_policy
     from bees_native_actor import NativeBeesActor
     from bees_native_policy_contract import NativeBeesBehaviorSpec, native_checkpoint_state
-    from bees_native_poca_optimizer import NativePocaOptimizer
+    from bees_native_poca_optimizer import NativePocaOptimizer, native_checkpoint_is_finite
     from native_poca_round import (
         NativePocaPolicy,
         NativePocaRound,
@@ -2215,6 +2215,13 @@ def main(argv=None):
             source.seek(0)
             if stream_sha256(source) != input_sha:
                 raise ValueError("optimizer input checkpoint changed while loading")
+            input_finite = native_checkpoint_is_finite(checkpoint, torch)
+            if learner_workers > 1:
+                input_health = [None] * learner_workers
+                torch.distributed.all_gather_object(input_health, input_finite)
+                input_finite = all(input_health)
+            if not input_finite:
+                raise ValueError("native optimizer input checkpoint contains non-finite values")
     if not reuse_resident:
         _RESIDENT_LEARNER = None
     # Key global sampling streams to the verified checkpoint so a retry is
@@ -2647,14 +2654,21 @@ def main(argv=None):
     if not source_unchanged:
         raise ValueError("native learner implementation changed during the update")
     modules = trainer.checkpoint_modules()
+    finite_state = native_checkpoint_is_finite(
+        {name: module.state_dict() for name, module in modules.items()}, torch,
+    )
+    if learner_workers == 1 and not finite_state:
+        raise ValueError("native learner produced non-finite checkpoint state")
     next_model_consensus_sha = None
     if learner_workers > 1:
         # Every rank must produce identical model and Adam checkpoint state.
         # Check only at the round boundary; the packed gradients remain
         # the sole synchronization path inside each PPO minibatch.
-        own_digest = synchronized_native_model_digest(modules, torch)
+        own_digest = synchronized_native_model_digest(modules, torch) if finite_state else None
         model_digests = [None] * learner_workers
         torch.distributed.all_gather_object(model_digests, own_digest)
+        if any(digest is None for digest in model_digests):
+            raise ValueError("native learner produced non-finite checkpoint state")
         if len(set(model_digests)) != 1:
             raise ValueError("native GPU learners disagree on final synchronized checkpoint state")
         next_model_consensus_sha = own_digest

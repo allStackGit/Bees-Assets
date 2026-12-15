@@ -988,6 +988,35 @@ class NativePocaDecayedValue:
         raise ValueError(f"unsupported native POCA schedule: {self.schedule}")
 
 
+def native_checkpoint_is_finite(state, torch):
+    """Check numeric checkpoint state with one host synchronization per device."""
+    import math
+
+    checks = {}
+
+    def visit(value):
+        if isinstance(value, torch.Tensor):
+            if value.is_floating_point() or value.is_complex():
+                checks.setdefault(value.device, []).append(
+                    torch.isfinite(value.detach()).all()
+                )
+        elif isinstance(value, dict):
+            for item in value.values():
+                if not visit(item):
+                    return False
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if not visit(item):
+                    return False
+        elif isinstance(value, float) and not math.isfinite(value):
+            return False
+        return True
+
+    if not visit(state):
+        return False
+    return all(bool(torch.stack(flags).all().item()) for flags in checks.values())
+
+
 class NativePocaOptimizer:
     """Own the native critic, Adam state, schedules and PPO update."""
 
