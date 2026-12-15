@@ -718,14 +718,10 @@ class NativePocaFieldView:
 
 
 def _compact_large_numeric_segment(field):
-    """Pack list-backed large rows; retain native preallocated row storage."""
+    """Pack large numeric rows so appended segments own stable storage."""
     import numpy as np
 
-    if isinstance(field, (
-        np.ndarray,
-        NativePocaSegmentedField,
-        NativePocaPreallocatedField,
-    )) or not len(field):
+    if isinstance(field, (np.ndarray, NativePocaSegmentedField)) or not len(field):
         return None
     first = field[0]
     if _large_numeric_row(first) is None:
