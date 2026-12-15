@@ -6,6 +6,40 @@ use minifb::{Key, KeyRepeat, Window};
 
 use super::text;
 
+fn word_class(character: char) -> u8 {
+    if character.is_whitespace() { 0 }
+    else if character.is_alphanumeric() || character == '_' { 1 }
+    else { 2 }
+}
+
+fn previous_word(value: &str, position: usize) -> usize {
+    let mut characters = value[..position].char_indices().rev().peekable();
+    while characters.peek().is_some_and(|(_, ch)| word_class(*ch) == 0) {
+        characters.next();
+    }
+    let Some((mut start, ch)) = characters.next() else { return 0; };
+    let class = word_class(ch);
+    while let Some(&(index, ch)) = characters.peek() {
+        if word_class(ch) != class { break; }
+        start = index;
+        characters.next();
+    }
+    start
+}
+
+fn next_word(value: &str, position: usize) -> usize {
+    let mut characters = value[position..].char_indices().peekable();
+    let Some(&(_, ch)) = characters.peek() else { return value.len(); };
+    let class = word_class(ch);
+    while characters.peek().is_some_and(|(_, ch)| word_class(*ch) == class) {
+        characters.next();
+    }
+    while characters.peek().is_some_and(|(_, ch)| word_class(*ch) == 0) {
+        characters.next();
+    }
+    characters.peek().map_or(value.len(), |(index, _)| position + index)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct TextCursor {
     position: usize,
@@ -65,10 +99,16 @@ impl TextCursor {
                 bees_clipboard::read_text()
             } else { None };
             let input = if control { pasted.as_deref().unwrap_or("") } else { typed };
-            for ch in input.chars().filter(|ch| !ch.is_control()) {
-                let selected = self.selection();
-                if value.len() - selected.len() + ch.len_utf8() <= limit {
-                    self.replace_selection(value, ch.encode_utf8(&mut [0; 4]));
+            if !input.is_empty() {
+                let available = limit.saturating_sub(value.len() - self.selection().len());
+                let mut replacement = String::new();
+                for ch in input.chars().filter(|ch| !ch.is_control()) {
+                    if replacement.len() + ch.len_utf8() <= available {
+                        replacement.push(ch);
+                    }
+                }
+                if !replacement.is_empty() {
+                    self.replace_selection(value, &replacement);
                     changed = true;
                 }
             }
@@ -79,12 +119,14 @@ impl TextCursor {
         } else if window.is_key_pressed(Key::End, KeyRepeat::No) {
             self.move_to(value.len(), shift);
         } else if pressed(Key::Left) {
-            let next = if !shift && !range.is_empty() { range.start } else {
+            let next = if control { previous_word(value, self.position) }
+            else if !shift && !range.is_empty() { range.start } else {
                 value[..self.position].char_indices().next_back().map_or(0, |(i, _)| i)
             };
             self.move_to(next, shift);
         } else if pressed(Key::Right) {
-            let next = if !shift && !range.is_empty() { range.end } else {
+            let next = if control { next_word(value, self.position) }
+            else if !shift && !range.is_empty() { range.end } else {
                 self.position + value[self.position..].chars().next().map_or(0, char::len_utf8)
             };
             self.move_to(next, shift);
@@ -97,14 +139,18 @@ impl TextCursor {
                 changed = true;
             } else if backspace {
                 if self.position > 0 {
-                    let previous = value[..self.position].char_indices().next_back()
-                        .map_or(0, |(i, _)| i);
+                    let previous = if control { previous_word(value, self.position) } else {
+                        value[..self.position].char_indices().next_back()
+                            .map_or(0, |(i, _)| i)
+                    };
                     value.drain(previous..self.position);
                     self.move_to(previous, false);
                     changed = true;
                 }
             } else if let Some(ch) = value[self.position..].chars().next() {
-                value.drain(self.position..self.position + ch.len_utf8());
+                let end = if control { next_word(value, self.position) }
+                    else { self.position + ch.len_utf8() };
+                value.drain(self.position..end);
                 self.anchor = None;
                 changed = true;
             }
