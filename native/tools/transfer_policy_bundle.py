@@ -23,7 +23,7 @@ from native_distributed_collection import (
     MAX_BUNDLE_RECEIPT_BYTES,
 )
 from native_training_artifacts import (
-    file_sha256, sync_directory, publish_new_file, publish_new_directory,
+    DigestWriter, file_sha256, sync_directory, publish_new_file, publish_new_directory,
 )
 
 
@@ -141,25 +141,6 @@ class DigestReader:
         self.digest.update(data)
         self.bytes_read += len(data)
         return data
-
-
-class DigestWriter:
-    """Hash the exact archive bytes as the sequential tar writer emits them."""
-    def __init__(self, stream):
-        self.stream = stream
-        self.digest = hashlib.sha256()
-        self.bytes_written = 0
-
-    def write(self, data):
-        written = self.stream.write(data)
-        if written != len(data):
-            raise OSError("incomplete native bundle archive write")
-        self.digest.update(data)
-        self.bytes_written += written
-        return written
-
-    def tell(self):
-        return self.bytes_written
 
 
 def archive_info(name, size):

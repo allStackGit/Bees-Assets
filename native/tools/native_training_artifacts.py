@@ -15,6 +15,29 @@ import uuid
 from pathlib import Path
 
 
+class DigestWriter:
+    """Hash the exact bytes written to a sequential artifact stream."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+        self.bytes_written = 0
+
+    def write(self, data):
+        written = self.stream.write(data)
+        if written != len(data):
+            raise OSError("incomplete native artifact write")
+        self.digest.update(data)
+        self.bytes_written += written
+        return written
+
+    def tell(self):
+        return self.bytes_written
+
+    def flush(self):
+        self.stream.flush()
+
+
 # Consistent measured collision work through local shards, signed remote
 # collectors, and the Experiment Hub. Historical collectors lacking these
 # counters retain unknown values; never present them as measured zeroes.

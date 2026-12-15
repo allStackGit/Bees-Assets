@@ -33,7 +33,7 @@ from policy_worker import file_sha256, stream_sha256
 from read_policy_capture import capture_frames
 from native_training_outcomes import accumulate_training_outcome, record_combat_hit
 from native_training_artifacts import (
-    sync_directory, read_pinned_rollout_list, publish_new_file, learner_runtime_sha256,
+    DigestWriter, sync_directory, read_pinned_rollout_list, publish_new_file, learner_runtime_sha256,
 )
 from native_gpu_allocation import OptimizerResourceSampler
 from native_mission_contract import (
@@ -79,6 +79,7 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
     authoritative path. Publication is create-only on Windows and Linux.
     """
     temporary = None
+    digest_writer = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w+b" if binary else "w+", encoding=None if binary else "utf-8",
@@ -86,7 +87,9 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
             dir=destination.parent, delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            writer(stream)
+            if binary:
+                digest_writer = DigestWriter(stream)
+            writer(digest_writer if binary else stream)
             stream.flush()
             os.fsync(stream.fileno())
         publish_new_file(temporary, destination)
@@ -94,6 +97,7 @@ def publish_immutable_optimizer_artifact(destination, writer, *, binary=False):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+    return digest_writer.digest.hexdigest() if digest_writer is not None else None
 
 
 def _agent_decision_periods(context, agents):
@@ -2655,7 +2659,7 @@ def main(argv=None):
         # and the full group can be restarted as a fresh attempt.
         torch.distributed.barrier()
     next_checkpoint = args.output / "checkpoint.pt"
-    publish_immutable_optimizer_artifact(
+    next_sha = publish_immutable_optimizer_artifact(
         next_checkpoint,
         lambda stream: torch.save(
             native_checkpoint_state(modules, native_settings.network_settings.deterministic),
@@ -2677,7 +2681,6 @@ def main(argv=None):
         }
     else:
         learner_slots = {args.learner_slot}
-    next_sha = file_sha256(next_checkpoint)
     # A published checkpoint lineage must be transferable to a different
     # machine (and still runnable after old attempt directories are moved).
     # Source opponent paths can point into older rounds or even other Windows
