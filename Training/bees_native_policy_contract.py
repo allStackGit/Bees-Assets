@@ -131,6 +131,14 @@ def configure_native_device(device, *, threads=None):
 def default_device():
     if _NATIVE_DEVICE is not None:
         return _NATIVE_DEVICE
-    from mlagents.torch_utils import default_device as legacy_device
+    # Legacy callers may already have selected a device through ML-Agents.
+    # Reuse that selection when present without importing its trainer stack
+    # into native-only processes.
+    import sys
 
-    return legacy_device()
+    legacy = sys.modules.get("mlagents.torch_utils")
+    if legacy is not None:
+        return legacy.default_device()
+    import torch
+
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
