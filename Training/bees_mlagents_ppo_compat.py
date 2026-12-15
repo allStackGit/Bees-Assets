@@ -6073,7 +6073,7 @@ def _prepare_poca_observation_union(chunks):
     return chunks.finish_segmented(),time.perf_counter()-started
 
 
-def _preload_poca_observation_pool(cache, device, workspace, batch_size):
+def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, build_lookup=False):
     """Overlap the largest immutable transfer with the preceding update.
 
     The CPU cache remains authoritative until exact FIFO admission. Only
@@ -6109,6 +6109,11 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size):
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device)
+                if (build_lookup and type(resident) is CompactObservationPool
+                        and cache.get("_dual_focal_presence") is not None
+                        and _poca_dual_options_compatible()):
+                    remaining,_ = torch.cuda.mem_get_info(device)
+                    resident.prepare_resident_feature_lookup(max(0,remaining-2*reserve))
             stream.synchronize()
         except torch.cuda.OutOfMemoryError:
             stream.synchronize()
@@ -6121,14 +6126,15 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size):
 
 def _prepare_poca_static_lookahead(optimizer, source, observation_future,
                                    preload_device=None, workspace=None, batch_size=0,
-                                   active_update=None):
+                                   active_update=None, build_lookup=False):
     """Assemble immutable numerical fields and overlap observation residency."""
     started = time.perf_counter()
     try:
         cache = _build_poca_static_tensor_cache(optimizer,source,
                                                 observation_future=observation_future)
         if active_update is not None and not active_update.done():
-            _preload_poca_observation_pool(cache,preload_device,workspace,batch_size)
+            _preload_poca_observation_pool(cache,preload_device,workspace,batch_size,
+                                           build_lookup=build_lookup)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
@@ -6526,7 +6532,8 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
         # The preload stream has completed. Record consumption on the
         # update stream so allocator reuse cannot race its final kernels.
         consumer = torch.cuda.current_stream(device)
-        for tensor in (preloaded.values,preloaded._device_offsets,preloaded._device_positions):
+        for tensor in (preloaded.values,preloaded._device_offsets,preloaded._device_positions,
+                       getattr(preloaded,"_resident_feature_lookup",None)):
             if tensor is not None:
                 tensor.record_stream(consumer)
         source = dict(cache)
@@ -13319,7 +13326,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                           and not secondary_learner_share() else None)
         workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union,
-                                 preload_device,workspace,int(trainer.hyperparameters.batch_size),active)
+                                 preload_device,workspace,int(trainer.hyperparameters.batch_size),active,
+                                 trainer.hyperparameters.num_epoch>1)
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
 
     def _schedule_poca_value_input(trainer, step, boundary):
@@ -14741,7 +14749,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 reserve,comparable = _poca_workspace_reserve(
                     getattr(self.optimizer,"_bees_single_device_workspace",None),
                     workspace_shape,total)
-                if comparable:
+                existing_lookup = getattr(pool,"_resident_feature_lookup",None)
+                if existing_lookup is not None:
+                    device_cache["bytes"] += existing_lookup.numel()*existing_lookup.element_size()
+                elif comparable:
                     reusable = (max(0,torch.cuda.memory_reserved(pool.device)
                                     -torch.cuda.memory_allocated(pool.device))
                                 if sys.platform.startswith("linux")
