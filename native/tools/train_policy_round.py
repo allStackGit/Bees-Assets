@@ -890,11 +890,16 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
                     log.write('{"kind":"native_rollout_worker_restart"}\n')
                     log.flush()
                 worker_command = [*command, str(config_path)]
+                worker_environment = rollout_worker_environment(
+                    gpu_ids, gpu_mask, index, leased_gpu_inference, leased_gpu_count,
+                )
+                if sys.platform == "linux" and command[0] != "cargo":
+                    # The compiled rollout can retire if this supervisor is
+                    # killed before it can clean up its owned process groups.
+                    worker_environment["BEES_NATIVE_ROLLOUT_PARENT_PID"] = str(os.getpid())
                 worker_options = dict(
                     stdout=log, stderr=subprocess.STDOUT if log is not None else None,
-                    env=rollout_worker_environment(
-                        gpu_ids, gpu_mask, index, leased_gpu_inference, leased_gpu_count,
-                    ),
+                    env=worker_environment,
                 )
                 if os.name == "nt":
                     processes[index], job = start_windows_owned_process(
