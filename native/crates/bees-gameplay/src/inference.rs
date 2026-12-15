@@ -215,6 +215,9 @@ pub struct NativeLevelInferenceBatch {
     /// Current cohort identity scratch. Retaining only these worlds' row
     /// caches bounds memory when a batch instance is reused for new arenas.
     live_world_ids: std::collections::HashSet<WorldId>,
+    /// Preserve cohort order so the common unchanged-cohort batch avoids
+    /// rebuilding membership and pruning maps on every inference pass.
+    cohort_world_order: Vec<WorldId>,
     routes: Vec<NativePolicyRoute>,
     /// Source MA-POCA Agent identity per inference row, distinct from
     /// PolicyAgentKey.agent which is always the current physical ship.
@@ -283,15 +286,41 @@ impl NativeLevelInferenceBatch {
         world_ids: I,
     ) -> Result<(), NativeInferenceError>
     where
-        I: ExactSizeIterator<Item = WorldId>,
+        I: ExactSizeIterator<Item = WorldId> + Clone,
     {
-        self.live_world_ids.clear();
-        self.live_world_ids
-            .try_reserve(world_ids.len())
-            .map_err(|_| NativeInferenceError::Batch(PolicyBatchError::AllocationFailed))?;
-        self.live_world_ids.extend(world_ids);
+        let count = world_ids.len();
+        let same_cohort = count == self.cohort_world_order.len() &&
+            world_ids.clone().zip(self.cohort_world_order.iter().copied())
+                .all(|(current, previous)| current == previous);
+        self.clear_batch_fields();
+        if same_cohort {
+            for rows in self.world_rows.values_mut() {
+                rows.clear();
+            }
+            return Ok(());
+        }
 
-        self.clear();
+        let allocation_error = ||
+            NativeInferenceError::Batch(PolicyBatchError::AllocationFailed);
+        self.cohort_world_order
+            .try_reserve(count.saturating_sub(self.cohort_world_order.len()))
+            .map_err(|_| allocation_error())?;
+        self.live_world_ids
+            .try_reserve(count.saturating_sub(self.live_world_ids.len()))
+            .map_err(|_| allocation_error())?;
+        self.cohort_world_order.clear();
+        self.live_world_ids.clear();
+        self.cohort_world_order.extend(world_ids.clone());
+        self.live_world_ids.extend(world_ids);
+        let live_world_ids = &self.live_world_ids;
+        self.world_rows.retain(|world, rows| {
+            if live_world_ids.contains(world) {
+                rows.clear();
+                true
+            } else {
+                false
+            }
+        });
         Ok(())
     }
 
