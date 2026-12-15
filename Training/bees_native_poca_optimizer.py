@@ -899,7 +899,9 @@ def native_poca_prepare_return_batch(trainer, trajectories, buffers, values, bas
         if not np.isfinite(advantages).all():
             raise ValueError(f"native POCA advantages overflowed for {name!r}")
         if combined_advantages is None:
-            combined_advantages = advantages.copy()
+            # A single signal already is the combined advantage. Both fields
+            # borrow these rows until they are copied into update storage.
+            combined_advantages = advantages if len(signals) == 1 else advantages.copy()
         else:
             np.add(combined_advantages, advantages, out=combined_advantages)
         offset = 0
@@ -907,7 +909,8 @@ def native_poca_prepare_return_batch(trainer, trajectories, buffers, values, bas
             rows = slice(offset, offset + length)
             prepared[index][name] = totals[index], returns[rows], advantages[rows]
             offset += length
-    np.divide(combined_advantages, np.float32(len(signals)), out=combined_advantages)
+    if len(signals) > 1:
+        np.divide(combined_advantages, np.float32(len(signals)), out=combined_advantages)
     if not np.isfinite(combined_advantages).all():
         raise ValueError("native POCA combined advantages overflowed")
     result = []
