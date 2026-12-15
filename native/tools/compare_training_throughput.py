@@ -95,6 +95,23 @@ def end_to_end_seconds(record, rounds):
     return positive_seconds(record.get("wall_seconds"))
 
 
+def sustained_round_comparison(native, unity, native_seconds, unity_seconds):
+    """Compare every measured collection/optimizer round when both sides provide it."""
+    if len(native) < 2 or not all("collection_plus_optimizer_wall_seconds" in row
+               for rows in (native, unity) for row in rows):
+        return None
+    left = [positive_seconds(row["collection_plus_optimizer_wall_seconds"]) for row in native]
+    right = [positive_seconds(row["collection_plus_optimizer_wall_seconds"]) for row in unity]
+    if (not math.isclose(sum(left), native_seconds, rel_tol=1e-6, abs_tol=1e-6) or
+            not math.isclose(sum(right), unity_seconds, rel_tol=1e-6, abs_tol=1e-6)):
+        raise ValueError("per-round timings do not sum to the measured collection/optimizer time")
+    rounds = [{"round": index, "speedup": baseline / current}
+              for index, (current, baseline) in enumerate(zip(left, right), 1)]
+    minimum = min(row["speedup"] for row in rounds)
+    return {"scope": SCOPE, "minimum_round_speedup": minimum,
+            "all_rounds_meet_5x": minimum >= 5, "rounds": rounds}
+
+
 def compare(progress, progress_sha, native_identity, unity):
     if (native_identity.get("kind") != "native_training_measurement_identity" or
             native_identity.get("schema_version") != 1 or
@@ -134,6 +151,9 @@ def compare(progress, progress_sha, native_identity, unity):
     unity_total = end_to_end_seconds(unity.get("end_to_end"), len(native_rounds))
     full_speedup = (unity_total / native_total
                     if native_total is not None and unity_total is not None else None)
+    sustained = sustained_round_comparison(
+        progress["rounds"], unity["rounds"], native_seconds, unity_seconds,
+    )
     return {
         "kind": "training_throughput_comparison", "scope": SCOPE,
         "equivalence_basis": "matching_operator_declared_inventory_and_learning_contract",
@@ -149,6 +169,7 @@ def compare(progress, progress_sha, native_identity, unity):
         "unity_end_to_end_wall_seconds": unity_total,
         "end_to_end_speedup": full_speedup,
         "meets_5x_on_declared_workload": (full_speedup >= 5 if full_speedup is not None else None),
+        "sustained_collection_optimizer": sustained,
         "learning_effectiveness_verified": False,
     }
 

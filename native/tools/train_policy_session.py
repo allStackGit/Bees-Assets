@@ -1735,6 +1735,15 @@ def progress_snapshot(completed, target, evaluations=None, baseline_holdout=None
            "learner_mission_success_rate" in baseline_holdout
         else None
     )
+    # Distributed collector wall times overlap. Only the verified fleet
+    # window can supply the collection part of a per-round critical path.
+    collection_by_round = (
+        {row["round"]: row["work_order_to_last_receipt_wall_seconds"]
+         for row in fleet_window["rounds"]}
+        if fleet_window is not None else
+        {index: record["rollout_metrics"]["wall_seconds"]
+         for index, (_, record) in enumerate(completed, 1)}
+    )
     return {
         "schema_version": 1, "kind": "native_training_session_progress",
         "evaluated_rounds": len(evaluations),
@@ -1969,6 +1978,9 @@ def progress_snapshot(completed, target, evaluations=None, baseline_holdout=None
              "stage_serialized_arenas":
                  record["rollout_metrics"].get("parallel_stage_id_serialized_arenas"),
              "optimizer_input_steps": record["learner_metrics"]["optimizer_input_steps"],
+             **({"collection_plus_optimizer_wall_seconds":
+                     collection_by_round[index] + record["learner_metrics"]["total_wall_seconds"]}
+                if fully_measured and index in collection_by_round else {}),
              **({
                  "optimizer_buffer_size": record["learner_metrics"]["optimizer_buffer_size"],
                  "optimizer_buffer_capacity_steps":
