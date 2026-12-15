@@ -240,8 +240,19 @@ def run_stage(command, diagnostic_path):
                 job.close()
                 process.wait()
 
+        stage_command = command
+        environment = None
+        if sys.platform == "linux":
+            # Even an uncatchable controller exit must notify the stage
+            # leader. The launcher execs in place, including for torchrun.
+            environment = os.environ.copy()
+            environment["BEES_NATIVE_SESSION_PARENT_PID"] = str(os.getpid())
+            stage_command = [
+                sys.executable, str(Path(__file__).with_name("native_windows_rollout_job.py")),
+                "--exec-owned", *command,
+            ]
         process = subprocess.Popen(
-            command, stdout=stdout,
+            stage_command, stdout=stdout, env=environment,
             stderr=subprocess.STDOUT if stdout is not None else None,
             start_new_session=True,
         )

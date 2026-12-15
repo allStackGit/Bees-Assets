@@ -12,7 +12,6 @@ import os
 import re
 from pathlib import Path
 import tempfile
-import subprocess
 import sys
 
 if __name__ == "__main__":
@@ -32,6 +31,9 @@ from transfer_policy_bundle import (
     checked_order, verify_bundle_files,
 )
 from native_bundle_receiver import upload_bundle_archive
+from native_windows_rollout_job import (
+    bind_linux_session_parent, owned_process_signals, run_owned_native_process,
+)
 
 
 
@@ -393,7 +395,9 @@ def main():
                 "rollout_workers": job["rollout_workers"],
                 "resuming": resume,
             }), flush=True)
-            subprocess.run(command, check=True)
+            # The round owns stage groups outside this process group. Let it
+            # unwind on shutdown so those groups are retired as well.
+            run_owned_native_process(command, cooperative=True)
         receipt_path = (
             output / "rollout-bundle.json" if inbox is None
             else inbox / delivered_name / "rollout-bundle.json"
@@ -460,4 +464,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with owned_process_signals():
+        bind_linux_session_parent()
+        main()

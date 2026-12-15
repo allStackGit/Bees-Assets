@@ -14,6 +14,7 @@ import subprocess
 import signal
 import sys
 import threading
+import time
 
 
 @contextmanager
@@ -295,7 +296,7 @@ def start_windows_owned_process(command, **kwargs):
         raise
 
 
-def run_owned_native_process(command, **kwargs):
+def run_owned_native_process(command, *, cooperative=False, **kwargs):
     """Run one native host and own every descendant until it is reaped.
 
     A completed Rust parent must not leave a resident policy subprocess
@@ -303,6 +304,12 @@ def run_owned_native_process(command, **kwargs):
     model protocol ownership; this only manages OS process lifetimes.
     """
     if os.name != "nt":
+        if cooperative and sys.platform == "linux":
+            # The Python child installs a parent-death signal and unwinds
+            # its own separately owned stage groups if this supervisor dies.
+            environment = dict(kwargs.get("env") or os.environ)
+            environment["BEES_NATIVE_SESSION_PARENT_PID"] = str(os.getpid())
+            kwargs["env"] = environment
         # A separate POSIX session gives the supervisor one owned process
         # group, rather than relying on the parent Rust PID alone.
         process = subprocess.Popen(command, start_new_session=True, **kwargs)
@@ -314,6 +321,22 @@ def run_owned_native_process(command, **kwargs):
                     os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
                 else:
                     process.wait()
+            except BaseException:
+                if cooperative and all(hasattr(os, name) for name in (
+                        "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")):
+                    # Give the child time to retire its own process groups.
+                    # Keep its PID reserved until the final group cleanup.
+                    try:
+                        os.kill(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline:
+                        if os.waitid(os.P_PID, process.pid,
+                                     os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                            break
+                        time.sleep(0.05)
+                raise
             finally:
                 try:
                     # Only this invocation's process group is owned here.
@@ -336,3 +359,13 @@ def run_owned_native_process(command, **kwargs):
         # simulator. Never scan machine-wide PIDs or kill another session.
         job.close()
         process.wait()
+
+
+if __name__ == "__main__":
+    # Linux stage launcher. exec preserves the parent-death signal for the
+    # actual stage leader, including torchrun, without using preexec_fn in
+    # a potentially multithreaded controller.
+    if sys.platform != "linux" or len(sys.argv) < 3 or sys.argv[1] != "--exec-owned":
+        raise SystemExit("expected --exec-owned COMMAND on Linux")
+    bind_linux_session_parent()
+    os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
