@@ -4261,6 +4261,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const completeExportUnavailable=completeJobExportActive||
             (project==='bees'&&!legacyBeesCoordinator);
         $('hub-compare-export-full').disabled=completeExportUnavailable||!runs.length;
+        $('hub-compare-export-episodes').closest('label').hidden=
+            !['bees_native','bees_rollout'].includes(project);
         const latest=latestComparisonJob(runs.map(run=>run.job));
         const latestButton=$('hub-compare-export-latest');
         latestButton.disabled=completeExportUnavailable||!latest;
@@ -6152,6 +6154,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const fullEpisodes=document.createElement('input');
         fullEpisodes.type='checkbox';
         fullEpisodesLabel.title='Include individual Bees episode records in the ZIP. The default compact export retains cumulative gameplay metrics, performance history, errors and evaluations.';
+        fullEpisodesLabel.hidden=!['bees_native','bees_rollout'].includes(job.project_id);
         fullEpisodesLabel.append(fullEpisodes,document.createTextNode(' Full episode records (large)'));
         const control=button('Export run logs',async()=>{
             message.hidden=false;
