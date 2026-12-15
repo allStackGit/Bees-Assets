@@ -234,7 +234,7 @@ fn trace_error(message: &'static str) -> io::Error {
 // A HiveMind trace frame is already limited to 8 MiB. Allow room for
 // the surrounding record and level manifest without trusting a corrupt
 // file to allocate unbounded memory before replay validation starts.
-const MAX_TRACE_RECORD_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_TRACE_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_record(reader: &mut BufReader<File>, line: &mut String)
     -> io::Result<Option<TraceRecord>>

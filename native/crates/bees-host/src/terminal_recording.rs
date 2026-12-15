@@ -13,6 +13,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use bees_host::checkpoint_file::{CheckpointFileError, NativeHostCheckpointFile};
+use bees_host::player_trace::MAX_TRACE_RECORD_BYTES;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -107,7 +108,7 @@ pub(super) fn complete_committed_recording(run: &Path)
         if length >= 64 {
             file.seek(SeekFrom::Start(length.saturating_sub(4096)))?;
             let mut tail = Vec::new();
-            file.read_to_end(&mut tail)?;
+            (&mut file).take(4096).read_to_end(&mut tail)?;
             if let Some(row) = tail.rsplit(|&byte| byte == b'\n')
                 .find(|row| !row.iter().all(u8::is_ascii_whitespace))
             {
@@ -179,8 +180,11 @@ pub(super) fn complete_committed_recording(run: &Path)
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = reader.read_line(&mut line)?;
+        let bytes = (&mut reader).take(MAX_TRACE_RECORD_BYTES + 1).read_line(&mut line)?;
         if bytes == 0 { break; }
+        if bytes as u64 > MAX_TRACE_RECORD_BYTES {
+            return Err(invalid("native replay record exceeds maximum size").into());
+        }
         if !line.ends_with('\n') {
             // A crash may interrupt only the final footer after the
             // immutable receipt. Never accept a partial input record.
