@@ -6599,26 +6599,18 @@ def _poca_copy_fixed_tensor(value, device, storage, path, *, non_blocking=False)
     return target
 
 
-def _poca_move_fixed_columns(value,device,storage,*,non_blocking=False,path=()):
-    from mlagents.torch_utils import torch
-    if isinstance(value,torch.Tensor):
-        return _poca_copy_fixed_tensor(value,device,storage,path,non_blocking=non_blocking)
-    def move(key,child):
-        return _poca_move_fixed_columns(child,device,storage,non_blocking=non_blocking,
-                                        path=path+(key,))
-    if isinstance(value,dict):
-        return {key:move(key,child) for key,child in value.items()}
-    if isinstance(value,list):
-        return [move(key,child) for key,child in enumerate(value)]
-    if isinstance(value,tuple):
-        return tuple(move(key,child) for key,child in enumerate(value))
-    return value
+def _poca_fixed_transfer_bytes(columns):
+    # Count actual destinations, even if two source views alias.
+    return sum(tensor.numel()*tensor.element_size()
+               for _,tensor in _poca_fixed_tensor_leaves(columns))
 
 
 def _poca_discard_idle_storage(optimizer,index):
-    if optimizer is not None:
-        getattr(optimizer,"_bees_idle_observation_storage",{}).pop(index,None)
-        getattr(optimizer,"_bees_idle_fixed_storage",{}).pop(index,None)
+    if optimizer is None:
+        return False
+    observations = getattr(optimizer,"_bees_idle_observation_storage",{}).pop(index,None)
+    fixed = getattr(optimizer,"_bees_idle_fixed_storage",{}).pop(index,None)
+    return bool(observations or fixed)
 
 
 def _poca_retire_device_storage(optimizer,pool,fixed_storage,index,reserve):
@@ -6679,7 +6671,7 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
     # These inputs are fixed by FIFO admission. Scalar targets and
     # normalization weights remain on the host until the final critic pass.
     fixed = _poca_fixed_columns(cache,static=True)
-    fixed_bytes = _poca_tensor_cache_nbytes(fixed)
+    fixed_bytes = _poca_fixed_transfer_bytes(fixed)
     with torch.cuda.device(device):
         storage, credit = _poca_take_observation_storage(optimizer,pool,device)
         fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,fixed,device)
@@ -6707,7 +6699,7 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device,storage=storage)
-                resident_fixed = _poca_move_fixed_columns(fixed,device,fixed_storage,non_blocking=True)
+                resident_fixed = _poca_move_cache_tensors(fixed,device,storage=fixed_storage,non_blocking=True)
                 if (build_lookup and type(resident) is CompactObservationPool
                         and cache.get("_dual_focal_presence") is not None
                         and _poca_dual_options_compatible()):
@@ -6925,7 +6917,7 @@ def _poca_promote_cache(cache,device,*,critic_spans=None,fixed_storage=None):
         static = _poca_fixed_columns(value,static=True)
         moved = _poca_move_cache_tensors(
             {key:child for key,child in value.items() if key not in static},device)
-        moved.update(_poca_move_fixed_columns(static,device,fixed_storage))
+        moved.update(_poca_move_cache_tensors(static,device,storage=fixed_storage))
         moved["_bees_fixed_storage"] = fixed_storage
         return moved
 
@@ -6957,25 +6949,23 @@ def _poca_promote_cache(cache,device,*,critic_spans=None,fixed_storage=None):
     return promoted
 
 
-def _poca_move_cache_tensors(value, device, *, non_blocking=False):
-    """Recursively move tensor storage, leaving numpy metadata on CPU."""
-
+def _poca_move_cache_tensors(value, device, *, non_blocking=False,storage=None,path=()):
+    """Move tensor storage, optionally reusing completed fixed allocations."""
     from mlagents.torch_utils import torch
     from bees_poca_compact_observations import CompactObservationPool
-    if isinstance(value, CompactObservationPool):
+    if isinstance(value,CompactObservationPool):
         return value.to(device)
-    if isinstance(value, torch.Tensor):
-        return transfer_tensor(value, device, non_blocking=(
-            non_blocking and value.device.type=="cpu" and value.is_pinned()))
-    if isinstance(value, dict):
-        return {key:_poca_move_cache_tensors(child,device,non_blocking=non_blocking)
-                for key,child in value.items()}
-    if isinstance(value, list):
-        return [_poca_move_cache_tensors(child,device,non_blocking=non_blocking)
-                for child in value]
-    if isinstance(value, tuple):
-        return tuple(_poca_move_cache_tensors(child,device,non_blocking=non_blocking)
-                     for child in value)
+    if isinstance(value,torch.Tensor):
+        return _poca_copy_fixed_tensor(value,device,storage,path,non_blocking=non_blocking)
+    def move(key,child):
+        return _poca_move_cache_tensors(child,device,non_blocking=non_blocking,
+                                        storage=storage,path=path+(key,))
+    if isinstance(value,dict):
+        return {key:move(key,child) for key,child in value.items()}
+    if isinstance(value,list):
+        return [move(key,child) for key,child in enumerate(value)]
+    if isinstance(value,tuple):
+        return tuple(move(key,child) for key,child in enumerate(value))
     return value
 
 
@@ -7049,6 +7039,9 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # Drop the tuple reference too, so rejected previews can free storage.
     del preload
     cache_bytes = _poca_tensor_cache_nbytes(cache)
+    static_columns = _poca_fixed_columns(cache,static=True)
+    cache_bytes += max(0,_poca_fixed_transfer_bytes(static_columns)
+                       -_poca_tensor_cache_nbytes(static_columns))
     device = default_device()
     group_cache = cache.get("groupmate_obs")
     group_cache_bytes = _poca_group_obs_cache_nbytes(group_cache)
@@ -7102,8 +7095,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # is admitted. Never let it reduce the active optimizer's reserve.
     preloaded_bytes = 0
     if (preloaded is not None and shared_pool and preloaded.device==device
-            and preloaded.shape==cache["current_obs"][0].shape
-            and cache_bytes-preloaded.device_bytes-preloaded_fixed_bytes+reserve_bytes<=free_bytes):
+            and preloaded.shape==cache["current_obs"][0].shape):
         preloaded_bytes = preloaded.device_bytes+preloaded_fixed_bytes
     else:
         preloaded = None
@@ -7126,8 +7118,15 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
             fixed_storage = claimed
         elif claimed:
             fixed_storage.update(claimed)
+    if not shared_pool:
+        _poca_discard_idle_storage(optimizer,device_index)
     needed_bytes = max(0,cache_bytes-preloaded_bytes-credit-fixed_credit)
     requested = needed_bytes + (group_cache_bytes if group_candidate else 0)
+    # Claiming compatible buffers or dropping incompatible ones changes
+    # allocator availability. Sample after that decision, not before it.
+    allocated_bytes = int(torch.cuda.memory_allocated(device_index))
+    reserved_bytes = int(torch.cuda.memory_reserved(device_index))
+    allocator_reusable_bytes = max(0,reserved_bytes-allocated_bytes)
     # Eager Linux allocations can reuse this process's cached blocks,
     # just as the primary lookahead does. Do not repeatedly release the
     # whole allocator solely because its warm workspace is not counted as
@@ -7135,11 +7134,18 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # private pools and WDDM; those reserved bytes may not be reusable.
     reuse_allocator = (sys.platform.startswith("linux")
                        and not _POCA_OPTIMIZATIONS.cuda_graphs)
+    if requested+reserve_bytes>free_bytes+(allocator_reusable_bytes if reuse_allocator else 0):
+        # A spare for the following lookahead must never force this update
+        # off its fast path. Its unclaimed storage can be evicted safely.
+        if _poca_discard_idle_storage(optimizer,device_index):
+            allocated_bytes = int(torch.cuda.memory_allocated(device_index))
+            reserved_bytes = int(torch.cuda.memory_reserved(device_index))
+            allocator_reusable_bytes = max(0,reserved_bytes-allocated_bytes)
     if (not reuse_allocator
             and not isinstance(group_cache, _PocaRaggedGroupObs)
             and requested + reserve_bytes > free_bytes
             and allocator_reusable_bytes > 0
-            and (cache_bytes + reserve_bytes <= free_bytes + allocator_reusable_bytes)):
+            and (requested + reserve_bytes <= free_bytes + allocator_reusable_bytes)):
         cleanup_started = time.perf_counter()
         torch.cuda.empty_cache()
         result["empty_cache_seconds"] = time.perf_counter() - cleanup_started
@@ -7164,20 +7170,20 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
 
     cpu_fixed = _poca_fixed_source(cache) if retain_cpu_source else None
     if needed_bytes > max(0, int(admission_free) - int(reserve_bytes)):
-        storage = fixed_storage = None
+        storage = fixed_storage = preloaded = None
+        preloaded_fixed = {}
+        if reuse_allocator:
+            admission_free = free_bytes+max(0,torch.cuda.memory_reserved(device_index)
+                                             -torch.cuda.memory_allocated(device_index))
         # A wide compact pool need not force the small action, return and
         # mask tensors back through PCIe every epoch. Preserve the immutable
         # CPU observation pool and its group aliases; promote only fixed
         # fields when the measured workspace leaves room.
         if isinstance(cache["current_obs"][0], CompactObservationPool):
-            fixed = {key: cache[key] for key in (
-                "continuous_actions", "discrete_actions", "group_continuous",
-                "group_discrete", "action_masks", "loss_masks", "advantages",
-                "old_log_probs", "returns", "old_values", "old_baselines",
-                "movement_activity", "compact_group_actions", "dimension_mask", "sample_weights",
-                "_admitted_scalar_pack",
-            ) if key in cache}
-            fixed_bytes = _poca_tensor_cache_nbytes(fixed)
+            fixed = _poca_fixed_columns(cache)
+            fixed_bytes = _poca_fixed_transfer_bytes(fixed)
+            if "_admitted_scalar_pack" in cache:
+                fixed["_admitted_scalar_pack"] = cache["_admitted_scalar_pack"]
             if 0 < fixed_bytes <= max(0, int(admission_free) - int(reserve_bytes)):
                 started = time.perf_counter()
                 try:
@@ -7533,10 +7539,10 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
     fixed = _poca_fixed_columns(fixed_source)
     if (fixed and all(t.device.type=="cpu" for _,t in _poca_fixed_tensor_leaves(fixed))):
         fixed_storage,fixed_credit = _poca_take_fixed_storage(optimizer,fixed,secondary)
-        fixed_bytes = _poca_tensor_cache_nbytes(fixed)
+        fixed_bytes = _poca_fixed_transfer_bytes(fixed)
         if fixed_bytes-fixed_credit<=room:
             try:
-                resident_fixed = _poca_move_fixed_columns(fixed,secondary,fixed_storage)
+                resident_fixed = _poca_move_cache_tensors(fixed,secondary,storage=fixed_storage)
             except torch.cuda.OutOfMemoryError:
                 fixed_storage = None
             else:
@@ -10669,13 +10675,21 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     from mlagents.torch_utils import torch
     from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
 
+    def reject():
+        # Unknown headroom cannot authorize idle residency. The caller
+        # already owns the secondary lease, so unused blocks can be returned.
+        if _poca_discard_idle_storage(optimizer,1):
+            with torch.cuda.device(1):
+                torch.cuda.empty_cache()
+        return False
+
     root, job = os.environ.get(ROOT_ENV), os.environ.get(JOB_ENV)
     if not root or not job:
-        return False
+        return reject()
     try:
         path = Path(root) / "inference-live.json"
         if path.stat().st_size > 8192:
-            return False
+            return reject()
         inference = json.loads(path.read_text())
         peak = inference["gpu_allocator_peak_bytes"]
         resident = inference["gpu_allocator_reserved_bytes"]
@@ -10684,13 +10698,13 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
                 or inference["unmanaged_gpu_provider"]
                 or type(peak) is not int or peak <= 0
                 or type(resident) is not int or resident < 0):
-            return False
+            return reject()
     except (OSError, ValueError, TypeError, KeyError):
-        return False
+        return reject()
 
     free, total = torch.cuda.mem_get_info(1)
     if peak > total or resident > total:
-        return False
+        return reject()
     # Keep the measured inference working set plus growth headroom available.
     # Already resident inference memory is included in the driver's used
     # bytes, so reserve only the additional demand, not the whole working set.
@@ -10703,7 +10717,7 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     workspace = getattr(optimizer, "_bees_single_device_workspace", None)
     _, comparable = _poca_workspace_reserve(workspace, shape, total)
     if not comparable:
-        return False
+        return reject()
     model_bytes = getattr(optimizer, "_bees_secondary_model_bytes", None)
     if model_bytes is None:
         model_bytes = sum(p.numel()*p.element_size()
@@ -10716,14 +10730,14 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
         # useful compute or asking inference to surrender any headroom.
         _poca_discard_idle_storage(optimizer,1)
         allocated = torch.cuda.memory_allocated(1)
-    if allocated+request_bytes > budget:
-        # If a previously borrowed allocator cache is holding back inference,
-        # return unused blocks even when this new request cannot be admitted.
-        if free < inference_reserve and reserved > allocated:
+    if (free<inference_reserve or reserved>budget) and reserved>allocated:
+        with torch.cuda.device(1):
             torch.cuda.empty_cache()
+        free,_ = torch.cuda.mem_get_info(1)
+        reserved = torch.cuda.memory_reserved(1)
+        budget = min(total,max(0,free+reserved-inference_reserve))
+    if allocated+request_bytes>budget:
         return False
-    if reserved > budget:
-        torch.cuda.empty_cache()
     previous = getattr(optimizer, "_bees_secondary_budget", None)
     if previous != budget:
         # PyTorch 2.8's native caching allocator calls SetDevice(1)
@@ -15818,7 +15832,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if diagnostics_enabled:
             print("[Bees PPO cache promotion] "
                   f"wall_seconds={promotion_seconds:.6f} "
-                  f"copy_seconds={device_cache['copy_seconds']:.6f}", flush=True)
+                  f"copy_seconds={device_cache['copy_seconds']:.6f} "
+                  f"reused_bytes={device_cache.get('reused_bytes',0)}", flush=True)
         from mlagents.torch_utils import default_device, torch
         _poca_pack_resident_scalar_fields(tensor_cache)
         # A resident compact pool already owns the exact input features.
