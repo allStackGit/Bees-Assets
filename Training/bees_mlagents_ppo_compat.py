@@ -1133,7 +1133,16 @@ def _compact_factorized_poca_buffer_group_observations(buffer):
     """
 
     import numpy as np
-    from mlagents.trainers.trajectory import GroupObsUtil
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(buffer, NativePocaBuffer):
+        group_observation_key = lambda index: (
+            NativePocaObservationPrefix.GROUP_OBSERVATION, index,
+        )
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil
+        group_observation_key = GroupObsUtil.get_name_at
     from bees_mlagents_factorized_poca import (
         GROUP_COMPACT_WIDTH,
         compact_group_observation_numpy,
@@ -2765,7 +2774,16 @@ def _build_poca_group_obs_cache(
 
     import numpy as np
     from mlagents.torch_utils import torch
-    from mlagents.trainers.trajectory import GroupObsUtil
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(buffer, NativePocaBuffer):
+        group_observation_key = lambda index: (
+            NativePocaObservationPrefix.GROUP_OBSERVATION, index,
+        )
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil
+        group_observation_key = GroupObsUtil.get_name_at
     from bees_mlagents_structured_policy import (
         EPISODE_PROGRESS_INDEX,
         FACTION_INDEX,
@@ -2786,7 +2804,7 @@ def _build_poca_group_obs_cache(
     size = int(counts.shape[0])
     max_groupmates = int(counts.max()) if counts.size else 0
     fields = tuple(
-        buffer[GroupObsUtil.get_name_at(index)]
+        buffer[group_observation_key(index)]
         for index in range(len(policy.behavior_spec.observation_specs))
     )
     if max_groupmates <= 0:
@@ -3296,12 +3314,71 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
 
     import numpy as np
     from mlagents.torch_utils import torch
-    from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
-    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
-    from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import (
-        ExtrinsicRewardProvider,
+    from bees_native_poca_buffer import (
+        NativePocaBuffer,
+        NativePocaFieldKey as FieldKey,
+        NativePocaObservationPrefix as ObservationPrefix,
+        NativePocaRewardKeyPrefix as RewardPrefix,
     )
     from bees_native_poca_optimizer import NativePocaExtrinsicRewardProvider
+
+    native_buffer = isinstance(buffer, NativePocaBuffer)
+    if native_buffer:
+        field_keys = {
+            "continuous_log_probs": FieldKey.CONTINUOUS_LOG_PROBS,
+            "discrete_log_probs": FieldKey.DISCRETE_LOG_PROBS,
+            "continuous_action": FieldKey.CONTINUOUS_ACTION,
+            "discrete_action": FieldKey.DISCRETE_ACTION,
+            "action_mask": FieldKey.ACTION_MASK,
+            "masks": FieldKey.MASKS,
+            "advantages": FieldKey.ADVANTAGES,
+            "group_continuous_action": FieldKey.GROUP_CONTINUOUS_ACTION,
+            "group_discrete_action": FieldKey.GROUP_DISCRETE_ACTION,
+        }
+        extrinsic_provider_types = (NativePocaExtrinsicRewardProvider,)
+        observation_fields = buffer.observation_fields
+        observation_key = lambda index: (ObservationPrefix.OBSERVATION, index)
+        next_observation_key = lambda index: (
+            ObservationPrefix.NEXT_OBSERVATION, index,
+        )
+        group_observation_key = lambda index: (
+            ObservationPrefix.GROUP_OBSERVATION, index,
+        )
+        next_group_observation_key = lambda index: (
+            ObservationPrefix.NEXT_GROUP_OBSERVATION, index,
+        )
+        value_estimates_key = lambda name: (RewardPrefix.VALUE_ESTIMATES, name)
+        returns_key = lambda name: (RewardPrefix.RETURNS, name)
+        baselines_key = lambda name: (RewardPrefix.BASELINES, name)
+    else:
+        from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
+        from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
+        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import (
+            ExtrinsicRewardProvider,
+        )
+
+        field_keys = {
+            "continuous_log_probs": BufferKey.CONTINUOUS_LOG_PROBS,
+            "discrete_log_probs": BufferKey.DISCRETE_LOG_PROBS,
+            "continuous_action": BufferKey.CONTINUOUS_ACTION,
+            "discrete_action": BufferKey.DISCRETE_ACTION,
+            "action_mask": BufferKey.ACTION_MASK,
+            "masks": BufferKey.MASKS,
+            "advantages": BufferKey.ADVANTAGES,
+            "group_continuous_action": BufferKey.GROUP_CONTINUOUS_ACTION,
+            "group_discrete_action": BufferKey.GROUP_DISCRETE_ACTION,
+        }
+        extrinsic_provider_types = (
+            ExtrinsicRewardProvider, NativePocaExtrinsicRewardProvider,
+        )
+        observation_fields = lambda count: ObsUtil.from_buffer(buffer, count)
+        observation_key = ObsUtil.get_name_at
+        next_observation_key = ObsUtil.get_name_at_next
+        group_observation_key = GroupObsUtil.get_name_at
+        next_group_observation_key = GroupObsUtil.get_name_at_next
+        value_estimates_key = RewardSignalUtil.value_estimates_key
+        returns_key = RewardSignalUtil.returns_key
+        baselines_key = RewardSignalUtil.baseline_estimates_key
 
     policy = optimizer.policy
     if (
@@ -3309,10 +3386,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         or len(policy.behavior_spec.observation_specs) != 1
         or not _is_bees_action_spec(policy.behavior_spec.action_spec)
         or any(
-            not isinstance(
-                provider,
-                (ExtrinsicRewardProvider, NativePocaExtrinsicRewardProvider),
-            )
+            not isinstance(provider, extrinsic_provider_types)
             for provider in optimizer.reward_signals.values()
         )
     ):
@@ -3371,7 +3445,10 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         return None
     if not any(
         key in buffer
-        for key in (BufferKey.CONTINUOUS_LOG_PROBS, BufferKey.DISCRETE_LOG_PROBS)
+        for key in (
+            field_keys["continuous_log_probs"],
+            field_keys["discrete_log_probs"],
+        )
     ):
         return None
 
@@ -3392,7 +3469,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         current_obs = [
             _poca_bounded_observation_tensor(field, observation_specs[index].shape)
             for index, field in enumerate(
-                ObsUtil.from_buffer(buffer, len(observation_specs))
+                observation_fields(len(observation_specs))
             )
         ]
 
@@ -3430,12 +3507,12 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     # needed for every PPO epoch. Drop source row lists before tensorizing the
     # remaining PPO fields to lower the cache construction peak.
     for index in range(len(policy.behavior_spec.observation_specs)):
-        release_source_field(ObsUtil.get_name_at(index))
-        release_source_field(ObsUtil.get_name_at_next(index))
+        release_source_field(observation_key(index))
+        release_source_field(next_observation_key(index))
     if not isinstance(groupmate_obs, _PocaRaggedGroupObs):
         for index in range(len(policy.behavior_spec.observation_specs)):
-            release_source_field(GroupObsUtil.get_name_at(index))
-            release_source_field(GroupObsUtil.get_name_at_next(index))
+            release_source_field(group_observation_key(index))
+            release_source_field(next_group_observation_key(index))
 
     def field_tensor(key, dtype):
         # Read the field directly: get_batch() makes a full shallow list copy
@@ -3466,25 +3543,25 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
 
     with learner_stage("ppo.cache.actions_and_masks"):
         continuous_actions = field_tensor(
-            BufferKey.CONTINUOUS_ACTION,
+            field_keys["continuous_action"],
             torch.float32,
         )
         discrete_actions = field_tensor(
-            BufferKey.DISCRETE_ACTION,
+            field_keys["discrete_action"],
             torch.long,
         )
-        action_masks = field_tensor(BufferKey.ACTION_MASK, torch.float32)
-        loss_masks = field_tensor(BufferKey.MASKS, torch.bool)
-        advantages = field_tensor(BufferKey.ADVANTAGES, torch.float32)
+        action_masks = field_tensor(field_keys["action_mask"], torch.float32)
+        loss_masks = field_tensor(field_keys["masks"], torch.bool)
+        advantages = field_tensor(field_keys["advantages"], torch.float32)
 
         old_log_prob_parts = []
-        if BufferKey.CONTINUOUS_LOG_PROBS in buffer:
+        if field_keys["continuous_log_probs"] in buffer:
             old_log_prob_parts.append(
-                field_tensor(BufferKey.CONTINUOUS_LOG_PROBS, torch.float32)
+                field_tensor(field_keys["continuous_log_probs"], torch.float32)
             )
-        if BufferKey.DISCRETE_LOG_PROBS in buffer:
+        if field_keys["discrete_log_probs"] in buffer:
             old_log_prob_parts.append(
-                field_tensor(BufferKey.DISCRETE_LOG_PROBS, torch.float32)
+                field_tensor(field_keys["discrete_log_probs"], torch.float32)
             )
         old_log_probs = (
             old_log_prob_parts[0]
@@ -3493,23 +3570,23 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         )
 
         group_continuous = []
-        if BufferKey.GROUP_CONTINUOUS_ACTION in buffer:
+        if field_keys["group_continuous_action"] in buffer:
             group_continuous = [
                 _poca_cpu_tensor(arr, torch.float32)
                 for arr in buffer[
-                    BufferKey.GROUP_CONTINUOUS_ACTION
+                    field_keys["group_continuous_action"]
                 ].padded_to_batch()
             ]
-            release_source_field(BufferKey.GROUP_CONTINUOUS_ACTION)
+            release_source_field(field_keys["group_continuous_action"])
         group_discrete = []
-        if BufferKey.GROUP_DISCRETE_ACTION in buffer:
+        if field_keys["group_discrete_action"] in buffer:
             group_discrete = [
                 _poca_cpu_tensor(arr, torch.long)
                 for arr in buffer[
-                    BufferKey.GROUP_DISCRETE_ACTION
+                    field_keys["group_discrete_action"]
                 ].padded_to_batch(dtype=np.int64)
             ]
-            release_source_field(BufferKey.GROUP_DISCRETE_ACTION)
+            release_source_field(field_keys["group_discrete_action"])
 
     with learner_stage("ppo.cache.returns_and_values"):
         returns = {}
@@ -3517,15 +3594,15 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         old_baselines = {}
         for name in optimizer.reward_signals:
             returns[name] = field_tensor(
-                RewardSignalUtil.returns_key(name),
+                returns_key(name),
                 torch.float32,
             )
             old_values[name] = field_tensor(
-                RewardSignalUtil.value_estimates_key(name),
+                value_estimates_key(name),
                 torch.float32,
             )
             old_baselines[name] = field_tensor(
-                RewardSignalUtil.baseline_estimates_key(name),
+                baselines_key(name),
                 torch.float32,
             )
 
@@ -3573,13 +3650,22 @@ def _poca_release_cached_update_buffer_fields(buffer, cache) -> int:
     if cache is None:
         return 0
 
-    from mlagents.trainers.trajectory import GroupObsUtil
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(buffer, NativePocaBuffer):
+        group_observation_key = lambda index: (
+            NativePocaObservationPrefix.GROUP_OBSERVATION, index,
+        )
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil
+        group_observation_key = GroupObsUtil.get_name_at
 
     group_observations = cache.get("groupmate_obs")
     if isinstance(group_observations, _PocaRaggedGroupObs):
         # The ragged cache borrows these AgentBufferFields directly.
         retained = {
-            GroupObsUtil.get_name_at(index)
+            group_observation_key(index)
             for index in range(len(cache.get("current_obs", ())))
         }
     elif isinstance(group_observations, _PocaPackedGroupObs):
