@@ -416,6 +416,8 @@ impl NativeHiveMindConnection {
         if batch.is_empty() {
             return Err(NativeConnectionError::EmptyOutcomeBatch);
         }
+        let mut batch = batch;
+        batch.validate_journal()?;
         let hash = self.next_hash()?;
         let request = batch.into_request(hash)?;
         self.stores.queue(request.clone())?;
