@@ -679,6 +679,19 @@ def combined_rollout_metrics(shards, wall_seconds):
     return metrics
 
 
+def owned_worker_returncode(process):
+    """Observe a Linux worker without releasing its process-group ID."""
+    if process.returncode is not None:
+        return process.returncode
+    if os.name == "nt":
+        return process.poll()
+    # WNOWAIT keeps the leader's PID reserved until its group is retired.
+    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if status is None:
+        return None
+    return status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+
+
 def stop_parallel_rollout_workers(processes, windows_jobs=None):
     """Retire ONLY owned native rollout processes and resident inference.
 
@@ -686,7 +699,7 @@ def stop_parallel_rollout_workers(processes, windows_jobs=None):
     unlike taskkill /T, which cannot reliably find orphaned descendants.
     POSIX retains the existing independent session/process-group ownership.
     """
-    live = [process for process in processes if process.poll() is None]
+    live = [process for process in processes if owned_worker_returncode(process) is None]
     if os.name == "nt":
         for process in processes:
             job = (windows_jobs or {}).get(process.pid)
@@ -703,6 +716,9 @@ def stop_parallel_rollout_workers(processes, windows_jobs=None):
     else:
         groups = []
         for process in processes:
+            # A reaped leader no longer pins its numeric process-group ID.
+            if process.returncode is not None:
+                continue
             try:
                 os.killpg(process.pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -713,7 +729,7 @@ def stop_parallel_rollout_workers(processes, windows_jobs=None):
         if groups:
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                if not any(process.poll() is None for process in live):
+                if not any(owned_worker_returncode(process) is None for process in live):
                     time.sleep(0.2)
                     break
                 time.sleep(0.05)
@@ -722,7 +738,7 @@ def stop_parallel_rollout_workers(processes, windows_jobs=None):
                     os.killpg(group, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-    for process in live:
+    for process in processes:
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -835,6 +851,9 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
     unsalvageable; stop all remaining workers rather than burning their
     CPU/GPU budget and accepting an incomplete aggregate.
     """
+    if os.name != "nt" and not all(hasattr(os, name) for name in (
+            "waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED")):
+        raise RuntimeError("native rollout supervision requires non-reaping waitid support")
     started = time.perf_counter()
     next_progress = started + 15.0
     processes = [None] * len(shards)
@@ -886,7 +905,7 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
                 for index, (shard, _) in enumerate(shards):
                     if index in settled:
                         continue
-                    returncode = processes[index].poll()
+                    returncode = owned_worker_returncode(processes[index])
                     if returncode is None:
                         continue
                     if returncode != 0:
@@ -924,7 +943,7 @@ def run_parallel_rollouts(shards, command, manifest_sha, diagnostics,
                             "workers_total": len(shards),
                             "workers_completed": len(metrics),
                             "workers_active": sum(
-                                process is not None and process.poll() is None
+                                process is not None and owned_worker_returncode(process) is None
                                 for index, process in enumerate(processes)
                                 if index not in settled
                             ),
