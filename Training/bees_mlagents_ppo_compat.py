@@ -6604,14 +6604,14 @@ def _preload_poca_observation_pool(optimizer, cache, device, workspace, batch_si
               flush=True)
 
 
-def _poca_register_observation_prefix(registered, parts):
+def _poca_register_observation_prefix(registered, parts, focal_capacity=0):
     """Extend one lookahead's exact observation registration off the owner thread."""
     from bees_poca_compact_observations import (
         PreparedObservationChunks, complete_native_observation_cohorts,
     )
     try:
         if registered is None:
-            registered = PreparedObservationChunks()
+            registered = PreparedObservationChunks(focal_capacity=focal_capacity)
         registered.append_many([dict(part) for part in
                                 complete_native_observation_cohorts(parts)])
         return registered
@@ -13848,8 +13848,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # A completed preparation task retires all its records together,
             # so a partial (below-target) prefix ends at a closed cohort.
             # Transfer only new descriptors to the existing registration.
+            focal_capacity = target + max(1, int(trainer.trainer_settings.time_horizon))
             future = executor.submit(_poca_register_observation_prefix,registered,
-                                     [dict(part) for part in parts[prefix_parts:]])
+                                     [dict(part) for part in parts[prefix_parts:]],focal_capacity)
             future._bees_observation_prefix = (rows,pool_rows,group_width,presence_widths)
             trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
             return
