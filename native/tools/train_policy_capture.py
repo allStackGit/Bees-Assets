@@ -164,6 +164,30 @@ _CAPTURE_DECISION_DTYPE = np.dtype([
 assert _CAPTURE_DECISION_DTYPE.itemsize == _CAPTURE_DECISION_INDEX.size
 
 
+def _capture_episode_row_groups(columns, *, grouped_first=False):
+    """Group frame indices without copying observation payloads."""
+    world, episode = columns["world"], columns["episode"]
+    if not len(world):
+        return
+    order = np.lexsort((episode, world))
+    sorted_world, sorted_episode = world[order], episode[order]
+    changes = np.flatnonzero(
+        (sorted_world[1:] != sorted_world[:-1]) |
+        (sorted_episode[1:] != sorted_episode[:-1])
+    ) + 1
+    offsets = np.concatenate(([0], changes))
+    stops = np.concatenate((changes, [len(order)]))
+    priority = (
+        np.where(columns["group_agent"][order] != 0, order, len(order))
+        if grouped_first else order
+    )
+    first = np.minimum.reduceat(priority, offsets)
+    for group in np.argsort(first, kind="stable"):
+        indices = order[offsets[group]:stops[group]]
+        row = indices[0]
+        yield (int(world[row]), int(episode[row])), indices
+
+
 def _validate_finite_observations(rows):
     """Check capture observations in bounded vectorized blocks."""
     observations = rows["observations"]
@@ -883,45 +907,51 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # observation. Mixed-manifest inputs retain the selective path.
             if all_episodes_match:
                 _validate_finite_observations(source_rows)
-            for index in range(len(source_rows)):
-                row = _CaptureRowView(frame_view, index)
-                key = int(row["world"]), int(row["episode"])
-                if key not in all_terminals:
+            columns = frame_view.columns
+            for key, indices in _capture_episode_row_groups(columns):
+                terminal = all_terminals.get(key)
+                if terminal is None:
                     raise ValueError("policy boundary belongs to an unknown completed episode")
                 if key not in terminals:
                     continue
-                tick, agent = int(row["tick"]), int(row["group_agent"])
-                frame = boundaries[key].setdefault(tick, {})
-                if not 0 < tick <= terminals[key]["tick"] or agent in frame:
+                ticks = columns["tick"][indices]
+                if np.any(ticks == 0) or np.any(ticks > terminal["tick"]):
                     raise ValueError("invalid policy boundary observation identity")
-                # Every boundary (including an opponent retirement) must
-                # provide a finite observation, even if the learner will
-                # not retain those features for optimization.
-                if not all_episodes_match and not np.isfinite(
-                    row["observations"]
-                ).all():
-                    raise ValueError("nonfinite policy boundary observation")
+                # Mixed manifests require validating only the selected
+                # episode's observations. Bound temporary arrays by chunk size.
+                if not all_episodes_match:
+                    for start in range(0, len(indices), OBSERVATION_VALIDATION_CHUNK_ROWS):
+                        selection = indices[start:start + OBSERVATION_VALIDATION_CHUNK_ROWS]
+                        if not np.isfinite(columns["observations"][selection]).all():
+                            raise ValueError("nonfinite policy boundary observation")
                 if key not in learner_agents_by_episode:
-                    context = terminals[key]["evaluation_context"]
+                    context = terminal["evaluation_context"]
                     learner_agents_by_episode[key] = {
                         int(member)
                         for team, members in context["group_agents_by_team"].items()
                         if context["model_slots_by_team"][team] in learner_slots
                         for member in members
                     }
-                if agent in learner_agents_by_episode[key]:
-                    frame[agent] = row
-                else:
-                    frame[agent] = {
-                        "ship": int(row["ship"]),
-                        "binding_revision": int(row["binding_revision"]),
-                    }
-                    if stats is not None:
-                        stats["compact_opponent_boundaries"] = (
-                            stats.get("compact_opponent_boundaries", 0) + 1
-                        )
-                if tick == terminals[key]["tick"]:
-                    ready.add(key)
+                learner_agents = learner_agents_by_episode[key]
+                for index, tick, agent in zip(indices, ticks, columns["group_agent"][indices]):
+                    tick, agent = int(tick), int(agent)
+                    frame = boundaries[key].setdefault(tick, {})
+                    if agent in frame:
+                        raise ValueError("invalid policy boundary observation identity")
+                    if agent in learner_agents:
+                        frame[agent] = _CaptureRowView(frame_view, int(index))
+                    else:
+                        frame[agent] = {
+                            "ship": int(columns["ship"][index]),
+                            "binding_revision": int(columns["binding_revision"][index]),
+                        }
+                        if stats is not None:
+                            stats["compact_opponent_boundaries"] = (
+                                stats.get("compact_opponent_boundaries", 0) + 1
+                            )
+                    if tick == terminal["tick"]:
+                        ready.add(key)
+
         else:
             # An inference batch containing no ML-Agents controllers uses a
             # normal action frame without behavior probabilities. Preserve
@@ -929,27 +959,9 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # carry sampled policy data for PPO.
             has_behavior = "continuous_log_probs" in rows.dtype.names
             columns = frame_view.columns
-            # Group interleaved worlds without allocating copies of the
-            # observation payload. Stable sorting keeps each episode's source
-            # row order, and first grouped row preserves episode emission order.
-            world = columns["world"]
-            episode = columns["episode"]
-            order = np.lexsort((episode, world))
-            sorted_world, sorted_episode = world[order], episode[order]
-            changes = np.flatnonzero(
-                (sorted_world[1:] != sorted_world[:-1]) |
-                (sorted_episode[1:] != sorted_episode[:-1])
-            ) + 1
-            offsets = np.concatenate(([0], changes))
-            stops = np.concatenate((changes, [len(order)]))
-            first_grouped = np.minimum.reduceat(
-                np.where(columns["group_agent"][order] != 0, order, len(order)),
-                offsets,
-            )
-            for group in np.argsort(first_grouped, kind="stable"):
-                indices = order[offsets[group]:stops[group]]
-                first = indices[0]
-                key = int(world[first]), int(episode[first])
+            # Stable grouping preserves the first grouped decision's episode
+            # order while avoiding copies of the observation payload.
+            for key, indices in _capture_episode_row_groups(columns, grouped_first=True):
                 terminal = all_terminals.get(key)
                 if terminal is None:
                     raise ValueError("policy decision belongs to an unknown completed episode")
