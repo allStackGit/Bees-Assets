@@ -1551,7 +1551,8 @@ def _poca_join_staged_column(chunks,key,*,dtype=None):
 
 
 def _normalize_poca_advantages(policy, batch, *, write_back=True,
-                               groupmate_counts=None, loss_masks=None):
+                               groupmate_counts=None, loss_masks=None,
+                               prepared_weights=None):
     """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
 
     import numpy as np
@@ -1572,13 +1573,15 @@ def _normalize_poca_advantages(policy, batch, *, write_back=True,
     if advantages.size == 0:
         return advantages
 
-    weights = _poca_inverse_group_size_weight_array(
-        policy,
-        batch,
-        int(advantages.shape[0]),
-        groupmate_counts=groupmate_counts,
-        loss_masks=staged(BufferKey.MASKS) if loss_masks is None else loss_masks,
-    )
+    weights = prepared_weights
+    if weights is None:
+        weights = _poca_inverse_group_size_weight_array(
+            policy,
+            batch,
+            int(advantages.shape[0]),
+            groupmate_counts=groupmate_counts,
+            loss_masks=staged(BufferKey.MASKS) if loss_masks is None else loss_masks,
+        )
     if weights is None:
         weights = np.ones(advantages.shape[0], dtype=np.float32)
 
@@ -3776,7 +3779,10 @@ def _new_poca_prepared_buffer(trainer, keys):
     # Non-lookahead updates keep the original incremental memory behavior.
     return _PocaPreparedUpdateBuffer(keys,
         defer_registration=bool(plan and plan[0] is not None),
-        target_capacity=int(trainer.hyperparameters.buffer_size) + 1)
+        # The last whole trajectory can cross the nominal PPO threshold.
+        # Reserve that ordinary overflow without a second allocation.
+        target_capacity=int(trainer.hyperparameters.buffer_size) +
+        max(1, int(getattr(trainer.trainer_settings, "time_horizon", 1))))
 
 
 def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
@@ -10885,11 +10891,20 @@ def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finis
     An idle capture must not starve inference or a larger curriculum batch.
     """
     from mlagents.torch_utils import torch
-    from bees_hub_live_metrics import try_gpu_slot
+    from bees_hub_live_metrics import try_gpu_slot, completed_ppo_work
 
     adam = poca_optimizer.optimizer
     enabled = (_POCA_OPTIMIZATIONS.cuda_graphs and not poca_optimizer.bc_module)
     previous = getattr(poca_optimizer, "_bees_single_device_workspace", None)
+    # An unsuccessful full-graph discovery must not pay for padding,
+    # allocator trimming and warmup again on every frozen buffer.
+    # Retain the existing opt-in policy and let eager PPO run normally
+    # between bounded probes. Do not throttle graph-shaped qualification.
+    bounded_probe = enabled and not _POCA_OPTIMIZATIONS.graph_eager_diagnostic and not secondary_share
+    update_index = completed_ppo_work()["completed_ppo_updates"] if bounded_probe else 0
+    retry_at = getattr(adam, "_bees_full_graph_retry_at", 0)
+    if not finished:
+        adam._bees_full_cuda_graph_disabled = bounded_probe and update_index < retry_at
 
     def keep(state, index, mode):
         if not enabled or not mode or not state or state.get("graph") is None:
@@ -10918,7 +10933,15 @@ def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finis
 
     full = getattr(adam, "_bees_full_cuda_graph_state", None)
     if full is not None and not keep(full, full["device"], not secondary_share):
+        if bounded_probe and full.get("graph") is not None:
+            # A retired private pool must not be recreated immediately
+            # when a varying layout or workspace made it unprofitable.
+            adam._bees_full_cuda_graph_disabled = True
         _poca_release_full_cuda_graph(adam, synchronized=finished)
+    if (finished and bounded_probe and previous is not None
+            and getattr(adam, "_bees_full_cuda_graph_disabled", False)
+            and update_index >= retry_at):
+        adam._bees_full_graph_retry_at = update_index + 16
 
     dual = getattr(poca_optimizer, "_bees_dual_graphs", {})
     for index, state in tuple(dual.items()):
@@ -14013,7 +14036,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.graph_adam_replays = 0
         _POCA_TIMING_STATE.dual_graph_captures = 0
         _POCA_TIMING_STATE.dual_graph_replays = 0
-        self.optimizer.optimizer._bees_full_cuda_graph_disabled = False
+        # Full-graph admission and bounded retry are set at the GPU phase
+        # boundary by _poca_update_graph_lifetime.
         self.optimizer.optimizer._bees_graph_cache_trimmed = False
         _POCA_UPDATE_CACHE_STATE.graph_coefficients = {}
         _POCA_TIMING_STATE.parallel_streams = ()
@@ -14052,7 +14076,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 del chunks
             normalized_advantages = _normalize_poca_advantages(
                 self.policy, update_buffer, write_back=False,
-                groupmate_counts=counts,loss_masks=loss_masks)
+                groupmate_counts=counts,loss_masks=loss_masks,
+                prepared_weights=(None if prepared_static is None else
+                                  prepared_static["sample_weights"].numpy()))
         _poca_record_timing(
             "advantage_normalization",
             time.perf_counter() - normalization_started,
