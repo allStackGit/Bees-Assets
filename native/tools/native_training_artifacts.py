@@ -172,7 +172,18 @@ def publish_verified_snapshot(source: Path, destination: Path, expected: str) ->
             dir=destination.parent, delete=False,
         ) as output:
             pending = Path(output.name)
-            with source.open("rb") as original:
+            # A source can be replaced after a caller's path check. Open it
+            # without following links or blocking on a substituted pipe.
+            import stat
+            metadata = source.lstat()
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError("native snapshot source must be a regular file")
+            flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+                     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(os.open(source, flags), "rb") as original:
+                opened = os.fstat(original.fileno())
+                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(metadata, opened):
+                    raise ValueError("native snapshot source changed before opening")
                 cloned = False
                 if sys.platform == "linux":
                     import fcntl
