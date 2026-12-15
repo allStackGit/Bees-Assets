@@ -5,7 +5,7 @@ from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import hashlib
 from itertools import chain, pairwise
 import json
@@ -392,7 +392,8 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     journal_id = None
     run_id = None
     world_sequences = {}
-    with journal.open(encoding="utf-8") as stream:
+    with (journal.open(encoding="utf-8") if isinstance(journal, Path)
+          else nullcontext(journal)) as stream:
         for sequence, line in enumerate(stream):
             row = json.loads(line)
             if journal_id is None:
@@ -1751,7 +1752,7 @@ def trajectories(rollouts, horizon, behavior_id, measurements=None,
 
 
 def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
-                    expected_sha=None, partitions=None, verifier=None):
+                    expected_sha=None, partitions=None, verifier=None, pins=None):
     from native_distributed_collection import load_unique_json, read_bundle_receipt
 
     # Use the same bounded, owned-file receipt reader as the collection
@@ -1816,6 +1817,14 @@ def bundle_captures(receipt_path, manifest_sha, checkpoint_sha, learner_slot,
                     not artifact.is_file()):
                 raise ValueError(f"native rollout bundle has invalid {key} artifact")
             files.append((key, artifact, record["sha256"]))
+        if pins is not None:
+            # The learner verifies these pins on the same handles it reads.
+            for key, artifact, digest in files:
+                if artifact in pins and pins[artifact] != digest:
+                    raise ValueError(f"conflicting native rollout {key} pins")
+                pins[artifact] = digest
+            yield tuple(artifact for _, artifact, _ in files)
+            continue
         if verifier is None:
             for key, artifact, digest in files:
                 if file_sha256(artifact) != digest:
@@ -1838,6 +1847,72 @@ def _verified_capture_pair(files):
         if future.result() != digest:
             raise ValueError(f"native rollout bundle has invalid {key} artifact")
     return tuple(artifact for _, artifact, _, _ in files)
+
+
+def verified_training_inputs(inputs, pins, workers):
+    """Open and verify bounded pairs ahead of consumption, retaining their handles."""
+    def open_pair(entry):
+        capture, journal, manifest = entry
+        stack = ExitStack()
+        try:
+            capture_stream = stack.enter_context(capture.open("rb"))
+            journal_stream = stack.enter_context(journal.open("r", encoding="utf-8"))
+            streams = (capture_stream, journal_stream.buffer)
+
+            def identities():
+                return tuple((stat.st_dev, stat.st_ino, stat.st_size,
+                              stat.st_mtime_ns, stat.st_ctime_ns)
+                             for stat in (os.fstat(stream.fileno()) for stream in streams))
+
+            before = identities()
+            digests = []
+            for path, stream in zip((capture, journal), streams):
+                digest = stream_sha256(stream)
+                stream.seek(0)
+                if path in pins and digest != pins[path]:
+                    raise ValueError(f"native rollout artifact differs from its pin: {path}")
+                digests.append(digest)
+            if identities() != before:
+                raise ValueError("native rollout changed during verification")
+            return stack, capture_stream, journal_stream, manifest, tuple(digests), identities, before
+        except BaseException:
+            stack.close()
+            raise
+
+    if workers == 1:
+        for entry in inputs:
+            stack, capture, journal, manifest, digests, identities, before = open_pair(entry)
+            with stack:
+                yield capture, journal, manifest, digests
+                if identities() != before:
+                    raise ValueError("native rollout changed during learner ingestion")
+        return
+
+    pending = deque()
+    entries = iter(inputs)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bees-input-verify") as pool:
+        try:
+            for _ in range(workers):
+                entry = next(entries, None)
+                if entry is not None:
+                    pending.append(pool.submit(open_pair, entry))
+            while pending:
+                stack, capture, journal, manifest, digests, identities, before = pending.popleft().result()
+                with stack:
+                    entry = next(entries, None)
+                    if entry is not None:
+                        pending.append(pool.submit(open_pair, entry))
+                    yield capture, journal, manifest, digests
+                    if identities() != before:
+                        raise ValueError("native rollout changed during learner ingestion")
+        finally:
+            # A failed or interrupted ingestion must also close prefetched files.
+            for future in pending:
+                if not future.cancel():
+                    try:
+                        future.result()[0].close()
+                    except Exception:
+                        pass
 
 
 def synchronized_native_model_digest(modules, torch):
@@ -2141,16 +2216,15 @@ def main(argv=None):
     if device.type == "cuda":
         torch.cuda.manual_seed_all(learner_seed)
     partitions = defaultdict(list)
-    with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
-          if learner_workers == 1 else nullcontext(None)) as verifier:
-        for receipt, digest in bundles:
-            inputs.extend(
-                (capture, journal, primary_path)
-                for capture, journal in bundle_captures(
-                    receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
-                    partitions=partitions, verifier=verifier,
-                )
+    input_pins = {}
+    for receipt, digest in bundles:
+        inputs.extend(
+            (capture, journal, primary_path)
+            for capture, journal in bundle_captures(
+                receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
+                partitions=partitions, pins=input_pins,
             )
+        )
     # Trainer workspaces are machine-local, including on non-publishing
     # nodes. Only global rank zero owns the durable checkpoint/manifest.
     if local_rank == 0:
@@ -2240,7 +2314,11 @@ def main(argv=None):
     trajectory_ingest_wall_seconds = 0.0
     capture_read_cpu_seconds = 0.0
     trajectory_ingest_cpu_seconds = 0.0
-    for capture, journal, path in inputs:
+    consumed_input_digests = []
+    for capture, journal, path, digests in verified_training_inputs(
+        inputs, input_pins, 4 if learner_workers == 1 else 1,
+    ):
+        consumed_input_digests.append((*digests, manifests[path][1]))
         manifest, manifest_sha = manifests[path]
         rollouts = iter(completed_rollouts(
             capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
@@ -2347,10 +2425,7 @@ def main(argv=None):
             # decision. Different node flags must not share gradient work
             # and then publish diverging manifests under one Hub bundle.
             "refresh_opponent_slot": args.refresh_opponent_slot,
-            "captures": [
-                (file_sha256(capture), file_sha256(journal), manifests[path][1])
-                for capture, journal, path in inputs
-            ],
+            "captures": consumed_input_digests,
         }
         own_source_sha = hashlib.sha256(
             json.dumps(source_identity, sort_keys=True,

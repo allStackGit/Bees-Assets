@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -40,7 +41,8 @@ def capture_frames(path, journal_id):
     Pass the paired reward journal's ID. Group-agent ID zero means absent.
     The tick is the observation tick, so the action advances tick + 1.
     """
-    if path.stat().st_size < 40 + FRAME.size:
+    size = os.fstat(path.fileno()).st_size if hasattr(path, "fileno") else path.stat().st_size
+    if size < 40 + FRAME.size:
         raise ValueError("truncated policy capture")
     # Borrow immutable frame data from a file-backed mapping rather than
     # materializing a second potentially huge Python bytes buffer. The
