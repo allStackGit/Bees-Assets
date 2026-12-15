@@ -182,6 +182,8 @@ class NativePocaSettings:
             type(strength) not in (int, float) or
             not isfinite(gamma) or not isfinite(strength)):
             raise ValueError("native POCA extrinsic settings must be finite numbers")
+        if not 0.0 <= gamma <= 1.0:
+            raise ValueError("native POCA extrinsic gamma must be between zero and one")
         reward_signals = {
             "extrinsic": NativePocaRewardSignalSettings(
                 gamma=float(gamma), strength=float(strength),
