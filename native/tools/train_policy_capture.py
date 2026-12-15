@@ -2287,6 +2287,7 @@ def main(argv=None):
     from native_poca_trajectory import (
         prepare_native_poca_trajectory_batch,
         process_prepared_native_poca_trajectory_batch,
+        prefetched_native_rollouts,
     )
     pending_trajectories = []
     pending_experiences = 0
@@ -2363,6 +2364,8 @@ def main(argv=None):
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-trajectory-prepare") as trajectory_preparer:
         episode_keys = set()
         capture_stats = {}
+        reader_stats = {}
+        reader_timing = {"wall": 0.0, "cpu": 0.0}
         action_mask_cache = OrderedDict()
         capture_read_wall_seconds = 0.0
         trajectory_ingest_wall_seconds = 0.0
@@ -2374,71 +2377,63 @@ def main(argv=None):
         ):
             consumed_input_digests.append((*digests, manifests[path][1]))
             manifest, manifest_sha = manifests[path]
-            rollouts = iter(completed_rollouts(
+            source = completed_rollouts(
                 capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
-                stats=capture_stats,
-            ))
-            # Measure at episode boundaries rather than on every decision.
-            # The capture phase includes journal parsing, frame decoding and
-            # cohort validation; the other phase includes trajectory assembly
-            # and ML-Agents buffer ingestion. The existing total includes both.
-            while True:
-                capture_started = time.perf_counter()
-                capture_cpu_started = time.thread_time()
-                try:
-                    rollout = next(rollouts)
-                except StopIteration:
-                    capture_read_wall_seconds += time.perf_counter() - capture_started
-                    capture_read_cpu_seconds += time.thread_time() - capture_cpu_started
-                    break
-                capture_read_wall_seconds += time.perf_counter() - capture_started
-                capture_read_cpu_seconds += time.thread_time() - capture_cpu_started
-                ingest_started = time.perf_counter()
-                ingest_cpu_started = time.thread_time()
-                # Dynamic Queen/reinforcement cohorts carry an additional
-                # per-agent start clock, but both paths have the same first
-                # seven required episode fields.
-                key = rollout[0]
-                if key in episode_keys:
-                    parser.error("the same completed episode was supplied more than once")
-                episode_keys.add(key)
-                trajectory = None
-                for trajectory in trajectories(
-                    (rollout,), native_settings.time_horizon, behavior_id,
-                    capture_stats, action_mask_cache,
-                ):
-                    trajectory_experiences = trajectory.step_count
-                    if not trajectory_experiences:
-                        # Preserve stock handling for bookkeeping-only
-                        # trajectories and keep their ordering relative to batches.
-                        flush_pending_trajectories()
-                        process_queued_trajectories()
-                        trainer.record_trajectory(trajectory)
-                        terminal_steps += int(trajectory.done_reached)
-                        continue
-                    if (
-                        pending_trajectories
-                        and pending_experiences + trajectory_experiences
-                        > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                stats=reader_stats,
+            )
+            # The reader decodes at most one episode ahead. Learner state and
+            # trajectory assembly remain on this thread.
+            with prefetched_native_rollouts(source, reader_timing) as rollouts:
+                for rollout in rollouts:
+                    ingest_started = time.perf_counter()
+                    ingest_cpu_started = time.thread_time()
+                    # Dynamic Queen/reinforcement cohorts carry an additional
+                    # per-agent start clock, but both paths have the same first
+                    # seven required episode fields.
+                    key = rollout[0]
+                    if key in episode_keys:
+                        parser.error("the same completed episode was supplied more than once")
+                    episode_keys.add(key)
+                    trajectory = None
+                    for trajectory in trajectories(
+                        (rollout,), native_settings.time_horizon, behavior_id,
+                        capture_stats, action_mask_cache,
                     ):
-                        flush_pending_trajectories()
-                    pending_trajectories.append(trajectory)
-                    pending_experiences += trajectory_experiences
-                    if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
-                        flush_pending_trajectories()
-                trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
-                trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
-                # Pending trajectories own the observations needed by PPO. The
-                # episode frame dictionaries and the final loop-variable
-                # trajectory are no longer inputs; release them before decoding
-                # another episode so two rollout containers do not overlap.
-                del rollout, trajectory
+                        trajectory_experiences = trajectory.step_count
+                        if not trajectory_experiences:
+                            # Preserve stock handling for bookkeeping-only
+                            # trajectories and keep their ordering relative to batches.
+                            flush_pending_trajectories()
+                            process_queued_trajectories()
+                            trainer.record_trajectory(trajectory)
+                            terminal_steps += int(trajectory.done_reached)
+                            continue
+                        if (
+                            pending_trajectories
+                            and pending_experiences + trajectory_experiences
+                            > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                        ):
+                            flush_pending_trajectories()
+                        pending_trajectories.append(trajectory)
+                        pending_experiences += trajectory_experiences
+                        if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                            flush_pending_trajectories()
+                    trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
+                    trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
+                    # Pending trajectories retain the rows they need. Release the
+                    # decoded episode before consuming the next prefetched one.
+                    del rollout, trajectory
         ingest_started = time.perf_counter()
         ingest_cpu_started = time.thread_time()
         flush_pending_trajectories()
         process_queued_trajectories()
         trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
         trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
+    if capture_stats.keys() & reader_stats.keys():
+        raise RuntimeError("native reader and trajectory statistics overlap")
+    capture_stats.update(reader_stats)
+    capture_read_wall_seconds = reader_timing["wall"]
+    capture_read_cpu_seconds = reader_timing["cpu"]
     opponent_steps = capture_stats.get("native_capture_opponent_steps", 0)
     mission_learner_decisions = capture_stats.get(
         "native_capture_mission_learner_decisions", 0,

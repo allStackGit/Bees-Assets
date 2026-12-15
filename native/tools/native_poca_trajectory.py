@@ -1,9 +1,74 @@
 """Native experience records for the offline Bees MA-POCA learner."""
 
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 _DEFAULT_ACTION_MASKS = {}
 _DEFAULT_ZERO_ACTIONS = {}
+
+
+@contextmanager
+def prefetched_native_rollouts(source, timing):
+    """Read one rollout ahead while keeping source ownership on the reader thread."""
+    from queue import SimpleQueue
+    from threading import Event, Semaphore, Thread
+    import time
+
+    messages = SimpleQueue()
+    available = Semaphore(1)
+    stopped = Event()
+
+    def read():
+        iterator = None
+        error = None
+        try:
+            iterator = iter(source)
+            while not stopped.is_set():
+                if not available.acquire(timeout=0.1):
+                    continue
+                if stopped.is_set():
+                    break
+                started = time.perf_counter()
+                cpu_started = time.thread_time()
+                try:
+                    rollout = next(iterator)
+                except StopIteration:
+                    break
+                finally:
+                    timing["wall"] += time.perf_counter() - started
+                    timing["cpu"] += time.thread_time() - cpu_started
+                messages.put((True, rollout))
+                del rollout
+        except BaseException as exc:
+            error = exc
+        finally:
+            try:
+                close = getattr(iterator, "close", None)
+                if close is not None:
+                    close()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+            messages.put((False, error))
+
+    def consume():
+        while True:
+            has_rollout, value = messages.get()
+            if not has_rollout:
+                if value is not None:
+                    raise value
+                return
+            available.release()
+            yield value
+
+    worker = Thread(target=read, name="bees-rollout-reader")
+    worker.start()
+    try:
+        yield consume()
+    finally:
+        stopped.set()
+        available.release()
+        worker.join()
 
 
 def _default_action_mask(shape):
