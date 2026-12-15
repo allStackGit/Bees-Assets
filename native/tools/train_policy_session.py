@@ -29,6 +29,7 @@ from urllib.request import urlopen
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from native_training_artifacts import (atomic_json, check_learner, file_sha256,
                                        native_input_dependencies,
+                                       learner_runtime_sha256,
                                        check_native_input_dependencies,
                                        native_manifest_model_dependencies)
 from native_bundle_receiver import BundleReceiver
@@ -2408,6 +2409,7 @@ def main():
             "minimum_rounds": args.early_stop_minimum_rounds,
             "minimum_extra_victories": args.early_stop_minimum_extra_victories,
         }
+    recipe["learner_runtime_sha256"] = learner_runtime_sha256()
     recipe["source_dependencies"] = native_input_dependencies(
         run, recipe.get("evaluation_config"),
         *recipe.get("monitor_evaluations", []),
@@ -2487,6 +2489,8 @@ def main():
             # Do not invent historical hashes or invalidate their records.
             if "source_dependencies" not in previous:
                 recipe.pop("source_dependencies")
+            if "learner_runtime_sha256" not in previous:
+                recipe.pop("learner_runtime_sha256")
             if previous != recipe:
                 raise ValueError("session inputs or resource allocation changed; start a new session")
         else:

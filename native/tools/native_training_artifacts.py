@@ -284,7 +284,46 @@ def native_input_dependencies(*runs):
             for path in sorted(paths)]
 
 
+def learner_runtime_sha256(*, root: Path | None = None) -> str:
+    """Fingerprint the native learner and its shared training implementation."""
+    if root is None:
+        root = Path(__file__).resolve().parents[2]
+    sources = (
+        "native/tools/train_policy_session.py",
+        "native/tools/train_policy_round.py",
+        "native/tools/train_policy_capture.py",
+        "native/tools/native_poca_round.py",
+        "native/tools/native_poca_trajectory.py",
+        "native/tools/read_policy_capture.py",
+        "native/tools/native_training_artifacts.py",
+        "native/tools/native_training_outcomes.py",
+        "native/tools/native_gpu_allocation.py",
+        "native/tools/native_device_config.py",
+        "native/tools/native_mission_contract.py",
+        "Training/bees_native_actor.py",
+        "Training/bees_native_critic.py",
+        "Training/bees_native_policy_contract.py",
+        "Training/bees_native_structure.py",
+        "Training/bees_native_poca_buffer.py",
+        "Training/bees_native_poca_optimizer.py",
+        "Training/bees_native_poca_update.py",
+        "Training/bees_poca_group_cache.py",
+        "Training/bees_poca_runtime_state.py",
+        "Training/bees_mlagents_ppo_compat.py",
+        "Training/bees_mlagents_factorized_poca.py",
+        "Training/bees_learner_stall_diagnostics.py",
+        "Training/bees_log_categories.py",
+    )
+    entries = [(name, normalized_python_source_sha256(root / name)) for name in sources]
+    return hashlib.sha256(json.dumps(
+        entries, separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")).hexdigest()
+
+
 def check_native_input_dependencies(recipe):
+    if ("learner_runtime_sha256" in recipe and
+            learner_runtime_sha256() != recipe["learner_runtime_sha256"]):
+        raise ValueError("native learner implementation changed during the session")
     for item in recipe.get("source_dependencies", []):
         if file_sha256(Path(item["path"])) != item["sha256"]:
             raise ValueError(f"native source changed during run: {item['path']}")
