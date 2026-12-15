@@ -106,6 +106,18 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def native_file_digests(paths):
+    """Hash independent source files with bounded I/O concurrency."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = tuple(dict.fromkeys(paths))
+    if len(paths) < 2:
+        return {path: file_sha256(path) for path in paths}
+    with ThreadPoolExecutor(max_workers=min(4, len(paths)),
+                            thread_name_prefix="bees-source-hash") as workers:
+        return dict(zip(paths, workers.map(file_sha256, paths)))
+
+
 def publish_verified_snapshot(source: Path, destination: Path, expected: str) -> bool:
     """Publish independent verified bytes. Return whether a full copy was needed."""
     import tempfile
@@ -383,10 +395,10 @@ def native_input_dependencies(*runs):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"native source has an invalid {key} path")
             paths.add((base / value).resolve(strict=True))
-    dependencies = [{"path": str(path), "sha256": file_sha256(path)}
-                    for path in sorted(paths)]
-    for source_path, digest in source_snapshots.items():
-        if file_sha256(source_path) != digest:
+    dependencies = [{"path": str(path), "sha256": digest}
+                    for path, digest in native_file_digests(sorted(paths)).items()]
+    for source_path, digest in native_file_digests(source_snapshots).items():
+        if digest != source_snapshots[source_path]:
             raise ValueError(f"native source run changed during discovery: {source_path}")
     return dependencies
 
@@ -440,8 +452,10 @@ def check_native_input_dependencies(recipe):
     if ("learner_runtime_sha256" in recipe and
             learner_runtime_sha256() != recipe["learner_runtime_sha256"]):
         raise ValueError("native learner implementation changed during the session")
-    for item in recipe.get("source_dependencies", []):
-        if file_sha256(Path(item["path"])) != item["sha256"]:
+    dependencies = recipe.get("source_dependencies", [])
+    digests = native_file_digests(Path(item["path"]) for item in dependencies)
+    for item in dependencies:
+        if digests[Path(item["path"])] != item["sha256"]:
             raise ValueError(f"native source changed during run: {item['path']}")
 
 
