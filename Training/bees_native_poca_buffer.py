@@ -1,5 +1,6 @@
 """Native trajectory fields and bounded update storage for Bees POCA."""
 
+from collections import deque
 from collections.abc import MutableMapping
 
 
@@ -1333,6 +1334,7 @@ class NativePocaBuffer(MutableMapping):
         self._capacity = capacity
         self._preallocate_small_fields = bool(preallocate_small_fields)
         self._fields = {}
+        self._staged_observation_segments = deque()
         self.last_brain_info = None
         self.last_take_action_outputs = None
 
@@ -1430,6 +1432,8 @@ class NativePocaBuffer(MutableMapping):
         return len(lengths) == len(normalized) and len(set(lengths)) == 1
 
     def reset_agent(self):
+        if self._staged_observation_segments:
+            raise RuntimeError("native POCA buffer has uncommitted observation rows")
         for field in self._fields.values():
             field.reset_field()
         self.last_brain_info = None
@@ -1527,7 +1531,51 @@ class NativePocaBuffer(MutableMapping):
         if keys:
             self._check_capacity(source_buffer.num_experiences)
         for key in keys:
+            if (key == (NativePocaObservationPrefix.OBSERVATION, 0) and
+                    self._staged_observation_segments):
+                source, count = self._staged_observation_segments[0]
+                if source is not source_buffer[key]:
+                    raise ValueError("native POCA staged observations are out of order")
+                target = self._fields[key]
+                target._length += count
+                self._staged_observation_segments.popleft()
+                continue
             self._append_field_segment(key, source_buffer[key])
+
+    def stage_observations(self, buffers):
+        """Copy a batch straight into unused update storage for critic inference.
+
+        Rows become visible only as each source buffer is appended in order.
+        Return None when this buffer cannot own a contiguous float32 field.
+        """
+        import numpy as np
+
+        if self._capacity is None or not self._preallocate_small_fields:
+            return None
+        if self._staged_observation_segments:
+            raise RuntimeError("native POCA observations are already staged")
+        key = (NativePocaObservationPrefix.OBSERVATION, 0)
+        sources = [buffer[key] for buffer in buffers]
+        if not sources or any(not len(source) for source in sources):
+            return None
+        first = sources[0][0]
+        if not isinstance(first, np.ndarray) or first.dtype != np.float32 or first.ndim != 1:
+            return None
+        count = sum(map(len, sources))
+        self._check_capacity(count)
+        target = self._fields.get(key)
+        if target is None:
+            target = NativePocaDenseField(self._capacity)
+            self._fields[key] = target
+        if not isinstance(target, NativePocaDenseField):
+            return None
+        if not target._prepare_value_storage(first) or target._rows.dtype != np.float32:
+            raise ValueError("native POCA observation storage changed type")
+        start = len(target)
+        destination = target._rows[start:start + count]
+        NativePocaSegmentedField(sources).copy_rows_to(destination)
+        self._staged_observation_segments.extend((source, len(source)) for source in sources)
+        return destination
 
     def append_resequenced_buffer(
         self, source_buffer, key_list=None, batch_size=None, training_length=None,

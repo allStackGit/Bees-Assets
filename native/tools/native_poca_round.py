@@ -492,6 +492,15 @@ class NativePocaRound:
             incoming += rows
         self._check_update_buffer_capacity(incoming)
 
+    def stage_observations(self, trajectories, buffers):
+        """Use update storage for critic inputs when every row will be retained."""
+        if (not self.is_training or self.policy is None or
+                self.sequence_length is not None or
+                self.policy.get_current_step() + sum(t.step_count for t in trajectories)
+                > self.max_steps):
+            return None
+        return self.update_buffer.stage_observations(buffers)
+
     def _check_update_buffer_capacity(self, incoming_experiences):
         retained = self.update_buffer.num_experiences
         if incoming_experiences > self.update_buffer_capacity - retained:

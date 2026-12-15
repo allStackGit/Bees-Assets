@@ -2265,10 +2265,23 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 from mlagents.trainers.trajectory import ObsUtil
 
                 observation_field = ObsUtil.from_buffer(merged, 1)[0]
-            current_observations_cpu = _poca_bounded_observation_tensor(
-                observation_field,
-                (BEES_OBSERVATION_SIZE,),
+            stage_observations = getattr(trainer, "stage_observations", None)
+            staged = (
+                stage_observations(trajectories, buffers)
+                if isinstance(merged, NativePocaBuffer) and stage_observations is not None
+                else None
             )
+            if staged is None:
+                current_observations_cpu = _poca_bounded_observation_tensor(
+                    observation_field,
+                    (BEES_OBSERVATION_SIZE,),
+                )
+            else:
+                import torch
+
+                if staged.shape != (merged_experiences, BEES_OBSERVATION_SIZE):
+                    raise ValueError("native POCA staged observation shape changed")
+                current_observations_cpu = _poca_cpu_tensor(staged, torch.float32)
         # Normalization and value inference consume the same observations.
         # Transfer once and retain the device tensor through both stages.
         with learner_stage("trajectory.current_observations"):
@@ -2314,10 +2327,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             current_observations_device,
         )
     evaluate_seconds = time.perf_counter() - evaluate_started
-    # The critic pass has returned detached NumPy value arrays. Bookkeeping
-    # below consumes the per-trajectory buffers, not this merged reference
-    # list or its dense focal-observation copy. Release both before those
-    # buffers are expanded into the next PPO update buffer.
+    # Release the critic's temporary references before completing trajectories.
     del merged, current_observations_cpu, current_observations_device
 
     complete_started = time.perf_counter()
