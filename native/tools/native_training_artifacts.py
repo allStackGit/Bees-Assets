@@ -15,6 +15,31 @@ import uuid
 from pathlib import Path
 
 
+def load_unique_json(data):
+    """Parse native artifact JSON without ambiguous or non-finite values."""
+    def object_from_pairs(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"duplicate JSON field: {key}")
+            value[key] = item
+        return value
+
+    def reject_nonstandard_number(value):
+        raise ValueError(f"nonstandard JSON numeric constant: {value}")
+
+    def parse_finite_float(value):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError(f"non-finite JSON number: {value}")
+        return parsed
+
+    return json.loads(
+        data, object_pairs_hook=object_from_pairs,
+        parse_constant=reject_nonstandard_number, parse_float=parse_finite_float,
+    )
+
+
 class DigestWriter:
     """Hash the exact bytes written to a sequential artifact stream."""
 
@@ -497,7 +522,7 @@ def native_source_contract_sha256(
     Reject missing files rather than trusting path spellings or empty hashes.
     """
     path = path.resolve(strict=True)
-    source = (json.loads(path.read_text(encoding="utf-8"))
+    source = (load_unique_json(path.read_text(encoding="utf-8"))
               if source_document is None else source_document)
     if not isinstance(source, dict) or not isinstance(source.get("levels"), list) or not source["levels"]:
         raise ValueError("native source contract requires explicit physical Levels")
@@ -508,6 +533,25 @@ def native_source_contract_sha256(
         raise ValueError("distributed native source contract requires fresh model-only Levels")
 
     file_cache = {}
+    json_identities = {}
+
+    def json_identity(file):
+        file = file.resolve(strict=True)
+        if file not in json_identities:
+            # Inspect and fingerprint the same parsed document. Reading the
+            # scene again for its digest could bind a different revision from
+            # the one whose frozen-policy status was checked.
+            document = load_unique_json(file.read_text(encoding="utf-8"))
+            packed = json.dumps(
+                document, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            )
+            json_identities[file] = (
+                hashlib.sha256(packed.encode("utf-8")).hexdigest(),
+                isinstance(document, dict),
+                isinstance(document, dict) and document.get("policy_gameplay") is True,
+            )
+        return json_identities[file]
+
     def sha_file(value, *, python_source=False, json_source=False):
         if not isinstance(value, str) or not value:
             raise ValueError("native source contract requires a real local source file")
@@ -525,9 +569,7 @@ def native_source_contract_sha256(
                 # Git CRLF checkouts, indentation and field order must not
                 # prevent equivalent native Stage/scene JSON from sharing
                 # one learning task. Hash the parsed source values exactly.
-                document = json.loads(file.read_text(encoding="utf-8"))
-                packed = json.dumps(document, sort_keys=True, separators=(",", ":"))
-                digest = hashlib.sha256(packed.encode("utf-8")).hexdigest()
+                digest = json_identity(file)[0]
             else:
                 digest = file_sha256(file)
             file_cache[file][kind] = digest
@@ -571,8 +613,8 @@ def native_source_contract_sha256(
         scene_path = Path(level["scene"])
         if not scene_path.is_absolute():
             scene_path = path.parent / scene_path
-        scene_data = json.loads(scene_path.read_text(encoding="utf-8"))
-        if not isinstance(scene_data, dict) or scene_data.get("policy_gameplay") is True:
+        _, is_object, is_policy_gameplay = json_identity(scene_path)
+        if not is_object or is_policy_gameplay:
             raise ValueError("distributed native training requires a frozen policy episode")
         row["scene"] = {"source_sha256": sha_file(level["scene"], json_source=True)}
         portable["levels"].append(row)

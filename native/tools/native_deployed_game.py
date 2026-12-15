@@ -16,7 +16,7 @@ import tempfile
 from native_game_registration import register_playable
 from native_session_selection import _playable_run, freeze_playable_physics, copy_playable_asset
 from native_training_artifacts import (
-    atomic_json, file_sha256, sync_directory, publish_new_directory,
+    atomic_json, file_sha256, load_unique_json, sync_directory, publish_new_directory,
 )
 from package_policy_manifest import verify_package
 
@@ -29,19 +29,9 @@ def document_snapshot(path):
         raw = stream.read(16 * 1024 * 1024 + 1)
     if not raw or len(raw) > 16 * 1024 * 1024:
         raise ValueError(f"JSON document is empty or oversized: {path}")
-    def unique_object(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate JSON field: {key}")
-            result[key] = value
-        return result
-
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    value = load_unique_json(raw.decode("utf-8"))
     if not isinstance(value, dict):
         raise ValueError(f"expected JSON object: {path}")
-    # Reject non-finite values, including numeric literals that overflow.
-    json.dumps(value, allow_nan=False)
     return raw, value
 
 

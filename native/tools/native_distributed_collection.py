@@ -14,7 +14,7 @@ import re
 import time
 
 from native_training_artifacts import (
-    atomic_json, file_sha256, native_source_contract_sha256,
+    atomic_json, file_sha256, load_unique_json, native_source_contract_sha256,
     verified_source_scene_cache, combined_source_scene_cache,
     combined_rollout_lifecycle_metrics,
     combined_physics_collision_work,
@@ -29,33 +29,6 @@ from native_mission_contract import (
 COLLECTOR_ID = re.compile(r"[A-Za-z0-9_-]{1,48}\Z")
 HUB_JOB_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 HUB_MACHINE_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
-
-
-def load_unique_json(data):
-    """Reject ambiguous objects before validating distributed work identity."""
-    def object_from_pairs(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError(f"duplicate JSON field: {key}")
-            value[key] = item
-        return value
-
-    def reject_nonstandard_number(value):
-        raise ValueError(f"nonstandard JSON numeric constant: {value}")
-
-    def parse_finite_float(value):
-        parsed = float(value)
-        if not math.isfinite(parsed):
-            raise ValueError(f"non-finite JSON number: {value}")
-        return parsed
-
-    return json.loads(
-        data,
-        object_pairs_hook=object_from_pairs,
-        parse_constant=reject_nonstandard_number,
-        parse_float=parse_finite_float,
-    )
 
 
 # Shared by distributed plans, source configs, local collectors, archive
