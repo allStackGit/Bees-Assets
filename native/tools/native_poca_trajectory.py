@@ -167,6 +167,8 @@ class NativePocaTrajectory:
 
     def to_poca_buffer(self):
         """Write the native learner's POCA row contract into its buffer."""
+        import numpy as np
+
         from bees_native_poca_buffer import (
             NativePocaBuffer,
             NativePocaFieldKey as FieldKey,
@@ -207,15 +209,36 @@ class NativePocaTrajectory:
         previous_action_field = buffer[FieldKey.PREV_ACTION]
         environment_rewards_field = buffer[FieldKey.ENVIRONMENT_REWARDS]
         memory_field = buffer[FieldKey.MEMORY] if has_memory else None
+        # Focal actions and scalar values have fixed shapes. Populate these
+        # columns in bulk so the bounded fields allocate and convert once per
+        # trajectory instead of rechecking the dtype for every decision.
+        if any((step.memory is not None) != has_memory for step in self.steps):
+            raise ValueError("native POCA trajectory steps must agree on memory state")
+        continuous_action_field.extend([step.action.continuous for step in self.steps])
+        discrete_action_field.extend([step.action.discrete for step in self.steps])
+        continuous_log_probs_field.extend([step.action_probs.continuous for step in self.steps])
+        discrete_log_probs_field.extend([step.action_probs.discrete for step in self.steps])
+        previous_action_field.extend([step.prev_action for step in self.steps])
+        environment_rewards_field.extend([step.reward for step in self.steps])
+        group_reward_field.extend([step.group_reward for step in self.steps])
+        done_field.extend([step.done for step in self.steps])
+        masks_field.extend(np.ones(self.step_count, dtype=np.float64))
+        if has_memory:
+            memory_field.extend([step.memory for step in self.steps])
+        last_action = self.steps[-1].action
+        next_continuous_action_field.extend([
+            *(step.action.continuous for step in self.steps[1:]),
+            _default_zero_action(last_action.continuous.shape, last_action.continuous.dtype),
+        ])
+        next_discrete_action_field.extend([
+            *(step.action.discrete for step in self.steps[1:]),
+            _default_zero_action(last_action.discrete.shape, last_action.discrete.dtype),
+        ])
         obs = self.steps[0].obs
         next_continuous = None
         next_discrete = None
         next_group_observations = None
         for step_index, experience in enumerate(self.steps):
-            if (experience.memory is not None) != has_memory:
-                raise ValueError(
-                    "native POCA trajectory steps must agree on memory state"
-                )
             is_last_step = step_index == len(self.steps) - 1
             next_obs = (
                 self.steps[step_index + 1].obs
@@ -247,7 +270,6 @@ class NativePocaTrajectory:
             group_continuous_field.append(teammate_continuous)
             group_discrete_field.append(teammate_discrete)
             groupmate_rewards_field.append(teammate_rewards)
-            group_reward_field.append(experience.group_reward)
 
             next_continuous = []
             next_discrete = []
@@ -273,36 +295,11 @@ class NativePocaTrajectory:
             group_observation_field.append(group_observations)
             next_group_observation_field.append(next_group_observations)
 
-            if has_memory:
-                memory_field.append(experience.memory)
-            masks_field.append(1.0)
-            done_field.append(experience.done)
             group_dones_field.append(group_dones)
             if is_last_step:
                 self._done_reached = experience.done
                 self._all_group_dones_reached = all(group_dones)
                 self._interrupted = experience.interrupted
-            continuous_action_field.append(experience.action.continuous)
-            discrete_action_field.append(experience.action.discrete)
-
-            if not is_last_step:
-                next_action = self.steps[step_index + 1].action
-                next_continuous_action = next_action.continuous
-                next_discrete_action = next_action.discrete
-            else:
-                next_continuous_action = _default_zero_action(
-                    experience.action.continuous.shape,
-                    experience.action.continuous.dtype,
-                )
-                next_discrete_action = _default_zero_action(
-                    experience.action.discrete.shape,
-                    experience.action.discrete.dtype,
-                )
-            next_continuous_action_field.append(next_continuous_action)
-            next_discrete_action_field.append(next_discrete_action)
-            continuous_log_probs_field.append(experience.action_probs.continuous)
-            discrete_log_probs_field.append(experience.action_probs.discrete)
-
             if experience.action_mask is not None:
                 # The capture reader caches the flattened immutable int64
                 # mask by its source action state. The POCA field retains the
@@ -313,8 +310,6 @@ class NativePocaTrajectory:
                 action_mask_field.append(
                     _default_action_mask(action_shape), padding_value=1
                 )
-            previous_action_field.append(experience.prev_action)
-            environment_rewards_field.append(experience.reward)
             obs = next_obs
         return buffer
 
