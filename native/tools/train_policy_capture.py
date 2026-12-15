@@ -660,13 +660,13 @@ class TerminalStore:
         if len(raw) != size:
             raise ValueError("truncated native terminal spool")
         row = pickle.loads(raw)
-        if size <= 16 * 1024 * 1024:
-            while self._cache and (len(self._cache) >= 128 or
-                                   self._cache_bytes + size > 16 * 1024 * 1024):
-                _, (_, evicted_size) = self._cache.popitem(last=False)
-                self._cache_bytes -= evicted_size
-            self._cache[key] = row, size
-            self._cache_bytes += size
+        # Keep at most one oversized episode so its consumers can reuse it.
+        while self._cache and (len(self._cache) >= 128 or
+                               self._cache_bytes + size > 16 * 1024 * 1024):
+            _, (_, evicted_size) = self._cache.popitem(last=False)
+            self._cache_bytes -= evicted_size
+        self._cache[key] = row, size
+        self._cache_bytes += size
         return row
 
     def release(self, key):
@@ -727,6 +727,21 @@ class _TerminalStateView:
         # The terminal is released immediately after its rollout. Avoid
         # rewriting the immutable spool merely to drop one field.
         return self[key]
+
+
+class _TerminalRewardView:
+    """Read finalized team rewards from the same episode spool."""
+    def __init__(self, store):
+        self.state = _TerminalStateView(store, "rewards", dict)
+
+    def __getitem__(self, identity):
+        key, team = identity
+        rewards = self.state[key]
+        return rewards[team] if team in rewards else GroupRewardSeries()
+
+    def pop(self, identity, default=None):
+        # The complete episode record is released after the rollout.
+        return default
 
 
 
@@ -938,7 +953,9 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
         learner_slots = {learner_slot}
     terminals = terminal_store.selected
     all_terminals = terminal_store.all
-    rewards = defaultdict(reward_store.series)
+    pending_rewards = defaultdict(lambda: defaultdict(reward_store.series))
+    reward_events = reward_payload_bytes = 0
+    reward_row_bytes = array("Q").itemsize + array("d").itemsize
     ended_teams = defaultdict(dict)
     retirements = defaultdict(dict)
     admissions = defaultdict(dict)
@@ -1013,6 +1030,18 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
                 # authenticated and finalized before the record is spooled.
                 _validate_terminal_admissions(key, row, admissions, retirements, rebindings)
                 selected = context["policy_manifest_sha256"] == manifest_sha
+                episode_rewards = {}
+                for team, events in pending_rewards.pop(key, {}).items():
+                    if str(team) not in context["group_agents_by_team"]:
+                        raise ValueError("group reward belongs to an unknown episode team")
+                    if not events.valid(tick):
+                        raise ValueError("invalid or out-of-order group reward journal")
+                    reward_events += len(events)
+                    reward_payload_bytes += len(events) * reward_row_bytes
+                    if selected:
+                        episode_rewards[team] = events.materialize()
+                    else:
+                        events.discard()
                 if not selected:
                     row = {
                         "event_sequence": row["event_sequence"],
@@ -1030,6 +1059,7 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
                 # its state out of the active journal indexes immediately.
                 combat = combat_by_episode.pop(key, {})
                 state = {
+                    "rewards": episode_rewards,
                     "ended_teams": ended_teams.pop(key, {}),
                     "retirements": retirements.pop(key, {}),
                     "admissions": admissions.pop(key, {}),
@@ -1077,7 +1107,7 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
             elif row["kind"] == "group_reward":
                 event = row["payload"]
                 if event["group_kind"] in ("immediate", "terminal"):
-                    rewards[key, event["team_id"]].add(row["tick"], event["ppo_reward"])
+                    pending_rewards[key][event["team_id"]].add(row["tick"], event["ppo_reward"])
                 elif event["group_kind"] == "end_episode":
                     team = event["team_id"]
                     if team in ended_teams[key]:
@@ -1089,38 +1119,17 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
     # Every enrollment must have a terminal that authenticated its cohort.
     if any(key not in all_terminals for key in admissions):
         raise ValueError("native policy admission belongs to an unfinished episode")
+    if pending_rewards:
+        raise ValueError("group reward belongs to an unfinished episode")
     if not terminals:
         raise ValueError("capture contains no completed episodes for the selected policy manifest")
-    # The journal parser has already checked the nonnegative, nondecreasing
-    # source ticks for every world and forbids events after EpisodeFinal.
-    # Validate each team's owner and numeric amounts without rebuilding one
-    # Python reward tuple per event; bisect_right uses the original tick order.
-    reward_events = 0
-    reward_payload_bytes = 0
-    for (episode_key, team), events in rewards.items():
-        final = all_terminals.get(episode_key)
-        if final is None:
-            raise ValueError("group reward belongs to an unfinished episode")
-        groups = final["evaluation_context"]["group_agents_by_team"]
-        if str(team) not in groups:
-            raise ValueError("group reward belongs to an unknown episode team")
-        if not events.valid(final["tick"]):
-            raise ValueError("invalid or out-of-order group reward journal")
-        reward_events += len(events)
-        reward_payload_bytes += len(events) * (array("Q").itemsize + array("d").itemsize)
     if stats is not None:
         stats["reward_journal_events"] = stats.get("reward_journal_events", 0) + reward_events
         # Logical numeric payload, not Python allocator or peak RSS usage.
         stats["reward_journal_payload_bytes"] = (
             stats.get("reward_journal_payload_bytes", 0) + reward_payload_bytes
         )
-    # Validation is complete for every journal episode. Opponent-only reward
-    # series and lifecycle indexes cannot contribute to this learner's PPO
-    # buffer, so release them before capture frames are decoded.
-    for reward_key in tuple(rewards):
-        if reward_key[0] not in terminals:
-            rewards[reward_key].discard()
-            del rewards[reward_key]
+    rewards = _TerminalRewardView(terminal_store)
     # Finalized lifecycle records share the terminal spool. Only unfinished
     # episodes remain in the active dictionaries at this point.
     ended_teams = _TerminalStateView(terminal_store, "ended_teams", dict)
@@ -1263,11 +1272,6 @@ def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha
                     retirements, rewards, learning_agents, journal_id, enrolled,
                     effective_periods,
                 )
-            # Outcome aggregation and the optimizer both consume ordinary
-            # reward arrays. Detach them from the reader's disposable spool
-            # before either consumer sees this rollout.
-            for team, events in rollout[5].items():
-                rollout[5][team] = events.materialize()
             # The durable source terminal proves whether a physical
             # objective was active. Verify the actual optimizer-bound
             # learner rows *before* they can enter PPO, including when a
