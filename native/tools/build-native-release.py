@@ -141,7 +141,13 @@ def archive_release(directory: Path, archive: Path) -> None:
                 info.create_system = 3
                 # Preserve POSIX launcher executable bits when extracted on
                 # Linux; Windows ignores these bits and runs its .cmd files.
-                mode = 0o755 if source.stat().st_mode & 0o111 else 0o644
+                root_executable = source.parent == directory and (
+                    source.name in ("bees", "bees-server", "policy_rollout", "policy_manifest")
+                    or source.suffix == ".sh"
+                )
+                # Windows does not retain POSIX execute bits when cross-building
+                # Linux releases. Preserve the known native entry points in ZIPs.
+                mode = 0o755 if root_executable or source.stat().st_mode & 0o111 else 0o644
                 info.external_attr = (0o100000 | mode) << 16
                 with source.open("rb") as payload, output.open(info, "w", force_zip64=True) as member:
                     shutil.copyfileobj(payload, member, 1024 * 1024)

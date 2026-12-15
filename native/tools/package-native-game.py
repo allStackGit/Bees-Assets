@@ -255,6 +255,8 @@ def package_native_training_runtime(
                 "native training rollout executable platform must match bees binary"
             )
         shutil.copy2(rollout_binary, destination / target_name)
+        if not target_name.endswith(".exe"):
+            (destination / target_name).chmod(0o755)
     if manifest_binary is not None:
         target_name = "policy_manifest.exe" if (
             destination / "bees.exe").is_file() else "policy_manifest"
@@ -263,6 +265,8 @@ def package_native_training_runtime(
                 "native policy ABI generator platform must match bees binary"
             )
         shutil.copy2(manifest_binary, destination / target_name)
+        if not target_name.endswith(".exe"):
+            (destination / target_name).chmod(0o755)
 
 
 # Game-only releases can consume a deployed champion without needing
@@ -1644,6 +1648,8 @@ def main() -> None:
     try:
         shutil.copy2(binary, staging / binary.name)
         game_target = executable_target(binary)
+        if game_target[0] == "linux":
+            (staging / binary.name).chmod(0o755)
         steam_runtime = steam_api_runtime(game_target)
         if steam_runtime is not None:
             source, name = steam_runtime
