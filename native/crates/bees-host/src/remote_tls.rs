@@ -196,7 +196,9 @@ impl Read for RemoteSocket {
             _ => {},
         }
         let received = match tls.read_tls(&mut self.tcp) {
-            Ok(0) => return Ok(0),
+            // Let rustls distinguish a close_notify from a truncated TLS
+            // stream. Returning EOF here would bypass that distinction.
+            Ok(0) => return tls.reader().read(out),
             Ok(n) => n,
             Err(error) => return Err(error),
         };
