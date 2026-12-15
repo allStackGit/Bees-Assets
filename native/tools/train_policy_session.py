@@ -1257,7 +1257,14 @@ def measured_learner_pipeline(completed):
         "total_cpu_seconds", "trajectory_processing_cpu_seconds",
         "optimizer_update_cpu_seconds",
     )
+    trajectory_substages = (
+        "trajectory_materialization_wall_seconds",
+        "trajectory_materialization_cpu_seconds",
+        "trajectory_materialization_wait_seconds",
+        "trajectory_learner_evaluation_wall_seconds",
+    )
     measured, missing = [], []
+    substage_measured, substage_missing = [], []
     for number, (_, receipt) in enumerate(completed, 1):
         metrics = receipt["learner_metrics"]
         if any(type(metrics.get(key)) not in (int, float) or
@@ -1276,6 +1283,17 @@ def measured_learner_pipeline(completed):
             missing.append(number)
             continue
         remainder = max(0.0, total - preparation - update)
+        # Materialization runs concurrently with capture and learner work.
+        # Report its service time separately from the time the learner waits.
+        # Older receipts do not contain these counters.
+        if all(type(metrics.get(key)) in (int, float) and
+               math.isfinite(metrics[key]) and metrics[key] >= 0
+               for key in trajectory_substages):
+            details = {key: metrics[key] for key in trajectory_substages}
+            substage_measured.append(details)
+        else:
+            details = None
+            substage_missing.append(number)
         measured.append({
             "round": number,
             "optimizer_device": metrics["optimizer_device"],
@@ -1290,6 +1308,7 @@ def measured_learner_pipeline(completed):
             "trajectory_processing_wall_seconds": preparation,
             "capture_read_and_validation_wall_seconds": read,
             "trajectory_assembly_and_ingest_wall_seconds": ingest,
+            **({"trajectory_substages": details} if details is not None else {}),
             "other_trajectory_processing_wall_seconds":
                 max(0.0, preparation - read - ingest),
             "optimizer_update_wall_seconds": update,
@@ -1333,6 +1352,15 @@ def measured_learner_pipeline(completed):
             sum_phase("capture_read_and_validation_wall_seconds"),
         "sum_trajectory_assembly_and_ingest_wall_seconds":
             sum_phase("trajectory_assembly_and_ingest_wall_seconds"),
+        "trajectory_substage_coverage": {
+            "measured_rounds": len(substage_measured),
+            "unmeasured_rounds": sorted(set(missing + substage_missing)),
+            "scope": "overlapping_stage_service_times_and_learner_wait",
+            "sums": {
+                key: sum(row[key] for row in substage_measured)
+                for key in trajectory_substages
+            } if substage_measured else None,
+        },
         "sum_optimizer_update_wall_seconds": total_update,
         "sum_initialization_and_checkpoint_publication_wall_seconds":
             sum_phase("initialization_and_checkpoint_publication_wall_seconds"),
