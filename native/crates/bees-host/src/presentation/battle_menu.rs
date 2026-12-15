@@ -865,7 +865,7 @@ pub fn show_audio_settings(audio: &mut NativeGameAudio) -> Result<(), minifb::Er
         } else if window.is_key_pressed(Key::Down, KeyRepeat::Yes) ||
             window.is_key_pressed(Key::Tab, KeyRepeat::No)
         {
-            selected = (selected + 1) % 3;
+            selected = (selected + 1) % 4;
         }
         let left = window.get_mouse_down(MouseButton::Left);
         let mut activate = window.is_key_pressed(Key::Enter, KeyRepeat::No) ||
@@ -873,11 +873,11 @@ pub fn show_audio_settings(audio: &mut NativeGameAudio) -> Result<(), minifb::Er
         if left && !mouse_down {
             if let Some((x, y)) = super::virtual_window_mouse(&window, WIDTH, HEIGHT) {
                 let y = y as usize;
-                if (125.0..675.0).contains(&x) && (FIRST_ROW..FIRST_ROW + STRIDE * 3).contains(&y) {
+                if (125.0..675.0).contains(&x) && (FIRST_ROW..FIRST_ROW + STRIDE * 4).contains(&y) {
                     let row = (y - FIRST_ROW) / STRIDE;
                     if (y - FIRST_ROW) % STRIDE < 46 {
                         selected = row;
-                        if row == 2 {
+                        if row >= 2 {
                             activate = true;
                         } else if (BAR_START as f32..=BAR_END as f32).contains(&x) {
                             let ratio = (x - BAR_START as f32) / (BAR_END - BAR_START) as f32;
@@ -889,8 +889,9 @@ pub fn show_audio_settings(audio: &mut NativeGameAudio) -> Result<(), minifb::Er
             }
         }
         mouse_down = left;
-        if selected == 2 {
-            if activate { audio.toggle_muted(); }
+        if selected >= 2 {
+            if activate && selected == 2 { audio.toggle_muted(); }
+            if activate && selected == 3 { audio.reconnect_output(); }
         } else {
             let delta = if window.is_key_pressed(Key::Left, KeyRepeat::Yes) { -0.1 }
                 else if window.is_key_pressed(Key::Right, KeyRepeat::Yes) { 0.1 }
@@ -905,7 +906,8 @@ pub fn show_audio_settings(audio: &mut NativeGameAudio) -> Result<(), minifb::Er
         let levels = [settings.music_level, settings.effects_level];
         pixels.fill(0x080e19);
         text::draw_centered(&mut pixels, WIDTH, 51, "Audio Settings", 2, TEXT);
-        for (row, label) in ["Music", "Sound effects", "Mute all audio"].iter().enumerate() {
+        for (row, label) in ["Music", "Sound effects", "Mute all audio", "Reconnect audio output"]
+            .iter().enumerate() {
             let y = FIRST_ROW + row * STRIDE;
             for line in y..y + 46 {
                 pixels[line * WIDTH + 125..line * WIDTH + 675]
@@ -920,8 +922,11 @@ pub fn show_audio_settings(audio: &mut NativeGameAudio) -> Result<(), minifb::Er
                 }
                 let percent = format!("{}%", (level * 100.0).round() as u32);
                 text::draw_at(&mut pixels, WIDTH, BAR_START, y + 9, &percent, 1, TEXT);
-            } else {
+            } else if row == 2 {
                 let label = if settings.muted { "On" } else { "Off" };
+                text::draw_at(&mut pixels, WIDTH, BAR_START, y + 14, label, 1, TEXT);
+            } else {
+                let label = if settings.device_available { "Connected" } else { "Unavailable" };
                 text::draw_at(&mut pixels, WIDTH, BAR_START, y + 14, label, 1, TEXT);
             }
         }

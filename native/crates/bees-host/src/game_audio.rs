@@ -397,6 +397,31 @@ impl NativeGameAudio {
         }
     }
 
+    /// Retry the default output after a device was unavailable at startup.
+    /// The existing mixer owns preferences and soundtrack selection.
+    pub fn reconnect_output(&mut self) -> bool {
+        if self.handle.is_some() { return true; }
+        let mut output = Self::new();
+        if output.handle.is_none() { return false; }
+        self.handle = output.handle.take();
+        self._stream = output._stream.take();
+        self.effects = std::mem::take(&mut output.effects);
+        self.measurements.device_available = true;
+        self.measurements.sound_clips_preloaded = output.measurements.sound_clips_preloaded;
+        self.measurements.sound_clips_missing = output.measurements.sound_clips_missing;
+
+        // Selection may have been recorded before an output existed.
+        // Recreate its sinks now that the device is available.
+        let location = self.location.take();
+        let menu = std::mem::replace(&mut self.menu_music_selected, false);
+        let intro = std::mem::replace(&mut self.level_intro_active, false);
+        let paused = self.paused;
+        if menu { self.play_menu_music(); } else { self.select_location(location); }
+        if intro { self.set_level_intro_ambience(true); }
+        self.set_paused(paused);
+        true
+    }
+
     fn schedule_delayed_explosion(
         &mut self, due_tick: u64, effect: Effect, position: Vec2,
     ) {
