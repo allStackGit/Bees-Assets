@@ -3037,8 +3037,12 @@ def _build_poca_group_obs_cache(
             position_lookups.append(lookup)
 
         unique_rows = unique_count
+        # When every group row already exists in the focal tensor, keep a
+        # reference to that tensor and address its rows directly. No second
+        # full-width observation pool is needed in this common case.
+        shares_focal = bool(np.all(unique_sources[:unique_count] < 0))
         values_bytes = (
-            unique_rows
+            (0 if shares_focal else unique_rows)
             * BEES_OBSERVATION_SIZE
             * np.dtype(np.float32).itemsize
         )
@@ -3051,18 +3055,23 @@ def _build_poca_group_obs_cache(
             values_bytes + lookup_bytes + source_bytes + dedup_index_bytes
             <= packed_limit
         ):
-            unique_values = np.empty(
-                (unique_rows, BEES_OBSERVATION_SIZE),
-                dtype=np.float32,
-            )
-            for unique_index in range(unique_count):
-                unique_values[unique_index] = source_row(
-                    int(unique_sources[unique_index])
+            if shares_focal:
+                focal_indices = -unique_sources[:unique_count] - 1
+                for lookup in position_lookups:
+                    if lookup is not None:
+                        valid = lookup >= 0
+                        lookup[valid] = focal_indices[lookup[valid]]
+                shared_values = current_obs[0]
+            else:
+                unique_values = np.empty(
+                    (unique_rows, BEES_OBSERVATION_SIZE),
+                    dtype=np.float32,
                 )
-            shared_values = _poca_cpu_tensor(
-                unique_values,
-                torch.float32,
-            )
+                for unique_index in range(unique_count):
+                    unique_values[unique_index] = source_row(
+                        int(unique_sources[unique_index])
+                    )
+                shared_values = _poca_cpu_tensor(unique_values, torch.float32)
             positions = [
                 (
                     None
