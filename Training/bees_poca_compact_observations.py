@@ -649,13 +649,15 @@ class CompactObservationPool:
             return mean,np.maximum(0.,square_sum-count*mean*mean)
         return None
 
-    def reusable_storage(self, spare, device):
-        """Select compatible allocations and count only bytes actually reused."""
-        shapes = {"values": ((int(self.offsets[-1])+1, BLOCK), torch.float32)}
+    def reusable_storage(self, spare, device, *, rows=None, blocks=None):
+        """Select compatible allocations for the full pool or an exact shard."""
+        rows = len(self) if rows is None else rows
+        blocks = int(self.offsets[-1]) if blocks is None else blocks
+        shapes = {"values": ((blocks+1, BLOCK), torch.float32)}
         if (_PACKED_FEATURE_TRITON and self.blocks <= 32767
-                and (int(self.offsets[-1])+1)*BLOCK < 2**31):
-            shapes.update(offsets=((len(self.offsets),), torch.int64),
-                          positions=((int(self.offsets[-1]),), torch.int16))
+                and (blocks+1)*BLOCK < 2**31):
+            shapes.update(offsets=((rows+1,), torch.int64),
+                          positions=((blocks,), torch.int16))
         selected = {}
         credit = 0
         for name, (shape, dtype) in shapes.items():
@@ -721,7 +723,7 @@ class CompactObservationPool:
         packed_ids += np.arange(int(offsets[-1]), dtype=np.int64)
         return counts, offsets, packed_ids
 
-    def subset(self, ids, device=None, *, pin=False, keep_metadata=False):
+    def subset(self, ids, device=None, *, pin=False, keep_metadata=False, storage=None):
         counts, offsets, packed_ids = self._selection(ids)
         positions = self.positions[packed_ids]
         # Include the source's zero block as the selected pool's sentinel.
@@ -739,13 +741,21 @@ class CompactObservationPool:
         else:
             values = self.values.index_select(0, value_indices)
         if device is not None:
-            values = transfer_tensor(values, device, non_blocking=pin)
+            if storage is None:
+                values = transfer_tensor(values,device,non_blocking=pin)
+            else:
+                target = _resident_buffer(storage,"values",tuple(values.shape),
+                                          values.dtype,device)
+                copy_tensor(target,values,non_blocking=pin)
+                values = target
         result = type(self)(self.width, offsets, positions, values)
         if keep_metadata:
             if self.weapon_index is not None:
                 result.weapon_index = self.weapon_index.subset(ids)
             if self.feature_counts is not None:
                 result.feature_counts = self.feature_counts[ids]
+            if storage is not None:
+                result._prepare_resident_index(storage)
         return result
 
     def select(self, ids, device, *, non_blocking=False):
