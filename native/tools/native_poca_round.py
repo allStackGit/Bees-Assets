@@ -514,8 +514,8 @@ class NativePocaRound:
         """Own reward evaluation, POCA returns, and buffer admission."""
         import numpy as np
         from bees_native_poca_optimizer import (
-            NativePocaExtrinsicRewardProvider,
             native_poca_lambda_return_inplace,
+            validate_native_poca_reward_signals,
         )
 
         from bees_native_poca_buffer import (
@@ -525,15 +525,7 @@ class NativePocaRound:
 
         agent_id = trajectory.agent_id
         reward_signals = self.reward_signals
-        unsupported_signals = [
-            name for name, provider in reward_signals.items()
-            if not isinstance(provider, NativePocaExtrinsicRewardProvider)
-        ]
-        if unsupported_signals:
-            raise RuntimeError(
-                "native POCA cannot complete reward signals "
-                + ", ".join(repr(name) for name in unsupported_signals)
-            )
+        validate_native_poca_reward_signals(reward_signals)
         for name, values in value_estimates.items():
             trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)].extend(values)
             trajectory_buffer[(RewardPrefix.BASELINES, name)].extend(

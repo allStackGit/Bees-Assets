@@ -509,6 +509,21 @@ class NativePocaExtrinsicRewardProvider:
         return {}
 
 
+def validate_native_poca_reward_signals(reward_signals):
+    """Enforce the native learner's single supported reward-provider contract."""
+    if not reward_signals:
+        raise RuntimeError("native POCA trajectory has no reward signals")
+    unsupported = [
+        name for name, provider in reward_signals.items()
+        if not isinstance(provider, NativePocaExtrinsicRewardProvider)
+    ]
+    if unsupported:
+        raise RuntimeError(
+            "native POCA cannot complete reward signals "
+            + ", ".join(repr(name) for name in unsupported)
+        )
+
+
 def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next):
     """Apply the preserved POCA lambda-return recurrence to one signal."""
     import numpy as np
@@ -559,17 +574,7 @@ def native_poca_complete_trajectory(
     reward_signals = getattr(trainer, "reward_signals", None)
     if reward_signals is None:
         reward_signals = trainer.optimizer.reward_signals
-    if not reward_signals:
-        raise RuntimeError("native POCA trajectory has no reward signals")
-    unsupported_signals = [
-        name for name, provider in reward_signals.items()
-        if not isinstance(provider, NativePocaExtrinsicRewardProvider)
-    ]
-    if unsupported_signals:
-        raise RuntimeError(
-            "native POCA cannot complete reward signals "
-            + ", ".join(repr(name) for name in unsupported_signals)
-        )
+    validate_native_poca_reward_signals(reward_signals)
     lambd = getattr(trainer, "lambd", None)
     if lambd is None:
         lambd = trainer.hyperparameters.lambd
