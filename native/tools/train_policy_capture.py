@@ -157,6 +157,11 @@ DYNAMIC_OBSERVATION_COMPACT_INTERVAL = 4096
 OBSERVATION_VALIDATION_CHUNK_ROWS = 256
 ACTION_MASK_CACHE_MAX_ENTRIES = 4096
 _CAPTURE_DECISION_INDEX = struct.Struct("<QQIIQQBB")
+_CAPTURE_DECISION_DTYPE = np.dtype([
+    ("tick", "<u8"), ("agent", "<u8"), ("slot", "<u4"), ("row", "<u4"),
+    ("ship", "<u8"), ("binding", "<u8"), ("team", "u1"), ("opponent", "u1"),
+])
+assert _CAPTURE_DECISION_DTYPE.itemsize == _CAPTURE_DECISION_INDEX.size
 
 
 def _validate_finite_observations(rows):
@@ -923,9 +928,28 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             # those genuine opponent decisions; only ML-Agents slots must
             # carry sampled policy data for PPO.
             has_behavior = "continuous_log_probs" in rows.dtype.names
-            for index in range(len(source_rows)):
-                row = _CaptureRowView(frame_view, index)
-                key = int(row["world"]), int(row["episode"])
+            columns = frame_view.columns
+            # Group interleaved worlds without allocating copies of the
+            # observation payload. Stable sorting keeps each episode's source
+            # row order, and first grouped row preserves episode emission order.
+            world = columns["world"]
+            episode = columns["episode"]
+            order = np.lexsort((episode, world))
+            sorted_world, sorted_episode = world[order], episode[order]
+            changes = np.flatnonzero(
+                (sorted_world[1:] != sorted_world[:-1]) |
+                (sorted_episode[1:] != sorted_episode[:-1])
+            ) + 1
+            offsets = np.concatenate(([0], changes))
+            stops = np.concatenate((changes, [len(order)]))
+            first_grouped = np.minimum.reduceat(
+                np.where(columns["group_agent"][order] != 0, order, len(order)),
+                offsets,
+            )
+            for group in np.argsort(first_grouped, kind="stable"):
+                indices = order[offsets[group]:stops[group]]
+                first = indices[0]
+                key = int(world[first]), int(episode[first])
                 terminal = all_terminals.get(key)
                 if terminal is None:
                     raise ValueError("policy decision belongs to an unknown completed episode")
@@ -936,12 +960,18 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     continue
                 if key in ready:
                     raise ValueError("policy decision follows its completed boundary")
-                if row["model_slot"] not in models:
-                    raise ValueError("rollout includes an unknown model slot")
-                if models[int(row["model_slot"])]["backend"] == "mlagents" and not has_behavior:
-                    raise ValueError("ML-Agents decision lacks captured behavior statistics")
-                tick, agent = int(row["tick"]), int(row["group_agent"])
-                team = int(row["team"])
+                slots = columns["model_slot"][indices]
+                teams = columns["team"][indices]
+                agents = columns["group_agent"][indices]
+                for slot, count in zip(*np.unique(slots, return_counts=True)):
+                    model = models.get(int(slot))
+                    if model is None:
+                        raise ValueError("rollout includes an unknown model slot")
+                    if model["backend"] == "mlagents" and not has_behavior:
+                        raise ValueError("ML-Agents decision lacks captured behavior statistics")
+                    if stats is not None:
+                        counts = stats.setdefault("policy_decisions_by_slot", {})
+                        counts[int(slot)] = counts.get(int(slot), 0) + int(count)
                 members_by_team = decision_members_by_episode.get(key)
                 if members_by_team is None:
                     members_by_team = {
@@ -949,58 +979,59 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                         for side, members in context["group_agents_by_team"].items()
                     }
                     decision_members_by_episode[key] = members_by_team
-                if (tick >= terminal["tick"] or
-                        str(team) not in members_by_team or
-                        row["model_slot"] != context["model_slots_by_team"][str(team)]):
+                if np.any(columns["tick"][indices] >= terminal["tick"]):
                     raise ValueError("decision disagrees with its authored episode")
+                for team in np.unique(teams):
+                    team_key = str(int(team))
+                    if team_key not in members_by_team:
+                        raise ValueError("decision disagrees with its authored episode")
+                    team_rows = teams == team
+                    if np.any(slots[team_rows] != context["model_slots_by_team"][team_key]):
+                        raise ValueError("decision disagrees with its authored episode")
+                    members = members_by_team[team_key]
+                    if any(int(agent) not in members for agent in np.unique(agents[team_rows])
+                           if agent != 0):
+                        raise ValueError("decision references an unregistered MA-POCO group agent")
+                grouped = agents != 0
                 if stats is not None:
-                    # Count actual validated applied decisions, including
-                    # ungrouped physical controllers. No extra capture scan.
-                    counts = stats.setdefault("policy_decisions_by_slot", {})
-                    slot = int(row["model_slot"])
-                    counts[slot] = counts.get(slot, 0) + 1
-                if agent == 0:
-                    # Native game-only controllers legitimately share the
-                    # authoritative world and policy forward with an MA-POCA
-                    # team. Their actions still drive CombatWorld, but they
-                    # were never registered with GroupRewardDelivery and
-                    # therefore have no PPO trajectory or group reward.
-                    if stats is not None:
+                    ungrouped = int(np.count_nonzero(~grouped))
+                    if ungrouped:
                         stats["ungrouped_policy_decision_rows"] = (
-                            stats.get("ungrouped_policy_decision_rows", 0) + 1
+                            stats.get("ungrouped_policy_decision_rows", 0) + ungrouped
                         )
+                selected = indices[grouped]
+                if not selected.size:
                     continue
-                if agent not in members_by_team[str(team)]:
-                    raise ValueError("decision references an unregistered MA-POCA group agent")
                 if key not in frames:
                     frames[key] = bytearray()
                     first_seen.append(key)
-                is_learner = int(row["model_slot"]) in learner_slots
-                if is_learner:
-                    if retained_frame_slot is None:
-                        retained_frame_slot = retain_capture_frame(source_rows)
-                    capture_frame_references[retained_frame_slot] += 1
-                    source_slot = retained_frame_slot
-                    source_row = index
-                    compact_opponent = 0
-                else:
-                    # The validator uses these exact fields for opponents;
-                    # only learner-side rows are fed to the group critic.
-                    source_slot = 0
-                    source_row = 0
-                    compact_opponent = 1
-                    if stats is not None:
-                        stats["compact_opponent_decisions"] = (
-                            stats.get("compact_opponent_decisions", 0) + 1
-                        )
-                if source_slot > 0xffffffff or source_row > 0xffffffff:
+                learner = np.isin(columns["model_slot"][selected], tuple(learner_slots))
+                learner_count = int(np.count_nonzero(learner))
+                if learner_count and retained_frame_slot is None:
+                    retained_frame_slot = retain_capture_frame(source_rows)
+                source_slot = retained_frame_slot if learner_count else 0
+                if source_slot > 0xffffffff:
                     raise ValueError("capture decision frame index exceeds its compact field")
-                frames[key].extend(_CAPTURE_DECISION_INDEX.pack(
-                    tick, agent, source_slot, source_row,
-                    int(row["ship"]), int(row["binding_revision"]), team,
-                    compact_opponent,
-                ))
-                queued_decisions += 1
+                # Opponents retain only identity; learner rows borrow the
+                # immutable capture frame until their episode is consumed.
+                records = np.empty(len(selected), dtype=_CAPTURE_DECISION_DTYPE)
+                records["tick"] = columns["tick"][selected]
+                records["agent"] = columns["group_agent"][selected]
+                records["slot"] = np.where(learner, source_slot, 0)
+                records["row"] = np.where(learner, selected, 0)
+                records["ship"] = columns["ship"][selected]
+                records["binding"] = columns["binding_revision"][selected]
+                records["team"] = columns["team"][selected]
+                records["opponent"] = ~learner
+                frames[key].extend(records.tobytes())
+                if learner_count:
+                    capture_frame_references[source_slot] += learner_count
+                if stats is not None and learner_count != len(selected):
+                    stats["compact_opponent_decisions"] = (
+                        stats.get("compact_opponent_decisions", 0) +
+                        len(selected) - learner_count
+                    )
+                queued_decisions += len(selected)
 
         if stats is not None:
             stats["peak_inflight_decisions"] = max(
