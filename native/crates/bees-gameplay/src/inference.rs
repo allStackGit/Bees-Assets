@@ -632,6 +632,15 @@ impl NativeLevelInferenceBatch {
         // writer commits its row. This keeps allocation failures from
         // publishing a batch with missing routes or ownership metadata.
         self.reserve_agents(next_rows)?;
+        // Bulk rollout setup normally reserved this map entry already.
+        // Preserve the standalone push_agent contract too: a new world key
+        // must not trigger an infallible HashMap growth after this point.
+        if self.world_rows.len() == self.world_rows.capacity() {
+            self.world_rows.try_reserve(1)
+                .map_err(|_| NativeInferenceError::Batch(
+                    PolicyBatchError::AllocationFailed,
+                ))?;
+        }
         let world_rows = self.world_rows.entry(world.id).or_default();
         let next_world_rows = world_rows.len().checked_add(1)
             .ok_or(NativeInferenceError::Batch(
