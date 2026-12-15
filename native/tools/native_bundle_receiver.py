@@ -8,8 +8,8 @@ published through the same import path as shared-storage collection.
 
 No Python objects, models or untrusted tar paths are deserialized as code.
 No separate experience format or second learner implementation exists.
-Use a secure private network, SSH tunnel or HTTPS reverse proxy: this
-standard-library receiver serves plain HTTP, not Internet-facing TLS.
+Use a secure private network, SSH tunnel or HTTPS with a configured
+certificate and key. The receiver also supports plain HTTP for private networks.
 """
 import hashlib
 import hmac
@@ -34,6 +34,7 @@ MAX_ARCHIVE_BYTES = 8 * 1024 ** 3
 # The Hub can issue sixteen collectors in one round. Leave room for
 # acknowledgement GETs alongside their streaming uploads/downloads.
 MAX_CLIENTS = 20
+CLIENT_SOCKET_TIMEOUT_SECONDS = 60
 MAX_DOWNLOAD_ATTEMPTS = 4
 MAX_UPLOAD_ATTEMPTS = 4
 TOKEN_ENV = "BEES_NATIVE_BUNDLE_TOKEN"
@@ -780,6 +781,13 @@ def _receiver_handler(owner):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self):
+            # Bound idle TLS handshakes and request headers as well as body
+            # transfers. Otherwise an idle accepted socket can occupy one of
+            # the limited collector slots indefinitely before do_POST runs.
+            self.request.settimeout(CLIENT_SOCKET_TIMEOUT_SECONDS)
+            super().setup()
+
         def log_message(self, format, *args):
             # Authentication secrets are never logged. The collector emits
             # its own measurement receipt after publication.
@@ -894,7 +902,7 @@ def _receiver_handler(owner):
                 try:
                     with file.open("rb") as stream:
                         stream.seek(offset)
-                        self.connection.settimeout(60)
+                        self.connection.settimeout(CLIENT_SOCKET_TIMEOUT_SECONDS)
                         self.send_response(206 if offset else 200)
                         self.send_header("Content-Type", "application/x-native-collector-inputs-tar")
                         self.send_header("Content-Length", str(remaining))
@@ -967,7 +975,7 @@ def _receiver_handler(owner):
             staged = None
             completed = False
             try:
-                self.connection.settimeout(60)
+                self.connection.settimeout(CLIENT_SOCKET_TIMEOUT_SECONDS)
                 staged = owner.prepare_upload(collector_id, digest, total, offset)
                 with staged["path"].open("ab") as stream:
                     remaining = count
