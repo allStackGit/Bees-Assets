@@ -700,15 +700,15 @@ def native_poca_update_policy(self):
                     prefetcher.close()
 
     _poca_flush_cuda_timings()
-    if not diagnostics_enabled:
-        # Preserve the pre-existing update-completion barrier when CUDA timing
-        # events are disabled. The async PPO future publishes policy weights
-        # to the main trainer thread only after this update returns.
-        from bees_native_policy_contract import default_device
-        import torch
+    # The update must finish before publishing weights or reporting elapsed
+    # wall time. Diagnostic event recording can be unavailable or fail, so
+    # the timing flush alone cannot establish completion.
+    from bees_native_policy_contract import default_device
+    import torch
 
-        if getattr(default_device(), "type", None) == "cuda":
-            torch.cuda.synchronize()
+    update_device = default_device()
+    if update_device.type == "cuda":
+        torch.cuda.synchronize(update_device)
     _poca_release_full_cuda_graph(
         getattr(self.optimizer, "optimizer", None)
     )
