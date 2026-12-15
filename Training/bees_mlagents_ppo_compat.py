@@ -3747,27 +3747,26 @@ def _poca_tensor_cache_nbytes(value) -> int:
 
 
 def _poca_move_cache_tensors(value, device):
-    """Recursively move only torch tensors, leaving numpy metadata on CPU."""
+    """Move tensors once per identity, preserving shared cache entries."""
 
     import torch
-    if isinstance(value, torch.Tensor):
-        return value.to(device=device)
-    if isinstance(value, dict):
-        return {
-            key: _poca_move_cache_tensors(child, device)
-            for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            _poca_move_cache_tensors(child, device)
-            for child in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            _poca_move_cache_tensors(child, device)
-            for child in value
-        )
-    return value
+    moved = {}
+
+    def visit(item):
+        if isinstance(item, torch.Tensor):
+            identity = id(item)
+            if identity not in moved:
+                moved[identity] = item.to(device=device)
+            return moved[identity]
+        if isinstance(item, dict):
+            return {key: visit(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        if isinstance(item, tuple):
+            return tuple(visit(child) for child in item)
+        return item
+
+    return visit(value)
 
 
 def _poca_cpu_group_prepare_requested(cache) -> bool:
@@ -3946,11 +3945,13 @@ def _select_poca_update_tensor_cache(
         dtype=torch.long,
         device=index_device,
     )
+    device_indices = {index_tensor.device: index_tensor}
 
     def take(tensor):
-        local_index = index_tensor
-        if tensor.device != index_device:
+        local_index = device_indices.get(tensor.device)
+        if local_index is None:
             local_index = index_tensor.to(device=tensor.device)
+            device_indices[tensor.device] = local_index
         pin_output = (
             tensor.device.type == "cpu"
             and (pin_cpu_output or (non_blocking and device.type == "cuda"))
