@@ -2060,12 +2060,12 @@ def main(argv=None):
             resident["torch_threads"] == args.torch_threads and
             args.learner_gpus == 1 and args.learner_nodes == 1
         )
-        source.seek(0)
         if reuse_resident:
-            if stream_sha256(source) != input_sha:
-                raise ValueError("resident optimizer input checkpoint changed while verifying")
+            # The verified digest already matches the resident state. No
+            # checkpoint bytes are consumed after hashing in this path.
             checkpoint = None
         else:
+            source.seek(0)
             checkpoint = torch.load(source, map_location="cpu", weights_only=True)
             source.seek(0)
             if stream_sha256(source) != input_sha:
