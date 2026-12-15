@@ -1,6 +1,44 @@
 """Native MA-POCA optimizer state and checkpoint contract."""
 
 
+class NativePocaExtrinsicRewardProvider:
+    """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
+
+    __slots__ = ("gamma", "strength", "add_groupmate_rewards")
+
+    def __init__(self, settings):
+        self.gamma = settings.gamma
+        self.strength = settings.strength
+        self.add_groupmate_rewards = True
+
+    def evaluate(self, mini_batch):
+        import numpy as np
+
+        from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+        rewards = np.array(
+            mini_batch[FieldKey.ENVIRONMENT_REWARDS], dtype=np.float32,
+        )
+        if (self.add_groupmate_rewards and
+                FieldKey.GROUPMATE_REWARDS in mini_batch):
+            groupmate_rewards = np.array(
+                [sum(row) for row in mini_batch[FieldKey.GROUPMATE_REWARDS]],
+                dtype=np.float32,
+            )
+            rewards += groupmate_rewards
+        if FieldKey.GROUP_REWARD in mini_batch:
+            rewards += np.array(
+                mini_batch[FieldKey.GROUP_REWARD], dtype=np.float32,
+            )
+        return rewards
+
+    def update(self, mini_batch):
+        return {}
+
+    def get_modules(self):
+        return {}
+
+
 def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next):
     """Apply the preserved POCA lambda-return recurrence to one signal."""
     import numpy as np
@@ -45,9 +83,6 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
 
     def initialize(self, policy, settings):
         import torch
-        from mlagents.trainers.torch_entities.components.reward_providers import (
-            ExtrinsicRewardProvider, create_reward_provider,
-        )
 
         if settings.behavioral_cloning is not None:
             raise ValueError("native POCA does not support behavioral cloning")
@@ -66,12 +101,18 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
         self.baseline_memory_dict = {}
         self.reward_signals = {}
         for signal, signal_settings in settings.reward_signals.items():
-            provider = create_reward_provider(
-                signal, policy.behavior_spec, signal_settings,
-            )
-            if isinstance(provider, ExtrinsicRewardProvider):
-                provider.add_groupmate_rewards = True
-            self.reward_signals[signal.value] = provider
+            signal_name = getattr(signal, "value", signal)
+            if signal_name == "extrinsic":
+                provider = NativePocaExtrinsicRewardProvider(signal_settings)
+            else:
+                from mlagents.trainers.torch_entities.components.reward_providers import (
+                    create_reward_provider,
+                )
+
+                provider = create_reward_provider(
+                    signal, policy.behavior_spec, signal_settings,
+                )
+            self.reward_signals[signal_name] = provider
         self.stream_names = list(self.reward_signals)
         self._critic = critic_type(
             self.stream_names,
