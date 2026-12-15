@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 import tarfile
 import tempfile
@@ -460,15 +461,53 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
             # local installed Python/model paths may have changed.
             def pinned_files(directory):
                 found = {}
+                identities = {}
                 for candidate in directory.rglob("*"):
-                    if candidate.is_symlink():
+                    metadata = candidate.lstat()
+                    if stat.S_ISLNK(metadata.st_mode):
                         raise ValueError("native collector source cannot contain symlinks")
-                    if candidate.is_file():
-                        found[candidate.relative_to(directory).as_posix()] = file_sha256(candidate)
-                    elif not candidate.is_dir():
+                    if stat.S_ISREG(metadata.st_mode):
+                        identity = (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                                    metadata.st_mtime_ns, metadata.st_ctime_ns)
+                        digest = identities.get(identity) if metadata.st_ino else None
+                        if digest is None:
+                            flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+                                     getattr(os, "O_NOFOLLOW", 0) |
+                                     getattr(os, "O_NONBLOCK", 0))
+                            with os.fdopen(os.open(candidate, flags), "rb") as stream:
+                                opened = os.fstat(stream.fileno())
+                                if (not stat.S_ISREG(opened.st_mode) or
+                                        not os.path.samestat(metadata, opened)):
+                                    raise ValueError("native collector source changed while opening")
+                                hasher = hashlib.sha256()
+                                while block := stream.read(CHUNK):
+                                    hasher.update(block)
+                                finished = os.fstat(stream.fileno())
+                                if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+                                        finished.st_size, finished.st_mtime_ns, finished.st_ctime_ns):
+                                    raise ValueError("native collector source changed while reading")
+                                digest = hasher.hexdigest()
+                            if metadata.st_ino:
+                                identities[identity] = digest
+                        current = candidate.lstat()
+                        if identity != (current.st_dev, current.st_ino, current.st_size,
+                                        current.st_mtime_ns, current.st_ctime_ns):
+                            raise ValueError("native collector source changed during recovery")
+                        found[candidate.relative_to(directory).as_posix()] = digest
+                    elif not stat.S_ISDIR(metadata.st_mode):
                         raise ValueError("native collector source contains unexpected filesystem entries")
                 return found
-            if pinned_files(target) != pinned_files(root):
+            # Extraction already checked every archived file. The rewritten
+            # run and content-addressed aliases are the only additions or
+            # changes in the private staging directory.
+            expected = {name: record["sha256"] for name, record in files.items()}
+            expected["run.json"] = file_sha256(root / "run.json")
+            expected[f"models/{checkpoint_sha}.model"] = checkpoint_sha
+            if legacy_archive:
+                for model in models["models"]:
+                    digest = model["sha256"]
+                    expected[f"models/{digest}.model"] = digest
+            if pinned_files(target) != expected:
                 raise ValueError("native collector's original imported inputs differ from the issued archive")
         else:
             root.rename(target)
