@@ -30,6 +30,7 @@ import tempfile
 import zipfile
 
 from native_binary_target import executable_target
+from native_training_artifacts import publish_new_file, sync_directory
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -201,21 +202,8 @@ def archive_release(directory: Path, archive: Path) -> None:
         with open(temporary, "r+b") as completed_archive:
             completed_archive.flush()
             os.fsync(completed_archive.fileno())
-        if os.name == "nt":
-            # Windows rename is create-only: it fails if a concurrent build
-            # has already published this archive name.
-            os.rename(temporary, archive)
-        else:
-            # POSIX rename replaces an existing path. A same-directory hard
-            # link atomically publishes the completed inode and fails if the
-            # destination appeared after the initial check.
-            os.link(temporary, archive)
-            os.unlink(temporary)
-            directory_fd = os.open(archive.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+        publish_new_file(Path(temporary), archive)
+        sync_directory(archive.parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
