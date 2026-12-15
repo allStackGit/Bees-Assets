@@ -1118,8 +1118,15 @@ class NativePocaOptimizer:
         return modules
 
     def validate_loaded_state(self):
-        """Reject malformed Adam moments before a restored learner can update."""
+        """Reject malformed Adam state before a restored learner can update."""
+        import math
         import torch
+
+        checks = {}
+
+        def check(device, condition):
+            previous = checks.get(device)
+            checks[device] = condition if previous is None else torch.logical_and(previous, condition)
 
         for group in self.optimizer.param_groups:
             for parameter in group["params"]:
@@ -1133,8 +1140,17 @@ class NativePocaOptimizer:
                 if any(name not in state for name in required):
                     raise ValueError("native POCA checkpoint has incomplete Adam state")
                 step = state["step"]
-                if not ((torch.is_tensor(step) and step.numel() == 1) or
-                        isinstance(step, (int, float))):
+                if torch.is_tensor(step):
+                    if (step.numel() != 1 or step.is_complex() or step.dtype == torch.bool):
+                        raise ValueError("native POCA checkpoint has an invalid Adam step")
+                    step = step.detach().reshape(())
+                    valid = step >= 0
+                    if step.is_floating_point():
+                        valid = valid & torch.isfinite(step) & (step == torch.floor(step))
+                    check(step.device, valid)
+                elif (type(step) not in (int, float) or step < 0 or
+                      (isinstance(step, float) and
+                       (not math.isfinite(step) or not step.is_integer()))):
                     raise ValueError("native POCA checkpoint has an invalid Adam step")
                 for name in required[1:]:
                     moment = state[name]
@@ -1145,6 +1161,14 @@ class NativePocaOptimizer:
                         raise ValueError(
                             f"native POCA checkpoint has an invalid Adam {name}"
                         )
+                    limit = max(1, (8 * 1024 * 1024) // moment.element_size())
+                    for block in native_checkpoint_tensor_blocks(moment.detach(), limit):
+                        valid = torch.isfinite(block).all()
+                        if name in ("exp_avg_sq", "max_exp_avg_sq"):
+                            valid = valid & (block >= 0).all()
+                        check(moment.device, valid)
+        if not all(bool(flag.item()) for flag in checks.values()):
+            raise ValueError("native POCA checkpoint has invalid Adam values")
 
     def update_reward_signals(self, batch):
         update_stats = {}
