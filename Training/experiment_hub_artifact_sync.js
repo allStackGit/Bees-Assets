@@ -31,6 +31,9 @@ function safeLogPath(relative,allowBeesCandidate=false) {
         DENIED_NAMES.some(name=>s.toLowerCase().includes(name))||
         s==='.'||s==='..'))return false;
     return SUFFIXES.has(path.posix.extname(relative).toLowerCase())||
+        // Native closed episode histories are kept losslessly as gzip
+        // segments. Mirror only this exact gzip shape, not arbitrary blobs.
+        /^BeesEpisode-[0-9]+-[0-9a-f]{32}-[0-9]{5,}\.jsonl\.gz$/.test(parts.at(-1))||
         (allowBeesCandidate&&(relative==='policy-candidate/model.onnx'||
             relative==='policy-candidate/trainer.yaml'));
 }
