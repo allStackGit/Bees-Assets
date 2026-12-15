@@ -3484,7 +3484,9 @@ def _complete_poca_trajectory(
         spans = [] if before==0 else getattr(target,"_bees_device_value_spans",None)
         if (spans is not None and device_value_span is not None
                 and device_value_span[2]-device_value_span[1]==after-before
-                and getattr(target,"_bees_action_chunks",None) is not None):
+                and getattr(target,"_bees_action_chunks",None) is not None
+                and not (isinstance(target, _PocaPreparedUpdateBuffer)
+                         and target.target_column(BufferKey.ADVANTAGES) is not None)):
             pack,lo,hi = device_value_span
             if spans and spans[-1][0] is pack and spans[-1][2]==lo:
                 spans[-1] = (pack,spans[-1][1],hi)
@@ -4050,7 +4052,9 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     spans = [] if not before else getattr(target, "_bees_device_value_spans", None)
     if (spans is not None and device_values is not None
             and np.shares_memory(value, values["extrinsic"])
-            and np.shares_memory(baseline, baselines["extrinsic"])):
+            and np.shares_memory(baseline, baselines["extrinsic"])
+            and not (isinstance(target, _PocaPreparedUpdateBuffer)
+                     and target.target_column(BufferKey.ADVANTAGES) is not None)):
         spans.append((device_values, 0, rows))
     else:
         spans = None
@@ -5923,10 +5927,13 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
     if cache is None:
         return None
     size = buffer.num_experiences
-    chunks = getattr(buffer,"_bees_action_chunks",None)
+    contiguous_targets = (isinstance(buffer, _PocaPreparedUpdateBuffer)
+                          and buffer.target_column(BufferKey.ADVANTAGES) is not None
+                          and set(optimizer.reward_signals) == {"extrinsic"})
+    chunks = None if contiguous_targets else getattr(buffer,"_bees_action_chunks",None)
     if chunks is not None and sum(part[0] for part in chunks)!=size:
         chunks = None
-    spans = getattr(buffer,"_bees_device_value_spans",None)
+    spans = None if contiguous_targets else getattr(buffer,"_bees_device_value_spans",None)
     if (not spans or set(optimizer.reward_signals)!={"extrinsic"}
             or sum(hi-lo for _,lo,hi in spans)!=size):
         spans = None
@@ -5946,10 +5953,11 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
                               for name in optimizer.reward_signals},
             "_critic_value_spans": spans,
         })
-    buffer._bees_action_chunks = None
-    buffer._bees_device_value_spans = None
-    buffer._bees_observation_chunks = None
-    buffer._bees_observation_suffix = None
+    with learner_stage("ppo.cache.retire_chunks"):
+        buffer._bees_action_chunks = None
+        buffer._bees_device_value_spans = None
+        buffer._bees_observation_chunks = None
+        buffer._bees_observation_suffix = None
     return cache
 
 
@@ -6043,7 +6051,9 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
     if len(fields)<2 or len({len(value) for _,_,value in fields})!=1:
         return None
     # All values are immutable for the lifetime of this PPO update.
-    # CPU mirrors remain authoritative for a rejected GPU admission.
+    # A native admitted buffer already owns contiguous CPU target columns;
+    # its single packed upload replaces the fragmented device-span join.
+    # Compatibility buffers may still retain exact critic device spans.
     count = len(fields[0][2])
     resident = []
     if (critic_spans and sum(hi-lo for _,lo,hi in critic_spans)==count
@@ -14052,6 +14062,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # These exact rows have been admitted. Reuse the in-flight
             # preparation rather than canceling and rebuilding it.
             prepared_static = prepared_future.result()
+            prepared_future = None
             print("[Bees PPO lookahead] "
                   f"rows={buffer_length} reused={int(prepared_static is not None)} "
                   f"wait_seconds={time.perf_counter()-wait_started:.6f}",flush=True)
@@ -14433,6 +14444,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             exchange.invalidate()
         workspace_shape = _poca_workspace_shape(tensor_cache, batch_size)
         _poca_update_graph_lifetime(self.optimizer, workspace_shape, requested_secondary_share)
+        promotion_started = time.perf_counter()
         with learner_stage("ppo.device_cache_promotion"):
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache, batch_size=batch_size,
@@ -14443,6 +14455,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     and not _POCA_OPTIMIZATIONS.minibatch_prefetch
                 ),
             )
+        promotion_seconds = time.perf_counter() - promotion_started
+        if diagnostics_enabled:
+            print("[Bees PPO cache promotion] "
+                  f"wall_seconds={promotion_seconds:.6f} "
+                  f"copy_seconds={device_cache['copy_seconds']:.6f}", flush=True)
         from mlagents.torch_utils import default_device, torch
         _poca_pack_resident_scalar_fields(tensor_cache)
         # A resident compact pool already owns the exact input features.
