@@ -32,6 +32,25 @@ class NativePocaExtrinsicRewardProvider:
             )
         return rewards
 
+    def evaluate_into(self, mini_batch, destination):
+        from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+        groupmate_rewards = (
+            mini_batch[FieldKey.GROUPMATE_REWARDS]
+            if self.add_groupmate_rewards and
+            FieldKey.GROUPMATE_REWARDS in mini_batch else None
+        )
+        group_rewards = (
+            mini_batch[FieldKey.GROUP_REWARD]
+            if FieldKey.GROUP_REWARD in mini_batch else None
+        )
+        return destination.extend_extrinsic_rewards(
+            mini_batch[FieldKey.ENVIRONMENT_REWARDS],
+            groupmate_rewards,
+            group_rewards,
+            self.strength,
+        )
+
     def update(self, mini_batch):
         return {}
 

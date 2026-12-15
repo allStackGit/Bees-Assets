@@ -360,6 +360,59 @@ class NativePocaPreallocatedField:
             self._rows[self._length:end] = source
             self._length = end
 
+    def extend_extrinsic_rewards(
+        self, individual_rewards, groupmate_rewards, group_rewards, strength,
+    ):
+        """Fuse Bees' reward streams directly into this bounded float field."""
+        import numpy as np
+
+        count = len(individual_rewards)
+        end = self._length + count
+        if end > self._capacity:
+            raise OverflowError("native POCA preallocated field capacity exceeded")
+        if groupmate_rewards is not None and len(groupmate_rewards) != count:
+            raise ValueError("native POCA groupmate rewards do not match trajectory length")
+        if group_rewards is not None and len(group_rewards) != count:
+            raise ValueError("native POCA group rewards do not match trajectory length")
+
+        if self._rows.dtype == object:
+            if self._length:
+                raise TypeError("cannot fuse numeric rewards into an object POCA field")
+            self._rows = np.empty(self._capacity, dtype=np.float32)
+        elif self._rows.ndim != 1:
+            if self._length:
+                raise TypeError("cannot fuse scalar rewards into a vector POCA field")
+            self._rows = np.empty(self._capacity, dtype=np.float32)
+        else:
+            self._prepare_numeric_dtype(np.dtype(np.float32))
+
+        def numeric_rows(values):
+            view = getattr(values, "_numeric_array_view", None)
+            if callable(view):
+                borrowed = view()
+                if borrowed is not None:
+                    return borrowed
+            return np.asarray(values, dtype=np.float32)
+
+        individual = numeric_rows(individual_rewards)
+        if individual.shape != (count,):
+            raise ValueError("native POCA individual rewards must be scalar rows")
+        output = self._rows[self._length:end]
+        np.copyto(output, individual, casting="unsafe")
+        if groupmate_rewards is not None:
+            for index, row in enumerate(groupmate_rewards):
+                output[index] = np.float32(
+                    output[index] + np.float32(sum(row))
+                )
+        if group_rewards is not None:
+            group = numeric_rows(group_rewards)
+            if group.shape != (count,):
+                raise ValueError("native POCA group rewards must be scalar rows")
+            np.add(output, group, out=output, casting="unsafe")
+        np.multiply(output, strength, out=output, casting="unsafe")
+        self._length = end
+        return np.sum(output)
+
     def set(self, values):
         if len(values) > self._capacity:
             raise OverflowError("native POCA preallocated field capacity exceeded")

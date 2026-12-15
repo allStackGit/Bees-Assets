@@ -460,7 +460,10 @@ class NativePocaRound:
     ):
         """Own reward evaluation, POCA returns, and buffer admission."""
         import numpy as np
-        from bees_native_poca_optimizer import native_poca_lambda_return
+        from bees_native_poca_optimizer import (
+            NativePocaExtrinsicRewardProvider,
+            native_poca_lambda_return,
+        )
 
         from bees_native_poca_buffer import (
             NativePocaFieldKey as FieldKey,
@@ -482,12 +485,19 @@ class NativePocaRound:
         )
 
         for name, reward_signal in reward_signals.items():
-            evaluated = (
-                reward_signal.evaluate(trajectory_buffer)
-                * reward_signal.strength
-            )
-            trajectory_buffer[("rewards", name)].extend(evaluated)
-            self.collected_rewards[name][agent_id] += np.sum(evaluated)
+            reward_field = trajectory_buffer[("rewards", name)]
+            if isinstance(reward_signal, NativePocaExtrinsicRewardProvider):
+                reward_total = reward_signal.evaluate_into(
+                    trajectory_buffer, reward_field,
+                )
+            else:
+                evaluated = (
+                    reward_signal.evaluate(trajectory_buffer)
+                    * reward_signal.strength
+                )
+                reward_field.extend(evaluated)
+                reward_total = np.sum(evaluated)
+            self.collected_rewards[name][agent_id] += reward_total
 
         global_advantages = None
         advantage_count = 0
