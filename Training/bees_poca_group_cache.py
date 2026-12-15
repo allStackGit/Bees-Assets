@@ -7,7 +7,6 @@ from bees_poca_runtime_state import (
 )
 
 POCA_PACKED_GROUP_CACHE_MAX_BYTES = 8 * 1024 * 1024 * 1024
-POCA_GROUP_COMPACT_PROJECT_CHUNK_ROWS = 512
 
 
 class _PocaRaggedGroupObs:
@@ -84,16 +83,8 @@ def _build_poca_group_obs_cache(
         FACTION_INDEX,
     )
 
-    compact_projector = None
-    compact_width = None
     if factorized:
-        from bees_mlagents_factorized_poca import (
-            GROUP_COMPACT_WIDTH,
-            compact_group_observation_numpy,
-        )
-
-        compact_projector = compact_group_observation_numpy
-        compact_width = int(GROUP_COMPACT_WIDTH)
+        raise ValueError("the retired factorized POCA critic is unavailable")
 
     counts = np.asarray(groupmate_counts, dtype=np.int32)
     size = int(counts.shape[0])
@@ -124,11 +115,9 @@ def _build_poca_group_obs_cache(
     # The active Bees contract has one fixed vector observation.  In the stock
     # critic path, exploit exact repetition across focal/group rows before
     # allocating the multi-GiB packed cache.  The fallback below preserves the
-    # existing generic behavior for any other shape or for the retired factorized
-    # critic path.
+    # existing generic behavior for any other shape.
     can_share_full_rows = bool(
-        not factorized
-        and len(fields) == 1
+        len(fields) == 1
         and isinstance(current_obs, (list, tuple))
         and len(current_obs) == 1
         and getattr(current_obs[0], "device", None) is not None
@@ -370,11 +359,7 @@ def _build_poca_group_obs_cache(
     estimated_bytes = 0
     actual_members = int(counts.astype(np.int64, copy=False).sum())
     for spec in policy.behavior_spec.observation_specs:
-        elements = (
-            compact_width
-            if compact_width is not None
-            else int(np.prod(spec.shape, dtype=np.int64))
-        )
+        elements = int(np.prod(spec.shape, dtype=np.int64))
         estimated_bytes += (
             actual_members
             * elements
@@ -395,45 +380,13 @@ def _build_poca_group_obs_cache(
             if source_rows.size == 0:
                 positions.append(None)
                 continue
-            if compact_projector is None:
-                compact = np.stack(
-                    [
-                        np.asarray(
-                            field[int(row)][position],
-                            dtype=np.float32,
-                        )
-                        for row in source_rows
-                    ],
-                    axis=0,
-                )
-            else:
-                compact = np.empty(
-                    (int(source_rows.size), int(compact_width)),
-                    dtype=np.float32,
-                )
-                for chunk_start in range(
-                    0,
-                    int(source_rows.size),
-                    POCA_GROUP_COMPACT_PROJECT_CHUNK_ROWS,
-                ):
-                    chunk_rows = source_rows[
-                        chunk_start :
-                        chunk_start + POCA_GROUP_COMPACT_PROJECT_CHUNK_ROWS
-                    ]
-                    full_chunk = np.stack(
-                        [
-                            np.asarray(
-                                field[int(row)][position],
-                                dtype=np.float32,
-                            )
-                            for row in chunk_rows
-                        ],
-                        axis=0,
-                    )
-                    compact[
-                        chunk_start :
-                        chunk_start + int(chunk_rows.size)
-                    ] = compact_projector(full_chunk)
+            compact = np.stack(
+                [
+                    np.asarray(field[int(row)][position], dtype=np.float32)
+                    for row in source_rows
+                ],
+                axis=0,
+            )
             values = _poca_cpu_tensor(compact, torch.float32)
             lookup = np.full(size, -1, dtype=np.int32)
             lookup[source_rows] = np.arange(
@@ -550,6 +503,9 @@ def _select_poca_ragged_group_obs(
     semantics are unchanged.
     """
 
+    if factorized:
+        raise ValueError("the retired factorized POCA critic is unavailable")
+
     import numpy as np
     import torch
 
@@ -613,7 +569,7 @@ def _select_poca_ragged_group_obs(
                 rows = [np.asarray(field[int(indices[row])][position], dtype=np.float32)
                         for row in valid_rows]
                 if (pinned_staging is not None and non_blocking and
-                        device.type == "cuda" and not factorized):
+                        device.type == "cuda"):
                     shape = rows[0].shape
                     compact_tensor = pinned_staging.allocate(
                         (len(rows), *shape), torch.float32,
@@ -626,14 +582,6 @@ def _select_poca_ragged_group_obs(
                     compact = None
                 else:
                     compact = np.stack(rows, axis=0)
-                if factorized:
-                    from bees_mlagents_factorized_poca import (
-                        compact_group_observation_numpy,
-                    )
-
-                    compact = compact_group_observation_numpy(
-                        compact
-                    )
                 if compact is not None:
                     compact_tensor = _poca_cpu_tensor(compact, torch.float32)
                 if (
@@ -682,6 +630,9 @@ def _poca_prepare_compact_group_obs(
     defer_packed_values: bool = False,
 ):
     """Select only real group rows on CPU; leave minibatch padding for CUDA."""
+
+    if factorized:
+        raise ValueError("the retired factorized POCA critic is unavailable")
 
     import numpy as np
     import torch
@@ -756,14 +707,6 @@ def _poca_prepare_compact_group_obs(
                     ],
                     axis=0,
                 )
-                if factorized:
-                    from bees_mlagents_factorized_poca import (
-                        compact_group_observation_numpy,
-                    )
-
-                    compact = compact_group_observation_numpy(
-                        compact
-                    )
                 values = _poca_cpu_tensor(
                     compact,
                     torch.float32,
@@ -789,7 +732,7 @@ def _poca_transfer_prepared_group_obs_compact(
     prepared,
     device,
 ):
-    """Transfer only real prepared group rows for the factorized critic."""
+    """Transfer only real prepared group rows before stock POCA padding."""
 
     if not isinstance(prepared, _PocaPreparedGroupObs):
         return []

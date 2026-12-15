@@ -118,11 +118,10 @@ def _poca_group_obs_tensors_from_buffer(
     *,
     factorized: bool = False,
 ):
-    """Create group tensors for trajectory value evaluation.
+    """Create NaN-padded group tensors for stock POCA value evaluation."""
 
-    Factorized POCA transfers only real compact critic rows. Generic POCA keeps
-    stock-equivalent NaN-padded full observations.
-    """
+    if factorized:
+        raise ValueError("the retired factorized POCA critic is unavailable")
 
     import numpy as np
     import torch
@@ -143,7 +142,7 @@ def _poca_group_obs_tensors_from_buffer(
     if max_groupmates <= 0:
         return []
 
-    if (not factorized and len(policy.behavior_spec.observation_specs) == 1 and
+    if (len(policy.behavior_spec.observation_specs) == 1 and
             torch.device(device).type == "cuda"):
         packed = _poca_packed_group_obs_tensors(
             get_group_field(0), counts,
@@ -173,20 +172,11 @@ def _poca_group_obs_tensors_from_buffer(
                 ],
                 axis=0,
             )
-            if factorized:
-                from bees_mlagents_factorized_poca import (
-                    compact_group_observation_numpy,
-                )
-
-                compact = compact_group_observation_numpy(compact)
             compact_tensor = torch.as_tensor(
                 np.ascontiguousarray(compact),
                 dtype=torch.float32,
                 device=device,
             )
-            if factorized:
-                positions.append(compact_tensor)
-                continue
             if valid_rows.size == batch_size:
                 # Every sample has this groupmate position, so the compact
                 # row order already matches the dense POCA batch. Avoid a
@@ -233,11 +223,10 @@ def _evaluate_poca_trajectory_batch(
             "Batched Bees POCA trajectory evaluation requires a feed-forward policy."
         )
 
+    if getattr(trainer.optimizer, "_bees_factorized_poca", False):
+        raise ValueError("the retired factorized POCA critic is unavailable")
     n_obs = len(trainer.policy.behavior_spec.observation_specs)
     next_buffer = _build_poca_next_observation_buffer(trajectories, n_obs)
-    factorized_poca = bool(
-        getattr(trainer.optimizer, "_bees_factorized_poca", False)
-    )
     slot_limits = _structured_training_slot_limits(
         trainer.policy,
         merged,
@@ -245,7 +234,6 @@ def _evaluate_poca_trajectory_batch(
             trajectory.next_obs
             for trajectory in trajectories
         ],
-        include_group_observations=not factorized_poca,
         current_observations_cpu=current_observations_cpu,
     )
     slot_token = set_training_slot_limits(slot_limits)
@@ -263,7 +251,6 @@ def _evaluate_poca_trajectory_batch(
                 merged,
                 current_counts,
                 current_obs[0].device,
-                factorized=factorized_poca,
             )
             from bees_native_poca_optimizer import (
                 native_poca_group_actions_from_buffer,
@@ -315,7 +302,6 @@ def _evaluate_poca_trajectory_batch(
                 next_buffer,
                 next_counts,
                 next_obs[0].device,
-                factorized=factorized_poca,
             )
             next_valid_rows = (
                 _poca_groupmate_valid_row_indices(next_counts)

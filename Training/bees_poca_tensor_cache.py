@@ -270,6 +270,9 @@ def _poca_groupmate_counts(policy, batch, batch_size):
 def _build_poca_update_tensor_cache(optimizer, buffer):
     """Tensorize PPO fields once and release source rows as soon as they are copied."""
 
+    if getattr(optimizer, "_bees_factorized_poca", False):
+        raise ValueError("the retired factorized POCA critic is unavailable")
+
     import numpy as np
     import torch
     from bees_native_poca_buffer import (
@@ -417,15 +420,12 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             )
         ]
 
-    factorized_group_obs = bool(
-        getattr(optimizer, "_bees_factorized_poca", False)
-    )
+    factorized_group_obs = False
     with learner_stage("ppo.cache.group_observations"):
         groupmate_obs = _build_poca_group_obs_cache(
             policy,
             buffer,
             groupmate_counts,
-            factorized=factorized_group_obs,
             current_obs=current_obs,
             max_bytes=group_cache_budget,
         )
@@ -443,7 +443,6 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     slot_limits = _structured_training_slot_limits(
         policy,
         buffer,
-        include_group_observations=not factorized_group_obs,
         current_observations_cpu=current_obs[0],
     )
 
