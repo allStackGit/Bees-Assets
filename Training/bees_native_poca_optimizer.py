@@ -584,11 +584,15 @@ def validate_native_poca_trajectory_estimates(
             ("baselines", baseline_estimates[name]),
         ):
             try:
-                rows = np.asarray(estimates, dtype=np.float32)
+                rows = native_poca_array(estimates, dtype=np.float32)
             except (TypeError, ValueError, OverflowError) as error:
                 raise ValueError(
                     f"native POCA {label} are not numeric for {name!r}"
                 ) from error
+            if rows.shape != (trajectory_length,):
+                raise ValueError(
+                    f"native POCA {label} must contain scalar rows for {name!r}"
+                )
             if not np.isfinite(rows).all():
                 raise ValueError(
                     f"native POCA {label} contain non-finite values for {name!r}"
