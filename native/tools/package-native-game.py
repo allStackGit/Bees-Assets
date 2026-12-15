@@ -269,6 +269,15 @@ DEPLOYED_GAME_SOURCES = (
     "native/tools/policy_runtime_sources.json",
 )
 
+# The packaged verifier imports these files even for game-only releases.
+RELEASE_TOOL_SOURCES = (
+    "package-native-game.py",
+    "package_policy_manifest.py",
+    "native_release_stock.py",
+    "original_source_manifest.py",
+    "policy_runtime_sources.json",
+)
+
 
 def package_policy_runtime(destination: Path) -> None:
     for name in POLICY_WORKER_SOURCES + MLAGENTS_ACTOR_SOURCES + DEPLOYED_GAME_SOURCES:
@@ -1246,6 +1255,8 @@ def verify_native_package(directory: Path) -> dict:
             actual.add(file.relative_to(directory).as_posix())
     if actual != set(expected):
         raise ValueError("native release inventory does not match its files")
+    if any(f"native/tools/{name}" not in expected for name in RELEASE_TOOL_SOURCES):
+        raise ValueError("native release lacks required verification tools")
     for name, (size, digest) in expected.items():
         file = directory / name
         if file.stat().st_size != size:
@@ -1655,8 +1666,7 @@ def main() -> None:
         # these tools does not introduce Python into native game execution.
         tools_dir = staging / "native/tools"
         tools_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("package-native-game.py", "package_policy_manifest.py", "native_release_stock.py",
-                     "policy_runtime_sources.json"):
+        for name in RELEASE_TOOL_SOURCES:
             shutil.copy2(ROOT / "native/tools" / name, tools_dir / name)
         # Remote controllers are optional Python/Tk tools. The canonical
         # simulation core stays Rust-native; trained policy inference
