@@ -165,6 +165,7 @@ def _select_poca_update_tensor_cache(
             selected_groupmate_counts,
             device,
             non_blocking=non_blocking,
+            pinned_staging=pinned_staging,
             factorized=bool(
                 cache.get("factorized_group_obs", False)
             ),

@@ -545,6 +545,7 @@ def _select_poca_ragged_group_obs(
     *,
     non_blocking: bool = False,
     factorized: bool = False,
+    pinned_staging=None,
 ):
     """Pack only the selected minibatch's real groupmate rows.
 
@@ -589,14 +590,19 @@ def _select_poca_ragged_group_obs(
                     copy=False,
                 )
                 packed_device = packed_position.values.device
-                compact_tensor = packed_position.values.index_select(
-                    0,
-                    torch.as_tensor(
-                        selected_ids,
-                        dtype=torch.long,
-                        device=packed_device,
-                    ),
+                selected_indices = torch.as_tensor(
+                    selected_ids, dtype=torch.long, device=packed_device,
                 )
+                if (pinned_staging is not None and non_blocking and
+                        packed_device.type == "cpu" and device.type == "cuda"):
+                    compact_tensor = pinned_staging.allocate(
+                        (len(selected_indices), *packed_position.values.shape[1:]),
+                        packed_position.values.dtype,
+                    )
+                    torch.index_select(packed_position.values, 0, selected_indices,
+                                       out=compact_tensor)
+                else:
+                    compact_tensor = packed_position.values.index_select(0, selected_indices)
                 if compact_tensor.device != device:
                     if (
                         non_blocking
@@ -610,16 +616,22 @@ def _select_poca_ragged_group_obs(
                         non_blocking=non_blocking,
                     )
             else:
-                compact = np.stack(
-                    [
-                        np.asarray(
-                            field[int(indices[row])][position],
-                            dtype=np.float32,
-                        )
-                        for row in valid_rows
-                    ],
-                    axis=0,
-                )
+                rows = [np.asarray(field[int(indices[row])][position], dtype=np.float32)
+                        for row in valid_rows]
+                if (pinned_staging is not None and non_blocking and
+                        device.type == "cuda" and not factorized):
+                    shape = rows[0].shape
+                    compact_tensor = pinned_staging.allocate(
+                        (len(rows), *shape), torch.float32,
+                    )
+                    destination = compact_tensor.numpy()
+                    for row_index, row in enumerate(rows):
+                        if row.shape != shape:
+                            raise ValueError("native POCA group observation shapes differ")
+                        destination[row_index] = row
+                    compact = None
+                else:
+                    compact = np.stack(rows, axis=0)
                 if factorized:
                     from bees_mlagents_factorized_poca import (
                         compact_group_observation_numpy,
@@ -628,10 +640,8 @@ def _select_poca_ragged_group_obs(
                     compact = compact_group_observation_numpy(
                         compact
                     )
-                compact_tensor = _poca_cpu_tensor(
-                    compact,
-                    torch.float32,
-                )
+                if compact is not None:
+                    compact_tensor = _poca_cpu_tensor(compact, torch.float32)
                 if (
                     non_blocking
                     and device.type == "cuda"
