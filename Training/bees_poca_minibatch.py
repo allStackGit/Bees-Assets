@@ -59,7 +59,7 @@ def _poca_move_cache_tensors(value, device):
         moved.clear()
 
 
-def _poca_pack_small_minibatch_tensors(tensors, indices, device, staging):
+def _poca_pack_small_minibatch_tensors(tensors, indices, device, staging, *, non_blocking):
     """Gather small CPU fields into one transfer per dtype.
 
     Returned tensors are views into the transferred allocation. The caller owns
@@ -92,7 +92,7 @@ def _poca_pack_small_minibatch_tensors(tensors, indices, device, staging):
             destination = packed[offset:offset + size].view(shape)
             torch.index_select(field, 0, indices, out=destination)
             offset += size
-        transferred = packed.to(device=device, non_blocking=True)
+        transferred = packed.to(device=device, non_blocking=non_blocking)
         offset = 0
         for field, shape, size in zip(fields, shapes, sizes):
             selected[id(field)] = transferred[offset:offset + size].view(shape)
@@ -181,7 +181,7 @@ def _select_poca_update_tensor_cache(
         if selected_groupmate_counts.size
         else 0
     )
-    if (cache.get("native_buffer", False) and non_blocking and
+    if (cache.get("native_buffer", False) and
             device.type == "cuda" and index_tensor.device.type == "cpu"):
         group_count = min(
             max_groupmates,
@@ -198,6 +198,7 @@ def _select_poca_update_tensor_cache(
         ]
         packed_small = _poca_pack_small_minibatch_tensors(
             small_fields, index_tensor, device, pinned_staging,
+            non_blocking=non_blocking,
         )
     selected_faction = cache["faction_values"][indices]
     bee_weight = np.clip(
