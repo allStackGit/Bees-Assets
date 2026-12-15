@@ -9682,7 +9682,8 @@ def _poca_publish_graph_gradients(gradients, *, owned_buffers=None):
             torch._foreach_copy_(targets, sources)
 
 
-def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *, allow_capture=True):
+def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *,
+                             allow_capture=True, replay_only=False):
     """Capture one device-local forward/backward, never the optimizer step.
 
     The caller serializes graph setup across devices and holds both GPU
@@ -9750,13 +9751,13 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         ) + 1
         return state["outputs"]
 
-    if not allow_capture:
+    if replay_only:
         return None
     ready, exhausted = _poca_graph_candidate_ready(state, signature)
     if exhausted:
         states[device.index] = {"disabled": True}
         return None
-    if not ready:
+    if not ready or not allow_capture:
         return None
 
     if "warm_active" not in state:
@@ -10177,8 +10178,8 @@ def _poca_dual_device_forward(
 
                         output = _poca_device_shard_graph(
                             optimizer, device, live, tensors, module, counts, execute,
-                            allow_capture=(not replay_only and
-                                           (executor is None or graph_setup_possible)),
+                            allow_capture=(executor is None or graph_setup_possible),
+                            replay_only=replay_only,
                         )
                     else:
                         # A plan that cannot be safely bucketed remains
