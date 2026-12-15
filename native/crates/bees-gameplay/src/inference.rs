@@ -228,6 +228,9 @@ pub struct NativeLevelInferenceBatch {
     binding_revisions: Vec<u64>,
     finalized: bool,
     failed: bool,
+    /// Largest fully reserved logical agent batch. All backing buffers are
+    /// retained across clear(), so smaller future rows need only this check.
+    reserved_agent_rows: usize,
     measurements: NativeInferenceMeasurements,
     /// Never reset by clear(): the sampling schedule spans batch reuse.
     rollout_calls: u64,
@@ -339,6 +342,9 @@ impl NativeLevelInferenceBatch {
     pub fn reserve_agents(&mut self, count: usize)
         -> Result<(), NativeInferenceError>
     {
+        if count <= self.reserved_agent_rows {
+            return Ok(());
+        }
         self.batch.reserve_agents(count)?;
         let statistics = count.checked_mul(BEHAVIOR_STATS_PER_ROW)
             .ok_or(NativeInferenceError::Batch(
@@ -350,6 +356,7 @@ impl NativeLevelInferenceBatch {
             self.group_agent_ids.capacity() >= count &&
             self.group_agents_seen.capacity() >= count &&
             self.binding_revisions.capacity() >= count {
+            self.reserved_agent_rows = count;
             return Ok(());
         }
         self.behavior_statistics.try_reserve(
@@ -382,6 +389,7 @@ impl NativeLevelInferenceBatch {
         ).map_err(|_| NativeInferenceError::Batch(
             PolicyBatchError::AllocationFailed,
         ))?;
+        self.reserved_agent_rows = count;
         Ok(())
     }
 
