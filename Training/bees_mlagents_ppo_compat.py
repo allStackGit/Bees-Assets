@@ -18696,21 +18696,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
         if eligible:
             _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
-            estimated = cache.get("row_work")
-            balanced = _poca_balanced_share(self, share)
-            graph_states = getattr(self, "_bees_dual_graphs", {})
-            alignment = (POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS
-                         if _POCA_OPTIMIZATIONS.cuda_graphs
-                         and any(not graph_states.get(i, {}).get("disabled")
-                                 for i in (0, 1)) else 1)
-            rows = secondary_row_count(
-                cache["groupmate_counts"][indices], balanced,
-                work=None if estimated is None else estimated[indices],
-                alignment=alignment)
             with secondary_learner_slot(lease) as admitted:
                 if not admitted:
                     _POCA_UPDATE_CACHE_STATE.dual_busy += 1
                 else:
+                    # GPU arbitration comes first. When inference owns GPU 1,
+                    # skip the entire shard-layout and graph-planning pass.
+                    estimated = cache.get("row_work")
+                    balanced = _poca_balanced_share(self, share)
+                    graph_states = getattr(self, "_bees_dual_graphs", {})
+                    alignment = (POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS
+                                 if _POCA_OPTIMIZATIONS.cuda_graphs
+                                 and any(not graph_states.get(i, {}).get("disabled")
+                                         for i in (0, 1)) else 1)
+                    rows = secondary_row_count(
+                        cache["groupmate_counts"][indices], balanced,
+                        work=None if estimated is None else estimated[indices],
+                        alignment=alignment)
                     requested_rows = rows
                     original_indices = indices
                     indices, rows = _poca_resident_minibatch_order(cache, indices, rows, alignment=alignment)
@@ -18762,7 +18764,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 following = _POCA_UPDATE_CACHE_STATE.dual_next_indices
                                 if following is not None:
                                     predicted = secondary_row_count(
-                                        cache["groupmate_counts"][following], _poca_balanced_share(self,share),
+                                        cache["groupmate_counts"][following], balanced,
                                         work=None if estimated is None else estimated[following],
                                         alignment=alignment)
                                     plan_prefetcher.submit(cache, following, predicted, alignment=alignment)
