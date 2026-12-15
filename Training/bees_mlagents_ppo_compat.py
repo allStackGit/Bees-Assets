@@ -4287,7 +4287,7 @@ def _poca_shared_focal_canonical_rows(cache):
     return canonical
 
 
-def _poca_shared_focal_dedup_plan(cache, canonical, indices):
+def _poca_shared_focal_dedup_plan(cache, canonical, indices, *, include_focal_indices=False):
     """Build the same minibatch encoding map using preverified shared rows."""
     import numpy as np
     import torch
@@ -4330,7 +4330,7 @@ def _poca_shared_focal_dedup_plan(cache, canonical, indices):
     if saved_rows < POCA_DEDUP_MIN_SAVED_ROWS:
         return None
     focal = cache["current_obs"][0]
-    return {
+    plan = {
         "unique_obs": [focal.index_select(0, torch.tensor(unique_rows, dtype=torch.long))],
         "current_inverse": torch.from_numpy(current_inverse),
         "group_inverse": group_inverse,
@@ -4338,6 +4338,9 @@ def _poca_shared_focal_dedup_plan(cache, canonical, indices):
         "unique_rows": len(unique_rows),
         "saved_rows": int(saved_rows),
     }
+    if include_focal_indices:
+        plan["focal_indices"] = torch.tensor(unique_rows, dtype=torch.long)
+    return plan
 
 
 def _poca_transform_selected_minibatch(value, tensor_transform):
@@ -4908,8 +4911,18 @@ class _PocaCpuMinibatchPreparer:
         )
         selection_seconds = time.perf_counter() - started
         dedup_started = time.perf_counter()
+        resident_focal = bool(
+            not self.full_minibatch
+            and self.shared_focal_rows is not None
+            and len(self.cache["current_obs"]) == 1
+            and self.cache["current_obs"][0].device.type == "cuda"
+            and self.cache["current_obs"][0].shape == self.group_source["current_obs"][0].shape
+        )
         dedup_plan = (
-            _poca_shared_focal_dedup_plan(self.group_source, self.shared_focal_rows, indices)
+            _poca_shared_focal_dedup_plan(
+                self.group_source, self.shared_focal_rows, indices,
+                include_focal_indices=resident_focal,
+            )
             if self.shared_focal_rows is not None
             else _poca_build_observation_dedup_plan(observation_source)
         )
@@ -4941,6 +4954,11 @@ class _PocaCpuMinibatchPreparer:
                     effective_slot_limits,
                 )
             )
+            if resident_focal:
+                # The full focal cache is already on the device. Keep only
+                # row indices for transfer after CPU packing has inspected
+                # the observations.
+                del dedup_plan["unique_obs"]
         if self.full_minibatch:
             selected = _select_poca_update_tensor_cache(
                 self.cache,
@@ -4993,6 +5011,11 @@ class _PocaCpuMinibatchPreparer:
             _poca_record_timing(f"cpu_prepare_{name}", seconds)
 
         plan = selected.get("observation_dedup")
+        if plan is not None and "focal_indices" in plan:
+            focal_indices = plan.pop("focal_indices").to(
+                device=self.cache["current_obs"][0].device, non_blocking=True,
+            )
+            plan["unique_obs"] = [self.cache["current_obs"][0].index_select(0, focal_indices)]
         if plan is not None:
             _POCA_TIMING_STATE.dedup_input_rows += int(
                 plan.get("input_rows", 0)
