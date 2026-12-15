@@ -2559,6 +2559,10 @@ def _complete_poca_trajectory(
             trainer.collected_group_rewards.pop(agent_id)
 
     if trajectory.all_group_dones_reached and trajectory.done_reached:
+        from mlagents_envs.side_channel.stats_side_channel import (
+            StatsAggregationMethod,
+        )
+
         _add_optional_poca_stat(
             trainer,
             "stats_reporter",
