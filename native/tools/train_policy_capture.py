@@ -2183,14 +2183,66 @@ def synchronized_native_model_digest(modules, torch):
     import math
 
     digest = hashlib.sha256()
+    pending = []
+    pending_group = None
+    pending_elements = 0
+
+    def flush():
+        nonlocal pending_group, pending_elements
+        if not pending:
+            return
+        tensors = [item for item in pending if not isinstance(item, bytes)]
+        # One device transfer per bounded group of small tensors. The byte
+        # stream still follows the original checkpoint's logical ordering.
+        packed = (tensors[0] if len(tensors) == 1 else torch.cat(tensors)).to("cpu")
+        if (packed.is_floating_point() or packed.is_complex()) and not bool(
+            torch.isfinite(packed).all().item()
+        ):
+            raise ValueError("native learner produced non-finite checkpoint state")
+        offset = 0
+        for item in pending:
+            if isinstance(item, bytes):
+                digest.update(item)
+            else:
+                count = item.numel()
+                digest.update(memoryview(packed[offset:offset + count].view(torch.uint8).numpy()))
+                offset += count
+        pending.clear()
+        pending_group = None
+        pending_elements = 0
+
+    def emit(data):
+        if pending:
+            pending.append(data)
+            if len(pending) >= 4096:
+                flush()
+        else:
+            digest.update(data)
+
+    def tensor_block(block):
+        nonlocal pending_group, pending_elements
+        if block.device.type == "cpu":
+            flush()
+            if (block.is_floating_point() or block.is_complex()) and not bool(
+                torch.isfinite(block).all().item()
+            ):
+                raise ValueError("native learner produced non-finite checkpoint state")
+            digest.update(memoryview(block.view(torch.uint8).numpy()))
+            return
+        group = (block.device, block.dtype)
+        limit = max(1, (8 * 1024 * 1024) // block.element_size())
+        if pending and (group != pending_group or pending_elements + block.numel() > limit):
+            flush()
+        pending_group = group
+        pending.append(block)
+        pending_elements += block.numel()
 
     def tagged_header(tag, length):
-        digest.update(tag)
-        digest.update(length.to_bytes(8, "little"))
+        emit(tag + length.to_bytes(8, "little"))
 
     def tagged(tag, value=b""):
         tagged_header(tag, len(value))
-        digest.update(value)
+        emit(value)
 
     from bees_native_poca_optimizer import native_checkpoint_tensor_blocks
 
@@ -2205,12 +2257,7 @@ def synchronized_native_model_digest(modules, torch):
             # length prefix and logical byte order match the full encoding.
             chunk_elements = max(1, (8 * 1024 * 1024) // item_size)
             for block in native_checkpoint_tensor_blocks(value, chunk_elements):
-                cpu = block.to(device="cpu")
-                if (cpu.is_floating_point() or cpu.is_complex()) and not bool(
-                    torch.isfinite(cpu).all().item()
-                ):
-                    raise ValueError("native learner produced non-finite checkpoint state")
-                digest.update(memoryview(cpu.view(torch.uint8).numpy()))
+                tensor_block(block)
         elif isinstance(value, dict):
             tagged(b"D", str(len(value)).encode())
             for key in sorted(value, key=lambda k: (type(k).__name__, repr(k))):
@@ -2244,6 +2291,7 @@ def synchronized_native_model_digest(modules, torch):
     for name, module in sorted(modules.items()):
         tagged(b"M", name.encode("utf-8"))
         feed(module.state_dict())
+    flush()
     return digest.hexdigest()
 
 
