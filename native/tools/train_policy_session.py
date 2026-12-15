@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -23,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -34,6 +35,7 @@ if __name__ == "__main__":
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from native_windows_rollout_job import owned_process_signals, start_windows_owned_process
 from native_training_artifacts import (atomic_json, check_learner, file_sha256,
+                                       publish_new_file, sync_directory,
                                        native_input_dependencies,
                                        learner_runtime_sha256,
                                        check_native_input_dependencies,
@@ -463,18 +465,66 @@ def pinned(path):
 
 
 class SessionRolloutBinary:
-    """Resolve one collector for local rounds and holdouts in this invocation."""
+    """Own the automatic collector across rounds, holdouts and restarts."""
 
-    def __init__(self, explicit):
+    def __init__(self, explicit, root):
         self.binary = explicit
+        self.root = root
         self.lock = threading.Lock()
+
+    def _automatic_binary(self):
+        receipt = self.root / "native-rollout-binary.json"
+        target = {"platform": sys.platform, "machine": platform.machine().lower()}
+        if receipt.exists() or receipt.is_symlink():
+            if receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 4096:
+                raise ValueError("invalid native session collector receipt")
+            record = read_json(receipt)
+            digest = record.get("sha256")
+            if (record.get("schema_version") != 1 or record.get("target") != target or
+                    not isinstance(digest, str) or
+                    re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+                raise ValueError("native session collector target or identity changed")
+        else:
+            from train_policy_round import build_native_rollout_binary
+            source = build_native_rollout_binary()
+            digest = file_sha256(source)
+            destination = self.root / self._filename(digest)
+            if not destination.exists() and not destination.is_symlink():
+                pending = None
+                try:
+                    with NamedTemporaryFile(dir=self.root, prefix=".collector-",
+                                            suffix=".pending", delete=False) as stream:
+                        pending = Path(stream.name)
+                        with source.open("rb") as original:
+                            shutil.copyfileobj(original, stream)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    shutil.copymode(source, pending)
+                    if file_sha256(pending) != digest:
+                        raise ValueError("native collector changed while being retained")
+                    publish_new_file(pending, destination)
+                    sync_directory(self.root)
+                finally:
+                    if pending is not None:
+                        pending.unlink(missing_ok=True)
+            if destination.is_symlink() or not destination.is_file() or file_sha256(destination) != digest:
+                raise ValueError("retained native collector differs from its build")
+            atomic_json(receipt, {"schema_version": 1, "target": target, "sha256": digest},
+                        create_only=True)
+        destination = self.root / self._filename(digest)
+        if destination.is_symlink() or not destination.is_file() or file_sha256(destination) != digest:
+            raise ValueError("retained native collector is missing or changed")
+        return {"path": str(destination), "sha256": digest}
+
+    @staticmethod
+    def _filename(digest):
+        return "policy-rollout-" + digest + (".exe" if os.name == "nt" else "")
 
     def get(self):
         # Monitoring suites can request the executable concurrently.
         with self.lock:
             if self.binary is None:
-                from train_policy_round import build_native_rollout_binary
-                self.binary = pinned(build_native_rollout_binary())
+                self.binary = self._automatic_binary()
             if file_sha256(Path(self.binary["path"])) != self.binary["sha256"]:
                 raise ValueError("native rollout binary changed during this training session")
             return self.binary["path"]
@@ -2589,7 +2639,7 @@ def main():
         evaluations = {}
         # Keep the saved automatic/explicit choice intact on resume, while
         # sharing the resolved executable among all work in this invocation.
-        rollout = SessionRolloutBinary(binary)
+        rollout = SessionRolloutBinary(binary, root)
         monitor_baseline = {}
         monitor_observations = {}
         baseline_holdout = None
