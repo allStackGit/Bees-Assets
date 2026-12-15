@@ -2079,19 +2079,10 @@ def _evaluate_poca_trajectory_batch(
         _POCA_GROUP_BATCH_STATE.valid_rows = None
         _POCA_GROUP_BATCH_STATE.encoded_cache = None
 
-    return (
-        {
-            name: value.detach().cpu().numpy()
-            for name, value in value_estimates.items()
-        },
-        {
-            name: value.detach().cpu().numpy()
-            for name, value in baseline_estimates.items()
-        },
-        {
-            name: value.detach().cpu().numpy()
-            for name, value in next_value_estimates.items()
-        },
+    from bees_native_poca_optimizer import native_poca_detached_numpy_fields
+
+    return native_poca_detached_numpy_fields(
+        value_estimates, baseline_estimates, next_value_estimates,
     )
 
 

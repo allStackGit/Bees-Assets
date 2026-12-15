@@ -1,6 +1,31 @@
 """Native MA-POCA optimizer state and checkpoint contract."""
 
 
+def native_poca_detached_numpy_fields(*fields):
+    """Transfer trajectory estimates once per device and dtype."""
+    import torch
+
+    result = [{name: None for name in field} for field in fields]
+    groups = {}
+    for field_index, field in enumerate(fields):
+        for name, value in field.items():
+            value = value.detach()
+            if value.device.type == "cpu":
+                result[field_index][name] = value.numpy()
+            else:
+                groups.setdefault((value.device, value.dtype), []).append(
+                    (field_index, name, value)
+                )
+    for entries in groups.values():
+        packed = torch.cat([value.reshape(-1) for _, _, value in entries]).cpu().numpy()
+        offset = 0
+        for field_index, name, value in entries:
+            count = value.numel()
+            result[field_index][name] = packed[offset:offset + count].reshape(value.shape)
+            offset += count
+    return tuple(result)
+
+
 class NativePocaAction:
     """Torch action view consumed by the shared actor and critic networks."""
 
