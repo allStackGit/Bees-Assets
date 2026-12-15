@@ -3693,9 +3693,22 @@ class _PocaPreparedUpdateBuffer:
                 old = self._target_storage
                 capacity = max(end, self._target_capacity,
                                0 if old is None else 2 * old.shape[1])
-                self._target_storage = np.empty((len(keys), capacity), dtype=np.float32)
+                # The final five (or six) rows are also the optimizer's
+                # transfer pack. Keep the raw advantages separate until
+                # normalization, and write directly into pinned storage
+                # on GPU jobs instead of repacking at update promotion.
+                from mlagents.torch_utils import default_device, torch
+                shape = (len(keys)+3, capacity)
+                if default_device().type == "cuda":
+                    try:
+                        self._target_storage = torch.empty(
+                            shape,dtype=torch.float32,device="cpu",pin_memory=True).numpy()
+                    except RuntimeError:
+                        self._target_storage = np.empty(shape,dtype=np.float32)
+                else:
+                    self._target_storage = np.empty(shape,dtype=np.float32)
                 if old is not None:
-                    self._target_storage[:, :before] = old[:, :before]
+                    self._target_storage[:len(keys), :before] = old[:len(keys), :before]
             if finalized_targets is not None:
                 # Cohort completion already produced contiguous arrays.
                 # Never split and rejoin them to build the PPO cache.
@@ -3735,6 +3748,44 @@ class _PocaPreparedUpdateBuffer:
         if key not in keys:
             return None
         return self._target_storage[keys.index(key), :self._target_rows]
+
+    def finalize_scalar_pack(self,cache,normalized_advantages):
+        """Use the admitted storage itself as the final homogeneous GPU upload."""
+        from mlagents.torch_utils import torch
+        import numpy as np
+
+        if (self.target_column(self._optimizer_target_keys()[0]) is None
+                or set(cache["returns"])!={"extrinsic"} or normalized_advantages is None):
+            return
+        storage = self._target_storage
+        size = self.num_experiences
+        weights = cache["sample_weights"]
+        movement = cache.get("movement_activity")
+        if not (isinstance(weights,torch.Tensor) and weights.device.type=="cpu"
+                and weights.dtype==torch.float32 and weights.shape==(size,)):
+            return
+        if movement is not None and not (
+                isinstance(movement,torch.Tensor) and movement.device.type=="cpu"
+                and movement.dtype==torch.float32 and movement.shape==(size,)):
+            return
+        # Rows 1..3 are the admitted return/value/baseline columns.
+        # Row 0 stays raw for compatibility; row 4 receives the normalized
+        # advantages exactly once, then weights and optional movement.
+        np.copyto(storage[4,:size],normalized_advantages)
+        np.copyto(storage[5,:size],weights.numpy())
+        names = [("returns","extrinsic"),("old_values","extrinsic"),
+                 ("old_baselines","extrinsic"),(None,"advantages"),
+                 (None,"sample_weights")]
+        if movement is not None:
+            np.copyto(storage[6,:size],movement.numpy())
+            names.append((None,"movement_activity"))
+        host = storage[1:1+len(names),:size]
+        # This is a descriptor of existing field storage, not a second
+        # tensor cache. It is intentionally not counted twice in admission.
+        cache["_admitted_scalar_pack"] = (host,tuple(names))
+        for i,(parent,key) in enumerate(names):
+            owner = cache if parent is None else cache[parent]
+            owner[key] = torch.from_numpy(host[i])
 
     def materialize(self):
         """Build the stock representation only at a compatibility boundary."""
@@ -5992,6 +6043,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
                               for name in optimizer.reward_signals},
             "_critic_value_spans": spans,
         })
+        if contiguous_targets:
+            buffer.finalize_scalar_pack(cache,normalized_advantages)
     with learner_stage("ppo.cache.retire_chunks"):
         buffer._bees_action_chunks = None
         buffer._bees_device_value_spans = None
@@ -6127,6 +6180,18 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
     """Install one resident scalar backing from CPU targets and retained critic results."""
     from mlagents.torch_utils import torch
 
+    admitted = source.get("_admitted_scalar_pack")
+    if admitted is not None and not critic_spans:
+        host,names = admitted
+        packed = transfer_tensor(torch.from_numpy(host),device,non_blocking=True)
+        rows = {}
+        for index,(parent,key) in enumerate(names):
+            owner = promoted if parent is None else promoted[parent]
+            owner[key] = packed[index]
+            rows[id(owner[key])] = index
+        promoted["_resident_scalar_pack"] = (packed,rows)
+        return packed
+
     names = [(None,key) for key in ("advantages","movement_activity","sample_weights")]
     names += [(key,name) for key in ("returns","old_values","old_baselines")
               for name in source.get(key,{})]
@@ -6192,6 +6257,7 @@ def _poca_promote_cache(cache,device,*,critic_spans=None):
     # Shallow copies of dictionaries permit removing packed fields from
     # the generic mover without changing the authoritative CPU cache.
     source = dict(cache)
+    source.pop("_admitted_scalar_pack",None)
     for key in ("returns","old_values","old_baselines"):
         if key in source:
             source[key] = dict(source[key])
@@ -6203,7 +6269,10 @@ def _poca_promote_cache(cache,device,*,critic_spans=None):
     except torch.cuda.OutOfMemoryError:
         packed = None
     if packed is None:
-        return _poca_move_cache_tensors(cache,device)
+        # Drop only the redundant pack descriptor; the authoritative
+        # scalar tensor views still own the underlying CPU storage.
+        return _poca_move_cache_tensors(
+            {key:value for key,value in cache.items() if key!="_admitted_scalar_pack"},device)
     for key in ("advantages","movement_activity","sample_weights"):
         if key in packed_fields:
             source.pop(key,None)
@@ -6415,6 +6484,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 "group_discrete", "action_masks", "loss_masks", "advantages",
                 "old_log_probs", "returns", "old_values", "old_baselines",
                 "movement_activity", "compact_group_actions", "dimension_mask", "sample_weights",
+                "_admitted_scalar_pack",
             ) if key in cache}
             fixed_bytes = _poca_tensor_cache_nbytes(fixed)
             if 0 < fixed_bytes <= max(0, int(admission_free) - int(reserve_bytes)):
@@ -6424,6 +6494,7 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
                 except torch.cuda.OutOfMemoryError:
                     torch.cuda.empty_cache()
                 else:
+                    cache.pop("_admitted_scalar_pack",None)
                     cache.update(resident)
                     cache["storage"] = "cuda"
                     result.update(storage="cuda", bytes=fixed_bytes,
