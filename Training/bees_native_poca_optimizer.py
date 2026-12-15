@@ -426,17 +426,21 @@ def native_poca_average_gradients(poca_optimizer):
             )
             reduced = (torch.empty_like(packed, device=collective_device)
                        if collective_device != device else packed)
-            packing.append((entries, gradient_size, packed, zeros, reduced))
+            # Reuse pinned host memory for participation flags. A fresh
+            # torch.tensor(..., device=device) synchronizes the host transfer
+            # on every minibatch.
+            presence_host = torch.empty(len(entries), dtype=torch.float32, pin_memory=True)
+            packing.append((entries, gradient_size, packed, zeros, reduced,
+                            presence_host, presence_host.numpy()))
         cache = (signature, packing)
         poca_optimizer._bees_gradient_packing = cache
-    for entries, gradient_size, packed, zeros, reduced in cache[1]:
+    for (entries, gradient_size, packed, zeros, reduced,
+         presence_host, presence_array) in cache[1]:
         # Pack presence alongside gradients so each dtype needs only one
         # collective. Globally unused parameters must keep grad=None: Adam
         # treats that differently from a zero gradient.
-        presence = torch.tensor(
-            [int(parameter.grad is not None) for parameter in entries],
-            device=device, dtype=entries[0].dtype,
-        )
+        presence_array[:] = [parameter.grad is not None for parameter in entries]
+        packed[gradient_size:].copy_(presence_host, non_blocking=True)
         torch.cat([
             (
                 parameter.grad.detach()
@@ -444,7 +448,7 @@ def native_poca_average_gradients(poca_optimizer):
                 else zeros[:parameter.numel()].view_as(parameter)
             ).reshape(-1)
             for parameter in entries
-        ] + [presence], out=packed)
+        ], out=packed[:gradient_size])
         if reduced is not packed:
             reduced.copy_(packed)
         distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
