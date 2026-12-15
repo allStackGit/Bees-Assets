@@ -6201,7 +6201,8 @@ def _poca_update_field_tensor(buffer, chunks, size, key, dtype):
 
 
 def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
-                                    prepared_loss_masks=None, lookahead=False):
+                                    prepared_loss_masks=None, lookahead=False,
+                                    registered_observations=None):
     """Assemble the immutable observation/action cache, without critic targets."""
 
     import numpy as np
@@ -6295,9 +6296,12 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
                 from bees_runtime_capacity import PocaExecutor
                 observation_executor = PocaExecutor()
                 observation_future = observation_executor.submit(
-                    _prepare_poca_observation_union,staged)
+                    _prepare_poca_observation_union,
+                    registered_observations if registered_observations is not None else staged)
     if observation_future is None:
-        prepared,current_obs,groupmate_obs = observation_cache()
+        prepared,current_obs,groupmate_obs = observation_cache(
+            registered_observations.finish_segmented()
+            if registered_observations is not None else None)
 
     numerical_started = time.perf_counter()
     try:
@@ -6598,10 +6602,25 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size, *, buil
               flush=True)
 
 
+def _poca_register_observation_prefix(registered, parts):
+    """Extend one lookahead's exact observation registration off the owner thread."""
+    from bees_poca_compact_observations import (
+        PreparedObservationChunks, complete_native_observation_cohorts,
+    )
+    try:
+        if registered is None:
+            registered = PreparedObservationChunks()
+        registered.append_many([dict(part) for part in
+                                complete_native_observation_cohorts(parts)])
+        return registered
+    except (MemoryError, RuntimeError):
+        return None
+
+
 def _prepare_poca_static_lookahead(optimizer, source,
                                    preload_device=None, workspace=None, batch_size=0,
                                    active_update=None, build_lookup=False,
-                                   prepare_dual=False):
+                                   prepare_dual=False, registered_prefix=None):
     """Assemble immutable numerical fields and overlap observation residency."""
     import numpy as np
     started = time.perf_counter()
@@ -6610,7 +6629,18 @@ def _prepare_poca_static_lookahead(optimizer, source,
         # admission. Construct once, before the builder detaches chunks.
         offsets = np.cumsum([0,*[part["rows"] for part in
                                  source._bees_observation_chunks.chunks]],dtype=np.int64)
-        cache = _build_poca_static_tensor_cache(optimizer,source,lookahead=True)
+        registered = None
+        if registered_prefix is not None:
+            registered, prefix_parts = registered_prefix
+            registered = _poca_register_observation_prefix(
+                registered,source._bees_observation_chunks.chunks[prefix_parts:])
+            if registered is not None and registered.rows != source.num_experiences:
+                raise RuntimeError("Incomplete incremental observation registration.")
+        # Retain the original trajectory descriptors for the contiguous
+        # action span and exact FIFO checks. Only observation assembly
+        # consumes the already registered prefix.
+        cache = _build_poca_static_tensor_cache(
+            optimizer,source,lookahead=True,registered_observations=registered)
         if cache is not None:
             cache["_bees_prefix_offsets"] = offsets
             # Placement costs depend only on these immutable rows. Prepare
@@ -10106,8 +10136,10 @@ def _poca_dual_device_forward(
                     # Each critic shard consumes the global FIFO indices
                     # from the same immutable PPO action table. Do not
                     # construct a cohort-wide intermediate action tensor.
+                    fixed = (forward_source[0].get("_cpu_group_fixed",shared_group_fixed)
+                             if device.index == 1 else shared_group_fixed)
                     selected_actions,packed_actions = _poca_shared_group_actions(
-                        shared_group_fixed,forward_source[1][start:end],len(groups),device)
+                        fixed,forward_source[1][start:end],len(groups),device)
                     if dedup is not None:
                         dedup["trajectory_action_tensors"] = packed_actions
                 else:
@@ -10515,10 +10547,12 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             or not hasattr(getattr(optimizer.critic,"network_body",None),"_current_max_agents")):
         return None
     if (shared_indices is not None and
-            (shared_fixed is None or compact_source["current_obs"][0].device.type!="cpu")):
-        # A preview already resident on the primary serves its local
-        # critic directly. Do not copy it back across devices if placement
-        # changed since the preview was admitted.
+            (shared_fixed is None or
+             (compact_source["current_obs"][0].device.type!="cpu"
+              and "_cpu_group_source" not in compact_source))):
+        # A resident shared input needs its exact CPU alias for the
+        # borrowed GPU. Never route its observation or action rows through
+        # the primary device merely because placement changed.
         return None
     indices = (np.arange(size,dtype=np.int64) if shared_indices is None else shared_indices)
     rows = secondary_row_count(counts,share)
@@ -13665,7 +13699,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if not plan:
             return 0
         # The one worker may use the bounded observation CPU lane.
-        lanes = 0 if plan[2].done() else 2
+        lanes = (0 if plan[2].done() else
+                 1 if getattr(plan[2],"_bees_prefix_rows",0) else 2)
         if not lanes and plan[0] is None:
             # Release the retired numerical batch once its worker finishes.
             trainer._bees_poca_next_cache = None
@@ -13685,23 +13720,41 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _retire_poca_next_cache(trainer,plan)
 
     def _schedule_poca_next_cache(trainer):
-        """Prepare one complete upcoming native update on an existing CPU lane."""
-        if _poca_profile_pending() or trainer.update_buffer.num_experiences:
-            # Only preview an untouched update's authoritative FIFO prefix.
-            return
+        """Incrementally register the next FIFO update on the existing CPU lanes."""
         plan = getattr(trainer,"_bees_poca_next_cache",None)
+        if _poca_profile_pending() or trainer.update_buffer.num_experiences:
+            # A partial preview is useful only before admission starts.
+            # A complete preview must survive until the frozen FIFO handoff.
+            if plan and plan[0] is not None and getattr(plan[2],"_bees_prefix_rows",0):
+                _retire_poca_next_cache(trainer,plan)
+            return
         if plan is False:
             return
+        prior_parts,prior_actions,prior_rows = (),(),0
+        registered = None
         if plan:
-            if plan[0] is not None or _poca_next_cache_lanes(trainer):
-                return
-            # A previously consumed or invalidated preview is fully
-            # retired. Release its future results before another preview.
-            trainer._bees_poca_next_cache = None
+            if plan[0] is None:
+                if _poca_next_cache_lanes(trainer):
+                    return
+                trainer._bees_poca_next_cache = None
+            else:
+                prior_rows = getattr(plan[2],"_bees_prefix_rows",0)
+                if not prior_rows or not plan[2].done():
+                    return
+                prior_parts,prior_actions = plan[:2]
+                registered = plan[2].result()
         # Stock POCA 1.1.0 requires size > buffer_size.
         target = int(trainer.hyperparameters.buffer_size)+1
-        if trainer._bees_poca_staged_experiences<target:
-            return
+        ready_rows = trainer._bees_poca_staged_experiences
+        full = ready_rows>=target
+        active = getattr(trainer,"_bees_poca_update_future",None)
+        if not full:
+            # Register closed preparation cohorts while the previous model
+            # is busy, not on every individual trajectory or empty poll.
+            if (active is None or active.done()
+                    or ready_rows-prior_rows<POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                    or (prior_rows and registered is None)):
+                return
         from bees_runtime_capacity import PocaExecutor,poca_stage_workers
         from bees_native_observation_pack import available as native_gather_available
         if not _can_stage_compact_observations(trainer) or not native_gather_available():
@@ -13712,7 +13765,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     (getattr(trainer,"_bees_poca_preparation",None) or ()))
                 +sum(not future.done() for _, future in
                      (getattr(trainer,"_bees_poca_value_input",None) or ())))
-        if busy+2>poca_stage_workers(cpus):
+        if busy+(2 if full else 1)>poca_stage_workers(cpus):
             return
         # Only a narrow metadata union and final numerical tensors are
         # allocated. Leave the normal reserve and room for the active PPO.
@@ -13741,8 +13794,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             rows += count
             if rows>=target:
                 break
-        if rows<target:
+        if not parts or (full and rows<target):
             return
+        if (registered is not None
+                and (len(parts)<len(prior_parts)
+                     or not all(a is b for a,b in zip(parts,prior_parts))
+                     or not all(a is b for a,b in zip(actions,prior_actions)))):
+            # An unadmitted prefix may change at a bookkeeping boundary.
+            # Never reuse registration for different observation identities.
+            registered = None
+            prior_parts = ()
         # Bound final row metadata and the worst-case padded group actions
         # independently of the shared packed blocks. Large fleets can use
         # the ordinary sequential assembly when headroom is tight.
@@ -13755,6 +13816,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if available < POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES+max(
                 2*1024**3,2*metadata_bytes+256*1024**2):
             return
+        executor = getattr(trainer,"_bees_poca_stage_executor",None)
+        if executor is None:
+            executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
+        prefix_parts = len(prior_parts) if registered is not None else 0
+        if not full:
+            # A completed preparation task retires all its records together,
+            # so a partial (below-target) prefix ends at a closed cohort.
+            # Transfer only new descriptors to the existing registration.
+            future = executor.submit(_poca_register_observation_prefix,registered,
+                                     [dict(part) for part in parts[prefix_parts:]])
+            future._bees_prefix_rows = rows
+            trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future)
+            return
         # Snapshot descriptors, not their arrays. A compatibility fallback
         # may mutate the original dictionaries before preparation retires.
         source = _PocaPreparedUpdateBuffer(set(actions[0][1]) | set(actions[0][2]),
@@ -13763,21 +13837,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         source._bees_action_chunks = [(count,dict(fixed),dict(grouped))
                                       for count,fixed,grouped in actions]
         source._bees_observation_chunks.append_many([dict(part) for part in parts])
-        executor = getattr(trainer,"_bees_poca_stage_executor",None)
-        if executor is None:
-            executor = trainer._bees_poca_stage_executor = PocaExecutor("stage")
         from bees_hub_live_metrics import secondary_learner_share
         # The existing lookahead worker uses the active update's admission
         # gate. Dedicated-device eager execution and retained graph replay
         # can overlap transfers; capture and workspace sampling cannot.
-        active = getattr(trainer,"_bees_poca_update_future",None)
         share = secondary_learner_share()
         preload_device = (next(trainer.policy.actor.parameters()).device
                           if active is not None and not active.done() else None)
         workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,
                                  preload_device,workspace,int(trainer.hyperparameters.batch_size),active,
-                                 trainer.hyperparameters.num_epoch>1 and not share,bool(share))
+                                 trainer.hyperparameters.num_epoch>1 and not share,bool(share),
+                                 (registered,prefix_parts) if registered is not None else None)
         # Retain the transfer ownership on the existing future. A stale
         # preview can be retired on the CPU, but its GPU allocation must
         # finish before a different optimizer starts measuring/capturing.
@@ -13799,6 +13870,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def _ready_poca_shared_cache(trainer):
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if (not plan or plan[0] is None or not plan[2].done()
+                or getattr(plan[2],"_bees_prefix_rows",0)
                 or plan[2].cancelled() or not _poca_shared_critic_eligible(trainer)):
             return None
         cache = plan[2].result()
@@ -13867,7 +13939,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         limits = {key:max(part["limits"][key] for part in parts)
                   for key in parts[0]["limits"]}
         preload = cache.get("_preloaded_static_inputs")
-        if (not share and preload is not None
+        if (preload is not None
                 and type(preload[0]) is CompactObservationPool
                 and preload[0].device==device
                 and preload[0]._device_offsets is not None
@@ -13925,6 +13997,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 input_rows=group.input_rows,unique_rows=group.unique_rows,focal_ids=group.focal_ids),
             "compact_group_actions":fixed.get("compact_group_actions"),
         }
+        if pool.device.type == "cuda":
+            # Keep the exact CPU aliases for a borrowed secondary shard.
+            # Its group actions must also come from the CPU table, never
+            # through the primary GPU's resident allocation.
+            cpu_pool = cache["current_obs"][0]
+            cpu_fields = tuple(tuple(None if entry is None else _PocaPackedGroupPosition(
+                entry.lookup,cpu_pool,entry.presence) for entry in field)
+                for field in fields)
+            source["_cpu_group_source"] = {
+                **source, "current_obs":[cpu_pool],
+                "groupmate_obs":_PocaPackedGroupObs(cpu_fields,group.nbytes,
+                    input_rows=group.input_rows,unique_rows=group.unique_rows,
+                    focal_ids=group.focal_ids),
+                "compact_group_actions":cache.get("compact_group_actions"),
+            }
+            source["_cpu_group_fixed"] = cache
         plans = (_poca_value_forward_plans(source,indices,counts,share,
                                              staging_budget=staging_budget)
                  if prepare else None)
@@ -13992,6 +14080,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         preview = getattr(trainer,"_bees_poca_next_cache",None)
         active = getattr(trainer,"_bees_poca_update_future",None)
         if (preview and preview[0] is not None and not preview[2].done()
+                and not getattr(preview[2],"_bees_prefix_rows",0)
                 and active is not None and not active.done()
                 and not trainer.update_buffer.num_experiences
                 and _poca_shared_critic_eligible(trainer)):
@@ -14643,7 +14732,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             parts,actions,prepared_future = plan
             observations = getattr(frozen_buffer,"_bees_observation_chunks",None)
             actual_actions = getattr(frozen_buffer,"_bees_action_chunks",None)
-            if (parts is not None and isinstance(frozen_buffer,_PocaPreparedUpdateBuffer)
+            if (parts is not None and not getattr(prepared_future,"_bees_prefix_rows",0)
+                    and isinstance(frozen_buffer,_PocaPreparedUpdateBuffer)
                     and frozen_buffer._stock is None
                     and observations is not None and observations.rows==frozen_experiences
                     and actual_actions is not None
@@ -14737,7 +14827,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if (update is not None and not preparing
                 and trainer._bees_poca_staged_experiences >=
                     int(trainer.hyperparameters.buffer_size)+POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
-                and (preview is False or (preview and preview[0] is not None)
+                and (preview is False or (preview and preview[0] is not None
+                     and not getattr(preview[2],"_bees_prefix_rows",0))
                      or not critic_work)):
             # Completion of the shared numerical batch unlocks critic
             # planning, even when collection has filled the ready window.
