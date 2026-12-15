@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -83,6 +84,33 @@ def release_tree_ignore(folder: str, names: list[str]) -> list[str]:
         if name not in ignored and (Path(folder) / name).is_symlink():
             raise ValueError(f"native release source is a symlink: {Path(folder) / name}")
     return ignored
+
+
+def publish_new_release(staging: Path, output: Path) -> None:
+    """Publish a complete directory without replacing a concurrent release."""
+    if os.name == "nt":
+        # Windows rename fails if the destination already exists.
+        os.rename(staging, output)
+    elif sys.platform == "linux":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            raise OSError("create-only directory publication requires renameat2")
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        # AT_FDCWD and RENAME_NOREPLACE from Linux's renameat2 interface.
+        if rename(-100, os.fsencode(staging), -100, os.fsencode(output), 1) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(output))
+        directory = os.open(output.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    else:
+        raise OSError("create-only directory publication requires Windows or Linux")
 
 
 
@@ -1697,9 +1725,7 @@ def main() -> None:
                 raise ValueError("original collection changed before native release publication")
         # Publish only a complete, freshly validated package and preserve
         # the old release when another process already owns output.
-        if output.exists():
-            raise FileExistsError(output)
-        os.rename(staging, output)
+        publish_new_release(staging, output)
     finally:
         if staging.exists():
             shutil.rmtree(staging)
