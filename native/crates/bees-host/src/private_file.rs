@@ -19,6 +19,21 @@ pub(crate) fn read_bounded_regular_file_allow_empty(
 fn read_bounded_regular_file_with_empty(
     path: &Path, max_bytes: u64, label: &str, allow_empty: bool,
 ) -> io::Result<(fs::Metadata, Vec<u8>)> {
+    let (mut file, opened) = open_bounded_regular_file(path, max_bytes, label, allow_empty)?;
+    let capacity = usize::try_from(opened.len()).map_err(|_|
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{label} is too large")))?;
+    let mut contents = Vec::with_capacity(capacity);
+    file.by_ref().take(max_bytes.saturating_add(1)).read_to_end(&mut contents)?;
+    if contents.len() as u64 != opened.len() || contents.len() as u64 > max_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("{label} changed while reading")));
+    }
+    Ok((opened, contents))
+}
+
+pub(crate) fn open_bounded_regular_file(
+    path: &Path, max_bytes: u64, label: &str, allow_empty: bool,
+) -> io::Result<(fs::File, fs::Metadata)> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() ||
         (!allow_empty && metadata.len() == 0) || metadata.len() > max_bytes
@@ -37,7 +52,7 @@ fn read_bounded_regular_file_with_empty(
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     let opened = file.metadata()?;
     if !opened.is_file() || opened.file_type().is_symlink() ||
         opened.len() != metadata.len() || opened.len() > max_bytes
@@ -59,13 +74,5 @@ fn read_bounded_regular_file_with_empty(
         }
     }
 
-    let capacity = usize::try_from(opened.len()).map_err(|_|
-        io::Error::new(io::ErrorKind::InvalidInput, format!("{label} is too large")))?;
-    let mut contents = Vec::with_capacity(capacity);
-    file.by_ref().take(max_bytes.saturating_add(1)).read_to_end(&mut contents)?;
-    if contents.len() as u64 != opened.len() || contents.len() as u64 > max_bytes {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            format!("{label} changed while reading")));
-    }
-    Ok((opened, contents))
+    Ok((file, opened))
 }

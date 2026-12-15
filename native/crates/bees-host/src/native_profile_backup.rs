@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 const MAX_BACKUP_BYTES: usize = 6 * 1024 * 1024;
 // Local files do not pass through HiveMind's 6 MiB data limit.
 const MAX_LOCAL_BACKUP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STREAM_BACKUP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const STREAM_MAGIC: &[u8] = b"BEESPROFILE\0V2\n";
 const MAX_FILES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
@@ -32,6 +34,17 @@ struct LocalProfileBackup {
 
 /// Read a local backup or the portable format used by the online service.
 pub fn restore_profile_file(source: &Path, destination: &Path) -> io::Result<usize> {
+    let (mut file, metadata) = crate::private_file::open_bounded_regular_file(
+        source, MAX_STREAM_BACKUP_BYTES, "native profile backup", false,
+    )?;
+    if metadata.len() >= STREAM_MAGIC.len() as u64 {
+        let mut magic = vec![0; STREAM_MAGIC.len()];
+        file.read_exact(&mut magic)?;
+        if magic == STREAM_MAGIC {
+            return restore_stream_profile(file, destination);
+        }
+    }
+    drop(file);
     let (_, bytes) = crate::private_file::read_bounded_regular_file(
         source, MAX_LOCAL_BACKUP_BYTES as u64, "native profile backup",
     )?;
@@ -72,18 +85,159 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
     encode_profile_with_limit(root, MAX_BACKUP_BYTES)
 }
 
-pub fn encode_local_profile(root: &Path) -> io::Result<String> {
-    let profile = encode_profile_with_limit(root, MAX_LOCAL_BACKUP_BYTES)?;
-    let backup = LocalProfileBackup {
-        format: LOCAL_BACKUP_FORMAT.to_owned(),
-        sha256: format!("{:x}", Sha256::digest(profile.as_bytes())),
-        profile,
-    };
-    let contents = serde_json::to_string(&backup).map_err(io::Error::other)?;
-    if contents.len() > MAX_LOCAL_BACKUP_BYTES {
-        return Err(invalid("native profile backup exceeds its size limit"));
+/// Write a local archive with bounded memory. The online format remains JSON.
+pub fn write_local_profile(root: &Path, output: &Path) -> io::Result<u64> {
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(invalid("native profile source must be a real directory"));
     }
-    Ok(contents)
+    let root = root.canonicalize()?;
+    let (excluded, settings) = private_profile_paths(&root)?;
+    let mut paths = Vec::new();
+    collect_files(&root, &root, &excluded, &mut paths)?;
+    paths.sort();
+    if paths.is_empty() || paths.len() > MAX_FILES {
+        return Err(invalid("native profile contains no saved data or too many files"));
+    }
+    let mut size = 0u64;
+    bees_host::checkpoint_file::persist_new_private_file(output, |file| {
+        file.write_all(STREAM_MAGIC)?;
+        file.write_all(&(paths.len() as u32).to_le_bytes())?;
+        size = STREAM_MAGIC.len() as u64 + 4;
+        let mut seen = HashMap::new();
+        for relative in &paths {
+            let archive_path = canonical_profile_settings_path(relative)
+                .unwrap_or_else(|| relative.clone());
+            let path = archive_path.to_str()
+                .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?
+                .replace('\\', "/");
+            validate_portable_path(&path)?;
+            register_portable_path(&mut seen, &path)?;
+            let contents = if is_profile_settings_path(relative) {
+                let bytes = settings.get(relative)
+                    .ok_or_else(|| invalid("multiplayer settings changed during export"))?;
+                sanitize_multiplayer_settings(&archive_path, bytes)?
+            } else {
+                crate::private_file::read_bounded_regular_file_allow_empty(
+                    &root.join(relative), MAX_FILE_BYTES, "native profile file",
+                )?.1
+            };
+            let header = stream_entry_header(&path, contents.len() as u64);
+            size = size.checked_add(header.len() as u64 + 32 + contents.len() as u64)
+                .filter(|size| *size <= MAX_STREAM_BACKUP_BYTES)
+                .ok_or_else(|| invalid("native profile backup exceeds its size limit"))?;
+            let mut digest = Sha256::new();
+            digest.update(&header);
+            digest.update(&contents);
+            file.write_all(&header)?;
+            file.write_all(&digest.finalize())?;
+            file.write_all(&contents)?;
+        }
+        Ok(())
+    }).map_err(io::Error::other)?;
+    Ok(size)
+}
+
+fn stream_entry_header(path: &str, size: u64) -> Vec<u8> {
+    let mut header = Vec::with_capacity(12 + path.len());
+    header.extend_from_slice(&(path.len() as u32).to_le_bytes());
+    header.extend_from_slice(&size.to_le_bytes());
+    header.extend_from_slice(path.as_bytes());
+    header
+}
+
+struct StreamProfileEntry {
+    path: PathBuf,
+    offset: u64,
+    size: u64,
+    digest: [u8; 32],
+}
+
+fn read_array<const N: usize>(file: &mut fs::File) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_stream_entry(file: &mut fs::File, entry: &StreamProfileEntry) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(entry.offset))?;
+    let mut bytes = vec![0; entry.size as usize];
+    file.read_exact(&mut bytes)?;
+    let path = entry.path.to_str()
+        .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?
+        .replace('\\', "/");
+    let mut digest = Sha256::new();
+    digest.update(stream_entry_header(&path, entry.size));
+    digest.update(&bytes);
+    let actual: [u8; 32] = digest.finalize().into();
+    if actual != entry.digest {
+        return Err(invalid("native profile backup integrity check failed"));
+    }
+    Ok(bytes)
+}
+
+fn restore_stream_profile(mut file: fs::File, destination: &Path) -> io::Result<usize> {
+    let count = u32::from_le_bytes(read_array(&mut file)?) as usize;
+    if count == 0 || count > MAX_FILES {
+        return Err(invalid("unsupported or empty native profile backup"));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut seen = HashMap::new();
+    let mut settings = Vec::new();
+    let file_len = file.metadata()?.len();
+    for _ in 0..count {
+        let path_len = u32::from_le_bytes(read_array(&mut file)?) as usize;
+        let size = u64::from_le_bytes(read_array(&mut file)?);
+        if path_len == 0 || path_len > MAX_PATH_BYTES || size > MAX_FILE_BYTES {
+            return Err(invalid("native profile contains an oversized entry"));
+        }
+        let mut path = vec![0; path_len];
+        file.read_exact(&mut path)?;
+        let path = String::from_utf8(path)
+            .map_err(|_| invalid("native profile contains a non-UTF-8 path"))?;
+        validate_portable_path(&path)?;
+        register_portable_path(&mut seen, &path)?;
+        let digest = read_array(&mut file)?;
+        let offset = file.stream_position()?;
+        let end = offset.checked_add(size).filter(|end| *end <= file_len)
+            .ok_or_else(|| invalid("native profile contains a truncated entry"))?;
+        let entry = StreamProfileEntry { path: PathBuf::from(&path), offset, size, digest };
+        if is_profile_settings_path(&entry.path) {
+            if size > 64 * 1024 {
+                return Err(invalid("saved multiplayer settings are oversized"));
+            }
+            let bytes = read_stream_entry(&mut file, &entry)?;
+            settings.push((entry.path.clone(), bytes));
+        }
+        file.seek(SeekFrom::Start(end))?;
+        entries.push(entry);
+    }
+    if file.stream_position()? != file_len {
+        return Err(invalid("native profile backup contains trailing bytes"));
+    }
+    let excluded = private_profile_paths_from_backup(&settings)?;
+    restore_staged_profile(destination, |staging| {
+        let mut total = 0usize;
+        let mut paths = Vec::new();
+        for entry in entries {
+            // Verify even excluded entries before publishing the profile.
+            let bytes = read_stream_entry(&mut file, &entry)?;
+            if is_excluded_profile_path(&entry.path, &excluded) { continue; }
+            let relative = canonical_profile_settings_path(&entry.path)
+                .unwrap_or(entry.path);
+            let bytes = if is_profile_settings_path(&relative) {
+                sanitize_multiplayer_settings(&relative, &bytes)?
+            } else { bytes };
+            total = total.checked_add(bytes.len())
+                .ok_or_else(|| invalid("native profile size overflow"))?;
+            write_profile_file(staging, &relative, &bytes)?;
+            paths.push(relative);
+        }
+        if paths.is_empty() {
+            return Err(invalid("native profile backup contains no portable saved data"));
+        }
+        Ok((total, paths))
+    })
 }
 
 fn encode_profile_with_limit(root: &Path, limit: usize) -> io::Result<String> {
@@ -260,6 +414,41 @@ fn restore_profile_with_limit(contents: &str, destination: &Path, limit: usize) 
     }
     let decoded = sanitized;
 
+    restore_staged_profile(destination, |staging| {
+        let mut paths = Vec::with_capacity(decoded.len());
+        for (relative, bytes) in &decoded {
+            write_profile_file(staging, relative, bytes)?;
+            paths.push(relative.clone());
+        }
+        Ok((total, paths))
+    })
+}
+
+fn write_profile_file(staging: &Path, relative: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut directory = staging.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        directory.push(component);
+        match fs::create_dir(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+                    return Err(invalid("native profile destination contains a non-directory"));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let path = staging.join(relative);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn restore_staged_profile(
+    destination: &Path,
+    fill: impl FnOnce(&Path) -> io::Result<(usize, Vec<PathBuf>)>,
+) -> io::Result<usize> {
     let parent = destination.parent().filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let name = destination.file_name()
@@ -297,32 +486,16 @@ fn restore_profile_with_limit(contents: &str, destination: &Path, limit: usize) 
         let _ = fs::remove_dir(&staging);
         return Err(error);
     }
+    let mut total = 0;
     let result = (|| {
-        for (relative, bytes) in &decoded {
-            let mut directory = staging.clone();
-            for component in relative.parent().into_iter().flat_map(Path::components) {
-                directory.push(component);
-                match fs::create_dir(&directory) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
-                            return Err(invalid("native profile destination contains a non-directory"));
-                        }
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let path = staging.join(relative);
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-        }
+        let (size, paths) = fill(&staging)?;
+        total = size;
         #[cfg(unix)]
         {
             use std::collections::BTreeSet;
             let mut directories = BTreeSet::new();
             directories.insert(PathBuf::new());
-            for (relative, _) in &decoded {
+            for relative in &paths {
                 let mut relative_directory = PathBuf::new();
                 for component in relative.parent().into_iter().flat_map(Path::components) {
                     relative_directory.push(component);

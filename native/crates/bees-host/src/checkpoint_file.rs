@@ -365,6 +365,13 @@ pub fn persist_new_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), Checkp
     persist_new_bytes_with_permissions(path, bytes, true)
 }
 
+/// Stream private data into a synced, create-only file.
+pub fn persist_new_private_file(
+    path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), CheckpointFileError> {
+    persist_new_file(path, true, write)
+}
+
 fn persist_new_bytes_with_permissions(
     path: &Path, bytes: &[u8], private: bool,
 ) -> Result<(), CheckpointFileError> {

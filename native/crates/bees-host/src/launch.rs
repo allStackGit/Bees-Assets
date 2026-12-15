@@ -3785,9 +3785,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if target.starts_with(&source_root) {
                 return Err(invalid("native profile backup must be outside its source directory").into());
             }
-            let contents = native_profile_backup::encode_local_profile(&source)?;
-            persist_new_private_bytes(&target, contents.as_bytes())?;
-            println!("{}", json!({"kind": "native_profile_export", "bytes": contents.len()}));
+            let bytes = native_profile_backup::write_local_profile(&source, &target)?;
+            println!("{}", json!({"kind": "native_profile_export", "bytes": bytes}));
         } else {
             let bytes = native_profile_backup::restore_profile_file(&source, &destination)?;
             println!("{}", json!({"kind": "native_profile_restore", "bytes": bytes}));
