@@ -6645,8 +6645,8 @@ def install_inactive_continuous_action_masking(
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
     from mlagents.trainers.torch_entities.networks import Critic
     from mlagents.trainers.torch_entities.decoders import ValueHeads
-    from mlagents.trainers.torch_entities.utils import ModelUtils
     if trainer_hooks:
+        from mlagents.trainers.torch_entities.utils import ModelUtils
         from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
         from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
         from mlagents.trainers.poca.trainer import POCATrainer
@@ -6706,12 +6706,14 @@ def install_inactive_continuous_action_masking(
         original_poca_update_end_episode_stats = None
         original_poca_process_trajectory = None
     original_multi_agent_forward = MultiAgentNetworkBody.forward
-    original_policy_loss = ModelUtils.trust_region_policy_loss
-    original_masked_mean = ModelUtils.masked_mean
     if trainer_hooks:
+        original_policy_loss = ModelUtils.trust_region_policy_loss
+        original_masked_mean = ModelUtils.masked_mean
         original_bc_update_batch = BCModule._update_batch
         original_bc_loss = BCModule._behavioral_cloning_loss
     else:
+        original_policy_loss = None
+        original_masked_mean = None
         original_bc_update_batch = None
         original_bc_loss = None
 
@@ -8959,6 +8961,25 @@ def install_inactive_continuous_action_masking(
             advantages_key = BufferKey.ADVANTAGES
             tensorize = ModelUtils.list_to_tensor
 
+        def value_loss(values, old_values, returns, epsilon, loss_masks):
+            if not native_buffer:
+                return ModelUtils.trust_region_value_loss(
+                    values, old_values, returns, epsilon, loss_masks,
+                )
+            losses = []
+            for name, head in values.items():
+                old_value = old_values[name]
+                clipped = old_value + torch.clamp(
+                    head - old_value, -epsilon, epsilon,
+                )
+                unclipped_error = (returns[name] - head) ** 2
+                clipped_error = (returns[name] - clipped) ** 2
+                losses.append(weighted_masked_mean(
+                    torch.max(unclipped_error, clipped_error),
+                    loss_masks,
+                ))
+            return torch.mean(torch.stack(losses))
+
         cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
         actor_update = bool(
             getattr(_POCA_UPDATE_CACHE_STATE, "actor_update", True)
@@ -9249,7 +9270,7 @@ def install_inactive_continuous_action_masking(
         distributed_update = _native_poca_distributed_context()[1] > 1
         if distributed_update:
             _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-        baseline_loss = ModelUtils.trust_region_value_loss(
+        baseline_loss = value_loss(
             baselines,
             old_baseline_values,
             returns,
@@ -9261,7 +9282,7 @@ def install_inactive_continuous_action_masking(
         ) if distributed_update else None
         if distributed_update:
             _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-        value_loss = ModelUtils.trust_region_value_loss(
+        value_loss_value = value_loss(
             values,
             old_values,
             returns,
@@ -9274,42 +9295,75 @@ def install_inactive_continuous_action_masking(
         if actor_update:
             if distributed_update:
                 _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-            policy_loss = ModelUtils.trust_region_policy_loss(
-                advantages,
-                log_probs,
-                old_log_probs,
-                loss_masks,
-                decay_eps,
-            )
+            if native_buffer:
+                dimension_mask = getattr(
+                    _POLICY_DIMENSION_MASK_STATE, "mask", None,
+                )
+                sample_weights = getattr(
+                    _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
+                )
+                if (dimension_mask is not None and
+                        tuple(dimension_mask.shape) == tuple(log_probs.shape)):
+                    policy_loss = _trust_region_policy_loss_with_dimension_mask(
+                        advantages,
+                        log_probs,
+                        old_log_probs,
+                        loss_masks,
+                        decay_eps,
+                        dimension_mask,
+                        sample_weights=sample_weights,
+                    )
+                else:
+                    advantage = advantages.unsqueeze(-1)
+                    ratio = torch.exp(log_probs - old_log_probs)
+                    unclipped = ratio * advantage
+                    clipped = torch.clamp(
+                        ratio, 1.0 - decay_eps, 1.0 + decay_eps,
+                    ) * advantage
+                    policy_loss = -weighted_masked_mean(
+                        torch.minimum(unclipped, clipped), loss_masks,
+                    )
+            else:
+                policy_loss = ModelUtils.trust_region_policy_loss(
+                    advantages,
+                    log_probs,
+                    old_log_probs,
+                    loss_masks,
+                    decay_eps,
+                )
             policy_denominator = getattr(
                 _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
             ) if distributed_update else None
             if distributed_update:
                 _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-            entropy_mean = ModelUtils.masked_mean(entropy, loss_masks)
+            entropy_mean = (
+                weighted_masked_mean(entropy, loss_masks)
+                if native_buffer else
+                ModelUtils.masked_mean(entropy, loss_masks)
+            )
             entropy_denominator = getattr(
                 _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
             ) if distributed_update else None
         else:
-            policy_loss = value_loss.detach().new_zeros(())
+            policy_loss = value_loss_value.detach().new_zeros(())
         if distributed_update:
             denominators = [baseline_denominator, value_denominator]
             if actor_update:
                 denominators.extend([policy_denominator, entropy_denominator])
             factors = _native_poca_global_loss_scales(self, denominators)
             baseline_loss = baseline_loss * factors[0]
-            value_loss = value_loss * factors[1]
+            value_loss_value = value_loss_value * factors[1]
             if actor_update:
                 policy_loss = policy_loss * factors[2]
                 entropy_mean = entropy_mean * factors[3]
         if actor_update:
             loss = (
                 policy_loss
-                + 0.5 * (value_loss + 0.5 * baseline_loss)
+                + 0.5 * (value_loss_value + 0.5 * baseline_loss)
                 - decay_bet * entropy_mean
             )
         else:
-            loss = 0.5 * (value_loss + 0.5 * baseline_loss)
+            loss = 0.5 * (value_loss_value + 0.5 * baseline_loss)
         _poca_record_timing("losses", time.perf_counter() - started)
 
         graph_eligible = bool(
@@ -9369,7 +9423,7 @@ def install_inactive_continuous_action_masking(
         # detached scalars on-device so metric collection cannot synchronize
         # once per minibatch.
         policy_stat = torch.abs(policy_loss).detach()
-        value_stat = value_loss.detach()
+        value_stat = value_loss_value.detach()
         baseline_stat = baseline_loss.detach()
         update_stats = {
             "Losses/Value Loss": value_stat,
@@ -9554,9 +9608,9 @@ def install_inactive_continuous_action_masking(
         POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
         POCATrainer._update_end_episode_stats = release_completed_poca_rewards
     MultiAgentNetworkBody.forward = optimized_multi_agent_forward
-    ModelUtils.trust_region_policy_loss = staticmethod(masked_policy_loss)
-    ModelUtils.masked_mean = staticmethod(weighted_masked_mean)
     if trainer_hooks:
+        ModelUtils.trust_region_policy_loss = staticmethod(masked_policy_loss)
+        ModelUtils.masked_mean = staticmethod(weighted_masked_mean)
         BCModule._update_batch = masked_bc_update_batch
         BCModule._behavioral_cloning_loss = masked_bc_loss
 
@@ -9606,8 +9660,8 @@ def restore_inactive_continuous_action_masking() -> None:
 
     from mlagents.trainers.torch_entities.action_model import ActionModel
     from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
-    from mlagents.trainers.torch_entities.utils import ModelUtils
     if _TRAINER_HOOKS_INSTALLED:
+        from mlagents.trainers.torch_entities.utils import ModelUtils
         from mlagents.trainers.poca.optimizer_torch import TorchPOCAOptimizer
         from mlagents.trainers.ppo.optimizer_torch import TorchPPOOptimizer
         from mlagents.trainers.poca.trainer import POCATrainer
@@ -9630,10 +9684,11 @@ def restore_inactive_continuous_action_masking() -> None:
         POCATrainer._append_to_update_buffer = _ORIGINAL_POCA_APPEND_UPDATE_BUFFER
         POCATrainer._update_end_episode_stats = _ORIGINAL_POCA_UPDATE_END_EPISODE_STATS
     MultiAgentNetworkBody.forward = _ORIGINAL_MULTI_AGENT_FORWARD
-    ModelUtils.trust_region_policy_loss = staticmethod(
-        _ORIGINAL_TRUST_REGION_POLICY_LOSS
-    )
-    ModelUtils.masked_mean = staticmethod(_ORIGINAL_MASKED_MEAN)
+    if _TRAINER_HOOKS_INSTALLED:
+        ModelUtils.trust_region_policy_loss = staticmethod(
+            _ORIGINAL_TRUST_REGION_POLICY_LOSS
+        )
+        ModelUtils.masked_mean = staticmethod(_ORIGINAL_MASKED_MEAN)
     if _TRAINER_HOOKS_INSTALLED:
         BCModule._update_batch = _ORIGINAL_BC_UPDATE_BATCH
         BCModule._behavioral_cloning_loss = _ORIGINAL_BC_LOSS
