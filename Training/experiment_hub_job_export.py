@@ -346,6 +346,9 @@ def export(spec: dict, output: Path) -> dict:
     all_recorded_metrics = spec.get("all_recorded_metrics", False)
     if type(all_recorded_metrics) is not bool or (all_recorded_metrics and metrics):
         raise ValueError("Export all metrics must not include a separate metric selection")
+    compact_episode_logs = spec.get("compact_episode_logs", False)
+    if type(compact_episode_logs) is not bool:
+        raise ValueError("Invalid episode history export choice")
     additional = spec.get("additional_sources", [])
     selected_ids = {job["id"] for job in jobs}
     mounted_ids = spec.get("mounted_artifact_job_ids", [])
@@ -411,6 +414,9 @@ def export(spec: dict, output: Path) -> dict:
         "full_project_histories": "available local files only",
         "local_artifact_root_missing": missing_local_root,
         "include_replays": bool(spec.get("include_replays", False)),
+        "compact_episode_logs": compact_episode_logs,
+        "episode_logs_omitted": 0,
+        "episode_bytes_omitted": 0,
         "replay_files_included": 0,
         "excluded": [
             "checkpoints and model binaries", "secrets and credentials",
@@ -420,6 +426,7 @@ def export(spec: dict, output: Path) -> dict:
         "missing_artifact_job_ids": [],
         "missing_sources": [],
         "entries_recorded_in_each_part_manifest": True,
+        "compact_export_scope": ("When compact_episode_logs is true, per-episode BeesEpisode JSONL/JSONL.GZ originals are omitted from this ZIP; the original histories remain available for full export, and cumulative gameplay counters, exact Hub observations and derived metric CSVs remain included."),
         "file_capture_scope": "Each source is captured through its size when opened; later appended bytes are excluded.",
         "episode_history_storage": "Closed, fully processed BeesEpisode JSONL segments may be stored losslessly as .jsonl.gz; decompress to recover the original text.",
         "remote_log_scope": ("Agent mirrors are bounded periodic snapshots; "
@@ -742,6 +749,13 @@ def export(spec: dict, output: Path) -> dict:
                     source = current / filename
                     if not safe_source(folder, source, bool(spec.get("include_replays", False))):
                         continue
+                    if (compact_episode_logs and project in ("bees_native", "bees_rollout") and
+                            filename.startswith("BeesEpisode-") and
+                            (filename.endswith(".jsonl") or
+                             filename.endswith(".jsonl.gz"))):
+                        manifest["episode_logs_omitted"] += 1
+                        manifest["episode_bytes_omitted"] += source.stat().st_size
+                        continue
                     add_file(source, name_prefix + "/" +
                              source.relative_to(folder).as_posix())
                     if any(part.lower() == "replays" for part in (
@@ -876,6 +890,8 @@ def export(spec: dict, output: Path) -> dict:
         end_part()
         return {"project_id": project, "parts": parts,
                 "replay_files_included": manifest["replay_files_included"],
+                "episode_logs_omitted": manifest["episode_logs_omitted"],
+                "episode_bytes_omitted": manifest["episode_bytes_omitted"],
                 "missing_artifact_job_ids": manifest["missing_artifact_job_ids"],
                 "missing_sources": missing_sources[:64],
                 "missing_source_count": len(missing_sources),

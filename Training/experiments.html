@@ -1389,10 +1389,11 @@ label.hub-design-value > input:not([type="checkbox"]), label.hub-design-value > 
     <button type="button" id="hub-compare-export-full" disabled>Export complete job / historical evaluation archives (500 MB ZIP parts)</button>
   </div>
   <div class="hub-compare-export-options">
-    <label title="Include locally available replay files only when you run Export complete job diagnostics. Selecting this checkbox does not start an export or generate new replays."><input id="hub-compare-export-replays" type="checkbox"> Include available raw game replays in complete ZIP export</label>
+    <label title="Include locally available replay files only when you export diagnostics."><input id="hub-compare-export-replays" type="checkbox"> Include available raw game replays</label>
+    <label title="Include losslessly preserved per-episode Bees records in the download; these are excluded from compact ZIP exports but remain available on disk."><input id="hub-compare-export-episodes" type="checkbox"> Include individual Bees episode logs (large)</label>
   </div>
   <p id="hub-compare-replays-note" class="muted" role="status">Raw replays are excluded by default. This option only applies when you click Export complete job diagnostics; it cannot create missing replays.</p>
-  <p class="muted">Complete diagnostics include original project logs and selected chart metrics. Native jobs also include every locally received Hub observation and a selected-metric CSV at that higher resolution. The Hub cannot reconstruct updates it never received; all large archives are split into individual ZIP parts.</p>
+  <p class="muted">Compact diagnostics include original performance and error logs, cumulative gameplay metrics, locally received Hub observations, archived evaluations and selected-metric CSVs. Individual per-episode Bees records are excluded from the ZIP by default but retained losslessly for optional full export. The Hub cannot reconstruct updates it never received; large archives are split into individual ZIP parts.</p>
   <p id="hub-compare-export-message" class="muted" role="status"></p>
   <h3>Selected training metric charts</h3>
   <div id="hub-compare-chart-controls" class="hub-compare-chart-controls" role="group" aria-label="Settings for all metric charts">

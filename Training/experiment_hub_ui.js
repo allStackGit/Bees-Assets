@@ -6125,6 +6125,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 ?result.files_extended_during_copy_count+
                     ' log file(s) grew during export; only their captured byte prefixes are included. '+
                     'See export-manifest.json for file details. ':'')+
+            (result.episode_logs_omitted
+                ?'Compact export omitted '+result.episode_logs_omitted+
+                    ' original per-episode log segments ('+
+                    (result.episode_bytes_omitted/1e6).toFixed(1)+
+                    ' MB of source bytes). Their lossless originals remain available with the full-episode export option. '
+                :'')+
             'Select each part: '));
         for(const [i,part] of result.parts.entries()) {
             const link=document.createElement('a');
@@ -6142,14 +6148,22 @@ document.addEventListener('DOMContentLoaded', () => {
         const message=document.createElement('p');
         message.setAttribute('role','status');
         message.hidden=true;
+        const fullEpisodesLabel=document.createElement('label');
+        const fullEpisodes=document.createElement('input');
+        fullEpisodes.type='checkbox';
+        fullEpisodesLabel.title='Include individual Bees episode records in the ZIP. The default compact export retains cumulative gameplay metrics, performance history, errors and evaluations.';
+        fullEpisodesLabel.append(fullEpisodes,document.createTextNode(' Full episode records (large)'));
         const control=button('Export run logs',async()=>{
             message.hidden=false;
             control.disabled=true;
-            message.textContent='Preparing run logs and all recorded metrics; raw replays excluded.';
+            message.textContent='Preparing diagnostic logs and all recorded metrics'+
+                (fullEpisodes.checked?' including individual episode records':' (compact, without individual episode records)')+
+                '; raw replays excluded.';
             try {
                 const result=await prepareCompleteJobExport({
                     project_id:job.project_id,job_ids:[job.id],
                     metrics:[],all_recorded_metrics:true,include_replays:false,
+                    compact_episode_logs:!fullEpisodes.checked,
                 },text=>{message.textContent=text;});
                 renderCompleteJobExportResult(message,result,false);
             }catch(error) {
@@ -6158,8 +6172,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 control.disabled=false;
             }
         });
-        control.title='Export all available logs and recorded metrics for this run, including failure diagnostics; raw replays excluded.';
-        const controls={control,message};
+        control.title='Export recorded diagnostics, failure logs, gameplay counters and metrics; individual episode records are optional.';
+        const controls={control,message,fullEpisodesLabel};
         runLogExportControls.set(job.id,controls);
         return controls;
     }
@@ -6180,9 +6194,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const message=$('hub-compare-export-message');
         try {
             const includeReplays=$('hub-compare-export-replays').checked;
+            const compactEpisodes=!$('hub-compare-export-episodes').checked;
             feedback('hub-compare-export-message',
                 (latestOnly?'Preparing latest selected run archive':'Preparing complete job archives')+
                 (includeReplays?' with available raw replays':' without raw replays')+
+                (compactEpisodes?' (compact episode history)':' (full individual episode history)')+
                 '; no training files will be modified.');
             const result=await prepareCompleteJobExport({
                 project_id:project,job_ids:ids,
@@ -6190,6 +6206,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     selectedComparisonMetrics().map(key=>key.slice(7)),
                 all_recorded_metrics:exportAllMetricsToggle.checked,
                 include_replays:includeReplays,
+                compact_episode_logs:compactEpisodes,
             },text=>feedback('hub-compare-export-message',text));
             renderCompleteJobExportResult(message,result,includeReplays);
         }finally {
@@ -10896,7 +10913,7 @@ document.addEventListener('DOMContentLoaded', () => {
             primary.className='hub-job-action-primary';
             for(const item of important)primary.append(item);
             const logExport=controlsForRunLogExport(j);
-            primary.append(logExport.control);
+            primary.append(logExport.control,logExport.fullEpisodesLabel);
             const more=document.createElement('div');
             more.className='hub-job-action-other';
             more.append(...[...actions.childNodes]);

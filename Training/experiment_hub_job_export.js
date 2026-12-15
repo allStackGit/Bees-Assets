@@ -196,7 +196,7 @@ class JobExporter {
         if(!value||typeof value!=='object'||Array.isArray(value)||
             Object.keys(value).some(key=>![
                 'project_id','job_ids','metrics','all_recorded_metrics',
-                'include_replays'].includes(key))||
+                'include_replays','compact_episode_logs'].includes(key))||
             !PROJECT.test(String(value.project_id||''))||
             !Array.isArray(value.job_ids)||value.job_ids.length<1||
             value.job_ids.length>1000||
@@ -208,7 +208,8 @@ class JobExporter {
             (value.all_recorded_metrics!==undefined&&
                 typeof value.all_recorded_metrics!=='boolean')||
             (value.all_recorded_metrics===true&&value.metrics.length>0)||
-            (value.include_replays!==undefined&&typeof value.include_replays!=='boolean'))
+            (value.include_replays!==undefined&&typeof value.include_replays!=='boolean')||
+            (value.compact_episode_logs!==undefined&&typeof value.compact_episode_logs!=='boolean'))
             throw Error('Choose distinct managed jobs and valid metric names (up to 64 KiB).');
         if([...this.sessions.values()].some(item=>item.status==='preparing'))
             throw Error('Another complete job export is already in progress.');
@@ -389,6 +390,7 @@ class JobExporter {
             project_id:project,jobs,metrics:value.metrics,
             all_recorded_metrics:value.all_recorded_metrics===true,
             include_replays:value.include_replays===true,
+            compact_episode_logs:value.compact_episode_logs===true,
             artifact_root:root,local_artifact_root_missing:missingLocalRoot,
             mounted_artifact_job_ids:[...mounted.map(item=>item.job_id),
                 ...mirrorFallbackIds],
@@ -471,6 +473,8 @@ class JobExporter {
                     report.replay_files_included<0)
                     throw Error('Invalid replay inclusion count in export report.');
                 session.replay_files_included=report.replay_files_included;
+                session.episode_logs_omitted=report.episode_logs_omitted||0;
+                session.episode_bytes_omitted=report.episode_bytes_omitted||0;
                 session.missing_artifact_job_ids=report.missing_artifact_job_ids||[];
                 session.missing_sources=report.missing_sources||[];
                 session.missing_source_count=report.missing_source_count||0;
@@ -490,6 +494,8 @@ class JobExporter {
             id,project_id:session.project,status:session.status,
             parts:session.parts,error:session.error,
             replay_files_included:session.replay_files_included??null,
+            episode_logs_omitted:session.episode_logs_omitted??0,
+            episode_bytes_omitted:session.episode_bytes_omitted??0,
             missing_artifact_job_ids:session.missing_artifact_job_ids||[],
             missing_sources:session.missing_sources||[],
             missing_source_count:session.missing_source_count||0,
