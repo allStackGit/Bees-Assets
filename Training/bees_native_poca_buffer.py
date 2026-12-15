@@ -984,10 +984,16 @@ class NativePocaSegmentedField:
         source_indices = np.asarray(indices, dtype=np.intp)
         if source_indices.ndim != 1:
             raise ValueError("native POCA row indices must be one-dimensional")
-        source_indices = np.where(source_indices < 0,
-            source_indices + self._length, source_indices)
+        if np.any(source_indices < 0):
+            source_indices = np.where(source_indices < 0,
+                source_indices + self._length, source_indices)
         if np.any(source_indices < 0) or np.any(source_indices >= self._length):
             raise IndexError("native POCA segmented field index out of range")
+        # Shuffling packs numeric fields into one array. Most subsequent
+        # minibatches can index it directly without sorting indices or
+        # building a segment-routing plan for every field.
+        if len(self._fields) == 1:
+            return np.asarray(self._fields[0][source_indices], dtype=result_dtype)
         rows = np.empty((len(source_indices), *row_shape), dtype=result_dtype)
         if not len(source_indices):
             return rows
