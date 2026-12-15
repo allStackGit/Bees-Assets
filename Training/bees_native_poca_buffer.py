@@ -629,6 +629,35 @@ class NativePocaPreallocatedField:
 class NativePocaDenseField(NativePocaPreallocatedField):
     """Preallocated numeric rows for the focal observations of an update."""
 
+    PINNED_LIMIT_BYTES = 256 << 20
+
+    def __init__(self, capacity, padding_value=0.0, *, pin_memory=False):
+        super().__init__(capacity, padding_value)
+        self._pin_memory = pin_memory
+
+    def _prepare_value_storage(self, value):
+        import numpy as np
+
+        if (self._pin_memory and not self._length and self._rows.dtype == object and
+                isinstance(value, np.ndarray) and value.dtype == np.float32 and
+                value.ndim > 0 and value.size and
+                self._capacity * value.nbytes <= self.PINNED_LIMIT_BYTES):
+            import torch
+
+            try:
+                # The ndarray retains the tensor as its base, so the pinned
+                # allocation lives with the update field through every epoch.
+                self._rows = torch.empty(
+                    (self._capacity, *value.shape), dtype=torch.float32,
+                    device="cpu", pin_memory=True,
+                ).numpy()
+                return True
+            except (RuntimeError, MemoryError):
+                # Pinning is optional when the host cannot lock more pages.
+                pass
+        self._pin_memory = False
+        return super()._prepare_value_storage(value)
+
     @classmethod
     def _small_numeric_row(cls, value):
         import numpy as np
@@ -1582,7 +1611,7 @@ class NativePocaBuffer(MutableMapping):
         self._fields[key]._length += count
         self._staged_observation_segments.popleft()
 
-    def stage_observations(self, buffers):
+    def stage_observations(self, buffers, *, pin_memory=False):
         """Copy a batch straight into unused update storage for critic inference.
 
         Rows become visible only as each source buffer is appended in order.
@@ -1605,7 +1634,7 @@ class NativePocaBuffer(MutableMapping):
         self._check_capacity(count)
         target = self._fields.get(key)
         if target is None:
-            target = NativePocaDenseField(self._capacity)
+            target = NativePocaDenseField(self._capacity, pin_memory=pin_memory)
             self._fields[key] = target
         if not isinstance(target, NativePocaDenseField):
             return None

@@ -505,7 +505,8 @@ class NativePocaRound:
                 self.policy.get_current_step() + sum(t.step_count for t in trajectories)
                 > self.max_steps):
             return None
-        return self.update_buffer.stage_observations(buffers)
+        accelerator = next(self.policy.actor.parameters()).device.type == "cuda"
+        return self.update_buffer.stage_observations(buffers, pin_memory=accelerator)
 
     def _check_update_buffer_capacity(self, incoming_experiences):
         retained = self.update_buffer.num_experiences
