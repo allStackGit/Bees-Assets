@@ -3911,6 +3911,31 @@ def _promote_poca_update_tensor_cache(cache):
         return cache, result
 
     promoted["storage"] = "cuda"
+    shared_focal_on_device = False
+    if (
+        isinstance(group_cache, _PocaPackedGroupObs)
+        and len(cache.get("current_obs", ())) == 1
+        and not _poca_cpu_group_prepare_requested(cache)
+    ):
+        # Reuse the promoted focal tensor for groups that already reference
+        # it. Independent group pools remain on CPU.
+        focal = cache["current_obs"][0]
+        device_focal = promoted["current_obs"][0]
+        fields = []
+        for field in group_cache.fields:
+            positions = []
+            for position in field:
+                if position is not None and position.values is focal:
+                    positions.append(_PocaPackedGroupPosition(position.lookup, device_focal))
+                    shared_focal_on_device = True
+                else:
+                    positions.append(position)
+            fields.append(positions)
+        if shared_focal_on_device:
+            promoted["groupmate_obs"] = _PocaPackedGroupObs(
+                fields, group_cache.nbytes, input_rows=group_cache.input_rows,
+                unique_rows=group_cache.unique_rows,
+            )
     if all(
         key in cache
         for key in ("current_obs", "groupmate_obs", "groupmate_counts")
@@ -3929,16 +3954,15 @@ def _promote_poca_update_tensor_cache(cache):
     result["storage"] = "cuda"
     result["copy_seconds"] = time.perf_counter() - started
 
-    # Packed group observations remain CPU-resident. Even when a multi-GiB
-    # packed cache technically fits beside the model, keeping it resident on
-    # the GTX 1660 leaves too little headroom for critic/baseline/backprop
-    # temporaries and produced severe WDDM paging stalls in live training.
-    # Per-minibatch group tensors are transferred on demand instead.
+    # Independent group pools stay on CPU to preserve device headroom.
     result["group_storage"] = (
-        "cpu" if isinstance(promoted.get("groupmate_obs"), _PocaPackedGroupObs)
+        ("shared-device-focal" if shared_focal_on_device else "cpu")
+        if isinstance(promoted.get("groupmate_obs"), _PocaPackedGroupObs)
         else "off"
     )
-    result["group_promotion_reason"] = "cpu-resident"
+    result["group_promotion_reason"] = (
+        "shared-device-focal" if shared_focal_on_device else "cpu-resident"
+    )
     return promoted, result
 
 
