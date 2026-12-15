@@ -10209,13 +10209,15 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     The caller serializes graph setup across devices and holds both GPU
     leases. Replay uses stable device-local input and parameter storage.
     Layouts that change execution or gradient participation remain eager.
+    Return (outputs, captured_gradients). The secondary reduction reads its
+    graph derivatives directly; only authoritative Adam needs owned grads.
     """
     from mlagents.torch_utils import torch
 
     if _POCA_OPTIMIZATIONS.graph_eager_diagnostic:
         from bees_hub_live_metrics import record_kernel_dispatch
         record_kernel_dispatch("graph_shaped_eager", device)
-        return execute(_poca_materialize_graph_inputs(live))
+        return execute(_poca_materialize_graph_inputs(live)), None
     states = getattr(optimizer, "_bees_dual_graphs", None)
     if states is None:
         states = optimizer._bees_dual_graphs = {}
@@ -10260,8 +10262,9 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
             return None
         _poca_copy_full_cuda_graph_inputs(state["inputs"], leaves)
         state["graph"].replay()
-        _poca_publish_graph_gradients(state["gradients"],
-                                      owned_buffers=state.setdefault("owned_gradients", {}))
+        if device.index == 0:
+            _poca_publish_graph_gradients(state["gradients"],
+                                          owned_buffers=state.setdefault("owned_gradients", {}))
         state["used_in_update"] = True
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
@@ -10269,7 +10272,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         _POCA_TIMING_STATE.dual_graph_replays = int(
             getattr(_POCA_TIMING_STATE, "dual_graph_replays", 0)
         ) + 1
-        return state["outputs"]
+        return state["outputs"], (state["gradients"] if device.index == 1 else None)
 
     if replay_only:
         return None
@@ -10304,7 +10307,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         _POCA_TIMING_STATE.graph_warmups = int(
             getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
         ) + 1
-        return outputs
+        return outputs, None
 
     # The measured full-minibatch eager workspace is a conservative bound
     # for either shard. Require spare physical VRAM in addition to the
@@ -10359,10 +10362,13 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     if active != state["warm_active"]:
         states[device.index] = {"disabled": True}
         return None
-    # Replay produces explicit outputs; eager consumers get separate storage.
+    # Authoritative Adam mutates its own layout-correct gradients. The
+    # secondary graph has no optimizer and its derivatives are read only
+    # by the immediate gradient-pack operation on the same stream.
     graph.replay()
-    _poca_publish_graph_gradients(gradients,
-                                  owned_buffers=state.setdefault("owned_gradients", {}))
+    if device.index == 0:
+        _poca_publish_graph_gradients(gradients,
+                                      owned_buffers=state.setdefault("owned_gradients", {}))
     static_leaves = []
     _poca_graph_inputs_layout(static, static_leaves)
     state.update(
@@ -10376,7 +10382,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     _POCA_TIMING_STATE.dual_graph_captures = int(
         getattr(_POCA_TIMING_STATE, "dual_graph_captures", 0)
     ) + 1
-    return outputs
+    return outputs, (state["gradients"] if device.index == 1 else None)
 
 
 def _poca_dual_device_forward(
@@ -10759,9 +10765,11 @@ def _poca_dual_device_forward(
                         return torch.func.functional_call(replica, replica_state, args, strict=True)
                     return shard(*args)
 
-                output = None
+                output = captured_gradients = None
                 graph_state = getattr(optimizer, "_bees_dual_graphs", {}).get(device.index, {})
-                if targets is not None and _POCA_OPTIMIZATIONS.cuda_graphs and not graph_state.get("disabled"):
+                if (targets is not None and _POCA_OPTIMIZATIONS.cuda_graphs
+                        and not graph_state.get("disabled")
+                        and (not replay_only or graph_state.get("graph") is not None)):
                     # The graph owns every changing tensor and every Python
                     # branch decision. Use finite, bucketed group padding or
                     # gather from the true deduplicated encoding.
@@ -10816,11 +10824,13 @@ def _poca_dual_device_forward(
                                 _POCA_GROUP_BATCH_STATE.encoded_cache = {}
                                 _POLICY_DIMENSION_MASK_STATE.mask = live["dimension_mask"]
 
-                        output = _poca_device_shard_graph(
+                        graph_result = _poca_device_shard_graph(
                             optimizer, device, live, tensors, module, counts, execute,
                             allow_capture=(executor is None or graph_setup_possible),
                             replay_only=replay_only,
                         )
+                        if graph_result is not None:
+                            output,captured_gradients = graph_result
                     else:
                         # A plan that cannot be safely bucketed remains
                         # eager. Release its graph pool rather than assume
@@ -10845,11 +10855,13 @@ def _poca_dual_device_forward(
                     # Queue the coalescing kernel now, rather than after
                     # both shards have finished submitting their backwards.
                     if exchange_stream is None:
-                        packed_secondary_gradients = exchange.pack_gradients(pairs)
+                        packed_secondary_gradients = exchange.pack_gradients(
+                            pairs,captured_gradients=captured_gradients)
                     else:
                         losses = torch.stack(output)
                         packets,loss_group = exchange.pack_gradients(
-                            pairs,losses=losses,loss_destination=primary)
+                            pairs,losses=losses,loss_destination=primary,
+                            captured_gradients=captured_gradients)
                         # Return both immutable results on the independent
                         # reduction stream. Compatible loss statistics
                         # occupy the tail of an existing gradient packet.
@@ -12389,7 +12401,9 @@ def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finis
     # Retain the existing opt-in policy and let eager PPO run normally
     # between bounded probes. Do not throttle graph-shaped qualification.
     bounded_probe = enabled and not _POCA_OPTIMIZATIONS.graph_eager_diagnostic and not secondary_share
-    update_index = completed_ppo_work()["completed_ppo_updates"] if bounded_probe else 0
+    bounded_dual = enabled and not _POCA_OPTIMIZATIONS.graph_eager_diagnostic and bool(secondary_share)
+    update_index = (completed_ppo_work()["completed_ppo_updates"]
+                    if bounded_probe or bounded_dual else 0)
     retry_at = getattr(adam, "_bees_full_graph_retry_at", 0)
     if not finished:
         adam._bees_full_cuda_graph_disabled = bounded_probe and update_index < retry_at
@@ -12433,10 +12447,22 @@ def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finis
 
     dual = getattr(poca_optimizer, "_bees_dual_graphs", {})
     for index, state in tuple(dual.items()):
+        if bounded_dual and state.get("disabled"):
+            retry = state.get("retry_at")
+            if finished:
+                if retry is None:
+                    state["retry_at"] = update_index+16
+                continue
+            if retry is not None and update_index<retry:
+                continue
         if keep(state, index, secondary_share):
             continue
         released = _poca_release_dual_graphs(
             poca_optimizer, torch.device("cuda", index), synchronized=finished)
+        if bounded_dual and released:
+            # Retired graph memory no longer competes with the eager
+            # workspace. Permit ordinary lookahead until the next probe.
+            dual[index] = {"disabled":True,"retry_at":update_index+16}
         if released and index == 1:
             # The secondary inference process may now own the GPU.
             # Reclaim unused allocator blocks only under its normal lease.
@@ -16455,6 +16481,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         graph = getattr(adam,"_bees_full_cuda_graph_state",None)
         dual_graphs = getattr(self.optimizer,"_bees_dual_graphs",{})
         stable_graphs = (all(dual_graphs.get(i,{}).get("graph") is not None
+                             or dual_graphs.get(i,{}).get("disabled",False)
                              for i in (0,1)) if requested_secondary_share else
                          (getattr(adam,"_bees_full_cuda_graph_disabled",False)
                           or (graph is not None and graph.get("graph") is not None)))

@@ -340,19 +340,25 @@ class DeviceExchange:
         self.layouts.update(next_layouts)
         return state, pairs
 
-    def pack_gradients(self,pairs,*,losses=None,loss_destination=None):
+    def pack_gradients(self,pairs,*,losses=None,loss_destination=None,
+                       captured_gradients=None):
         """Coalesce participating gradients and an optional same-type loss tail.
 
         Append detached statistics directly to the gradient pack so the
         non-peer route does not fence the secondary a second time.
+        Graph derivatives are read directly, never installed as mutable
+        leaf gradients; the caller packs them before the next replay.
         """
         import torch
 
         groups = defaultdict(list)
+        captured = (None if captured_gradients is None else
+                    {id(parameter):grad for parameter,grad in captured_gradients})
         for original, replica in pairs:
-            if replica.grad is not None:
+            grad = replica.grad if captured is None else captured[id(replica)]
+            if grad is not None:
                 groups[(original.device, original.dtype, replica.device)].append(
-                    (original, replica.grad))
+                    (original, grad))
         packed_groups = []
         loss_group = None
         with torch.no_grad():
