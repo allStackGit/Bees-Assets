@@ -44,7 +44,7 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
     """Bind the preserved POCA math to the native learner-owned optimizer."""
 
     def initialize(self, policy, settings):
-        from mlagents.torch_utils import default_device, torch
+        import torch
         from mlagents.trainers.torch_entities.components.reward_providers import (
             ExtrinsicRewardProvider, create_reward_provider,
         )
@@ -79,7 +79,8 @@ def create_native_poca_optimizer_type(critic_type, update_impl):
             network_settings=settings.network_settings,
             action_spec=policy.behavior_spec.action_spec,
         )
-        self._critic.to(default_device())
+        actor_device = next(policy.actor.parameters()).device
+        self._critic.to(actor_device)
         parameters = list(policy.actor.parameters()) + list(self._critic.parameters())
         self.optimizer = torch.optim.Adam(
             parameters, lr=hyperparameters.learning_rate,
