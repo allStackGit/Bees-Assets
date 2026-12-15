@@ -11353,7 +11353,8 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
                 # Graph captures may have grown the learner allocator after
                 # the last minibatch. This host-side counter keeps the lease
                 # cache conservative without another blocking HIP free query.
-                and torch.cuda.memory_allocated(1) + admitted[3] <= admitted[2]):
+                and torch.cuda.memory_allocated(1) + admitted[3] <= admitted[2]
+                and torch.cuda.memory_reserved(1) <= admitted[4]):
             return True
         lease.memory_admission = None
 
@@ -11431,7 +11432,8 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
         optimizer._bees_secondary_budget = budget
     optimizer._bees_secondary_inference_reserve = inference_reserve
     if lease is not None and lease.guard is not None:
-        lease.memory_admission = (dict(shape), input_bytes, budget, request_bytes)
+        lease.memory_admission = (dict(shape), input_bytes, budget, request_bytes,
+                                  torch.cuda.memory_reserved(1))
     return True
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
