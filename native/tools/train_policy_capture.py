@@ -622,9 +622,25 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                 context = row["evaluation_context"]
                 if key in all_terminals:
                     raise ValueError("duplicate episode terminal")
-                all_terminals[key] = row
                 if context["policy_manifest_sha256"] == manifest_sha:
+                    all_terminals[key] = row
                     terminals[key] = row
+                else:
+                    # Opponent terminals still authenticate subsequent
+                    # notifications, enrollments and reward ownership. Keep
+                    # only the fields used by those checks while parsing the
+                    # journal; their mission/outcome payloads cannot enter
+                    # this learner's update.
+                    all_terminals[key] = {
+                        "event_sequence": row["event_sequence"],
+                        "tick": tick,
+                        "evaluation_context": {
+                            name: context[name] for name in (
+                                "group_agents_by_team", "group_team_by_side",
+                                "policy_generation", "model_slots_by_team",
+                            )
+                        },
+                    }
             elif row["kind"] == "episode_aborted":
                 raise ValueError("aborted episode in training capture")
             elif row["kind"] == "policy_controller_admitted":
