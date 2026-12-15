@@ -80,6 +80,34 @@ class NativeEpisodeIdentityIndex:
             self._connection.commit()
         return True
 
+    def add_many(self, keys):
+        """Insert a bounded handoff of identities, rejecting duplicates."""
+        keys = iter(keys)
+        while self._connection is None:
+            try:
+                key = next(keys)
+            except StopIteration:
+                return True
+            if not self.add(key):
+                return False
+        db = self._connection
+        before = db.total_changes
+        count = 0
+
+        def encoded():
+            nonlocal count
+            for key in keys:
+                count += 1
+                yield (self._encode(key),)
+
+        db.executemany("INSERT OR IGNORE INTO identities VALUES (?)", encoded())
+        inserted = db.total_changes - before
+        previous = self._count
+        self._count += inserted
+        if previous // 8192 != self._count // 8192:
+            db.commit()
+        return inserted == count
+
     def __len__(self):
         return self._count
 

@@ -2728,13 +2728,25 @@ def main(argv=None):
                         yield from trajectory_events(source)
 
             chunks = chunked_native_trajectory_events(all_trajectory_events())
+
+            def validated_chunks(prepared_chunks):
+                nonlocal trajectory_ingest_wall_seconds, trajectory_ingest_cpu_seconds
+                for chunk in prepared_chunks:
+                    started = time.perf_counter()
+                    cpu_started = time.thread_time()
+                    keys = [key for key, _ in chunk if key is not None]
+                    if keys and not episode_keys.add_many(keys):
+                        raise ValueError("the same completed episode was supplied more than once")
+                    trajectory_ingest_wall_seconds += time.perf_counter() - started
+                    trajectory_ingest_cpu_seconds += time.thread_time() - cpu_started
+                    yield chunk
+
             with prefetched_native_rollouts(chunks, reader_timing) as prepared_chunks:
-                for episode_key, trajectory in chain.from_iterable(prepared_chunks):
+                for episode_key, trajectory in chain.from_iterable(validated_chunks(prepared_chunks)):
                     ingest_started = time.perf_counter()
                     ingest_cpu_started = time.thread_time()
                     if episode_key is not None:
-                        if not episode_keys.add(episode_key):
-                            raise ValueError("the same completed episode was supplied more than once")
+                        pass  # Already checked as part of the bounded handoff.
                     else:
                         trajectory_experiences = trajectory.step_count
                         if not trajectory_experiences:
