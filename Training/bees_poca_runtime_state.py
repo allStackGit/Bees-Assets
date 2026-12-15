@@ -348,13 +348,61 @@ def _poca_cgroup_memory_remaining_bytes():
         current_name = "memory.current" if unified else "memory.usage_in_bytes"
         try:
             maximum = (directory / maximum_name).read_text(encoding="ascii").strip()
-            if maximum == "max":
-                continue
+        except FileNotFoundError:
+            # The controller may not be enabled at this level.
+            continue
+        except OSError:
+            return 0
+        if maximum == "max":
+            continue
+        try:
             current = int((directory / current_name).read_text(encoding="ascii").strip())
             headrooms.append(max(0, int(maximum) - current))
         except (OSError, ValueError):
-            continue
+            # A visible limit without a readable usage counter cannot safely
+            # authorize a large cache allocation.
+            return 0
     return min(headrooms) if headrooms else None
+
+
+def _poca_host_available_ram_bytes():
+    """Read available physical memory without requiring psutil."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/meminfo", encoding="ascii") as stream:
+                for line in stream:
+                    if line.startswith("MemAvailable:"):
+                        fields = line.split()
+                        if len(fields) == 3 and fields[2] == "kB":
+                            return max(0, int(fields[1]) * 1024)
+                        break
+        except (OSError, ValueError):
+            pass
+    elif os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("length", wintypes.DWORD), ("memory_load", wintypes.DWORD),
+                *[(name, ctypes.c_ulonglong) for name in (
+                    "total_physical", "available_physical", "total_page_file",
+                    "available_page_file", "total_virtual", "available_virtual",
+                    "available_extended_virtual",
+                )],
+            ]
+
+        try:
+            get_status = ctypes.WinDLL("kernel32", use_last_error=True).GlobalMemoryStatusEx
+            get_status.argtypes = [ctypes.POINTER(MemoryStatus)]
+            get_status.restype = wintypes.BOOL
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if get_status(ctypes.byref(status)):
+                return int(status.available_physical)
+        except (OSError, AttributeError):
+            pass
+    return None
 
 
 def _poca_available_ram_bytes():
@@ -367,6 +415,8 @@ def _poca_available_ram_bytes():
         available = int(psutil.virtual_memory().available)
     except (ImportError, AttributeError, OSError):
         pass
+    if available is None:
+        available = _poca_host_available_ram_bytes()
     cgroup_headroom = _poca_cgroup_memory_remaining_bytes()
     if cgroup_headroom is not None:
         available = (
