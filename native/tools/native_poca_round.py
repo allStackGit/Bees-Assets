@@ -582,6 +582,11 @@ class NativePocaRound:
             if values is None:
                 values = np.asarray(values_field, dtype=np.float32)
             returns_field = trajectory_buffer[(RewardPrefix.RETURNS, name)]
+            if values_field is returns_field:
+                raise RuntimeError(
+                    "native POCA rollout values and computed returns "
+                    "must be distinct fields"
+                )
             returns_field.extend(values)
             returns = float32_field_view(returns_field)
             if returns is not None:
