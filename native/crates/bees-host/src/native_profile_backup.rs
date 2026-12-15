@@ -110,6 +110,7 @@ pub fn write_local_profile(root: &Path, output: &Path) -> io::Result<u64> {
         file.write_all(&(paths.len() as u32).to_le_bytes())?;
         size = STREAM_MAGIC.len() as u64 + 4;
         let mut seen = HashMap::new();
+        let mut source_files = Vec::new();
         for relative in &paths {
             let archive_path = canonical_profile_settings_path(relative)
                 .unwrap_or_else(|| relative.clone());
@@ -126,7 +127,9 @@ pub fn write_local_profile(root: &Path, output: &Path) -> io::Result<u64> {
                 let (file, metadata) = crate::private_file::open_bounded_regular_file(
                     &root.join(relative), MAX_FILE_BYTES, "native profile file", true,
                 )?;
-                ProfileEntrySource::File(file, metadata.len())
+                let length = metadata.len();
+                source_files.push((relative.clone(), metadata));
+                ProfileEntrySource::File(file, length)
             };
             let entry_size = match &source {
                 ProfileEntrySource::Settings(bytes) => bytes.len() as u64,
@@ -160,9 +163,57 @@ pub fn write_local_profile(root: &Path, output: &Path) -> io::Result<u64> {
             file.write_all(&digest)?;
             file.seek(SeekFrom::Start(end))?;
         }
+        verify_profile_snapshot(&root, &excluded, &settings, &paths, source_files)?;
         Ok(())
     }).map_err(io::Error::other)?;
     Ok(size)
+}
+
+// Both portable and local exports can span many files. Check the roster,
+// credential exclusions, settings and source metadata before publication.
+fn verify_profile_snapshot(
+    root: &Path, excluded: &HashSet<PathBuf>, settings: &HashMap<PathBuf, Vec<u8>>,
+    paths: &[PathBuf], source_files: Vec<(PathBuf, fs::Metadata)>,
+) -> io::Result<()> {
+    let (current_excluded, current_settings) = private_profile_paths(root)?;
+    if &current_excluded != excluded || &current_settings != settings {
+        return Err(invalid("native profile settings changed during export"));
+    }
+    let mut current_paths = Vec::new();
+    collect_files(root, root, &current_excluded, &mut current_paths)?;
+    current_paths.sort();
+    if current_paths != paths {
+        return Err(invalid("native profile files changed during export"));
+    }
+    for (relative, original) in source_files {
+        let (_, current) = crate::private_file::open_bounded_regular_file(
+            &root.join(relative), MAX_FILE_BYTES, "native profile file", true,
+        )?;
+        if !same_profile_file_snapshot(&original, &current)? {
+            return Err(invalid("native profile file changed during export"));
+        }
+    }
+    Ok(())
+}
+
+fn same_profile_file_snapshot(original: &fs::Metadata, current: &fs::Metadata) -> io::Result<bool> {
+    if original.len() != current.len() || original.modified()? != current.modified()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(original.dev() == current.dev() && original.ino() == current.ino() &&
+            original.ctime() == current.ctime() && original.ctime_nsec() == current.ctime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(original.creation_time() == current.creation_time() &&
+            original.last_write_time() == current.last_write_time())
+    }
+    #[cfg(not(any(unix, windows)))]
+    { Ok(true) }
 }
 
 fn stream_entry_header(path: &str, size: u64) -> Vec<u8> {
@@ -316,14 +367,15 @@ fn encode_profile_with_limit(root: &Path, limit: usize) -> io::Result<String> {
 
     let mut portable_paths = HashMap::new();
     let mut files = Vec::with_capacity(paths.len());
+    let mut source_files = Vec::new();
     let mut estimated_json_bytes = br#"{"schema":1,"files":[]}"#.len();
-    for relative in paths {
-        let source_path = root.join(&relative);
+    for relative in &paths {
+        let source_path = root.join(relative);
         let metadata = fs::symlink_metadata(&source_path)?;
         if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_BYTES {
             return Err(invalid("native profile contains a non-regular or oversized file"));
         }
-        let archive_relative = canonical_profile_settings_path(&relative)
+        let archive_relative = canonical_profile_settings_path(relative)
             .unwrap_or_else(|| relative.clone());
         let path = archive_relative.to_str()
             .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?;
@@ -337,8 +389,8 @@ fn encode_profile_with_limit(root: &Path, limit: usize) -> io::Result<String> {
         // Settings are already snapshotted and will be sanitized. Use the
         // sanitized size for preflight so removed credentials cannot cause
         // an otherwise valid portable backup to exceed the size limit.
-        let sanitized_settings = if is_profile_settings_path(&relative) {
-            let bytes = settings.get(&relative)
+        let sanitized_settings = if is_profile_settings_path(relative) {
+            let bytes = settings.get(relative)
                 .ok_or_else(|| invalid("multiplayer settings appeared during profile export"))?;
             Some(sanitize_multiplayer_settings(&archive_relative, bytes)?)
         } else {
@@ -366,9 +418,11 @@ fn encode_profile_with_limit(root: &Path, limit: usize) -> io::Result<String> {
             let (opened_metadata, bytes) = crate::private_file::read_bounded_regular_file_allow_empty(
                 &source_path, MAX_FILE_BYTES, "native profile file",
             )?;
-            if opened_metadata.len() != metadata.len() || bytes.len() as u64 != metadata.len() {
+            if !same_profile_file_snapshot(&metadata, &opened_metadata)? ||
+                bytes.len() as u64 != metadata.len() {
                 return Err(invalid("native profile changed while it was being read"));
             }
+            source_files.push((relative.clone(), opened_metadata));
             bytes
         };
         let entry_bytes = serialized_backup_file_size(&path, contents.len())?;
@@ -384,6 +438,7 @@ fn encode_profile_with_limit(root: &Path, limit: usize) -> io::Result<String> {
             contents: base64::engine::general_purpose::STANDARD.encode(contents),
         });
     }
+    verify_profile_snapshot(&root, &excluded, &settings, &paths, source_files)?;
     let encoded = serde_json::to_string(&NativeProfileBackup { schema: 1, files })
         .map_err(io::Error::other)?;
     if encoded.len() > limit {
