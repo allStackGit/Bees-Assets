@@ -265,10 +265,20 @@ def native_poca_policy_loss(
     """Apply Bees' clipped policy loss, including inactive action dimensions."""
     import torch
 
-    if (dimension_mask is not None and
-            tuple(dimension_mask.shape) == tuple(log_probs.shape)):
+    dimension_masked = (dimension_mask is not None and
+                        tuple(dimension_mask.shape) == tuple(log_probs.shape))
+    active = loss_masks.to(device=log_probs.device) != 0
+    if sample_weights is not None and sample_weights.shape[0] == active.shape[0]:
+        active = active & (sample_weights.to(device=log_probs.device) != 0)
+    active = active.unsqueeze(-1)
+    if dimension_masked:
+        active = active & (dimension_mask.to(device=log_probs.device) != 0)
+    # Mask before exp: an inactive log ratio can overflow or be undefined,
+    # and multiplying its loss by zero afterward still produces NaN gradients.
+    log_ratio = torch.where(active, log_probs - old_log_probs, 0.0)
+    ratio = torch.exp(log_ratio)
+    if dimension_masked:
         advantage = advantages.unsqueeze(-1)
-        ratio = torch.exp(log_probs - old_log_probs)
         unclipped = ratio * advantage
         clipped = torch.clamp(ratio, 1.0 - epsilon, 1.0 + epsilon) * advantage
         valid_steps = loss_masks.to(unclipped.dtype).unsqueeze(-1)
@@ -283,7 +293,6 @@ def native_poca_policy_loss(
         return loss, denominator.detach()
 
     advantage = advantages.unsqueeze(-1)
-    ratio = torch.exp(log_probs - old_log_probs)
     unclipped = ratio * advantage
     clipped = torch.clamp(ratio, 1.0 - epsilon, 1.0 + epsilon) * advantage
     loss, denominator = native_poca_weighted_mean(
