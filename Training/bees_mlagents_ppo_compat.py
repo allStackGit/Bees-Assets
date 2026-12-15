@@ -518,7 +518,12 @@ def _bees_movement_activity(policy, batch, observations=None):
     """Return 1 where the ship can use the policy movement outputs."""
 
     import numpy as np
-    from mlagents.trainers.trajectory import ObsUtil
+    from bees_native_poca_buffer import NativePocaBuffer
+    if isinstance(batch, NativePocaBuffer):
+        observation_fields = batch.observation_fields
+    else:
+        from mlagents.trainers.trajectory import ObsUtil
+        observation_fields = lambda count: ObsUtil.from_buffer(batch, count)
 
     if not _is_bees_action_spec(policy.behavior_spec.action_spec):
         return None
@@ -526,7 +531,7 @@ def _bees_movement_activity(policy, batch, observations=None):
         return None
 
     if observations is None:
-        observations = ObsUtil.from_buffer(batch, 1)[0].to_ndarray()
+        observations = observation_fields(1)[0].to_ndarray()
     elif hasattr(observations, "detach"):
         observations = observations.detach().cpu().numpy()
     raw = np.asarray(observations, dtype=np.float32)
@@ -942,7 +947,18 @@ def _structured_training_slot_limits(
     """Find occupied structured-slot prefixes needed by the active structured encoders."""
 
     import numpy as np
-    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, NativePocaObservationPrefix,
+    )
+    if isinstance(batch, NativePocaBuffer):
+        observation_fields = batch.observation_fields
+        group_observation_key = lambda index: (
+            NativePocaObservationPrefix.GROUP_OBSERVATION, index,
+        )
+    else:
+        from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
+        observation_fields = lambda count: ObsUtil.from_buffer(batch, count)
+        group_observation_key = GroupObsUtil.get_name_at
     from bees_mlagents_structured_policy import (
         ALLY_COUNT,
         ALLY_SIZE,
@@ -971,7 +987,7 @@ def _structured_training_slot_limits(
         return None
 
     if current_observations_cpu is None:
-        current_obs = ObsUtil.from_buffer(batch, 1)
+        current_obs = observation_fields(1)
         current = np.asarray(current_obs[0].to_ndarray(), dtype=np.float32)
     else:
         if current_observations_cpu.device.type != "cpu":
@@ -1057,7 +1073,7 @@ def _structured_training_slot_limits(
         # encoder, so its slot limits must include group rows. The factorized
         # critic never does; scanning those 7,743-wide rows would recreate the
         # dominant CPU data multiplication that this learner removes.
-        group_field = batch[GroupObsUtil.get_name_at(0)]
+        group_field = batch[group_observation_key(0)]
         group_chunk = []
         for group_entry in group_field:
             group_chunk.extend(group_entry)
@@ -1227,7 +1243,12 @@ def _poca_inverse_group_size_weight_array(
     """Return exact 1/N active-group weights as a NumPy vector."""
 
     import numpy as np
-    from mlagents.trainers.buffer import BufferKey
+    from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
+    if isinstance(batch, NativePocaBuffer):
+        loss_mask_key = NativePocaFieldKey.MASKS
+    else:
+        from mlagents.trainers.buffer import BufferKey
+        loss_mask_key = BufferKey.MASKS
 
     counts = (
         _poca_groupmate_counts(policy, batch, batch_size)
@@ -1239,7 +1260,7 @@ def _poca_inverse_group_size_weight_array(
 
     weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
     loss_masks = np.asarray(
-        batch[BufferKey.MASKS] if loss_masks is None else loss_masks,
+        batch[loss_mask_key] if loss_masks is None else loss_masks,
         dtype=np.float32,
     )
     if loss_masks.shape[0] == batch_size:
@@ -1275,10 +1296,15 @@ def _normalize_poca_advantages(
     """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
 
     import numpy as np
-    from mlagents.trainers.buffer import BufferKey
+    from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
+    if isinstance(batch, NativePocaBuffer):
+        advantages_key = NativePocaFieldKey.ADVANTAGES
+    else:
+        from mlagents.trainers.buffer import BufferKey
+        advantages_key = BufferKey.ADVANTAGES
 
     advantages = np.asarray(
-        batch[BufferKey.ADVANTAGES]
+        batch[advantages_key]
         if cached_advantages is None else cached_advantages,
         dtype=np.float32,
     )
@@ -1312,7 +1338,7 @@ def _normalize_poca_advantages(
         normalized = advantages
 
     if cached_advantages is None:
-        batch[BufferKey.ADVANTAGES].set(normalized)
+        batch[advantages_key].set(normalized)
     else:
         advantages[...] = normalized
     return normalized
@@ -8642,7 +8668,15 @@ def install_inactive_continuous_action_masking(
         batch,
         communication_activity=None,
     ):
-        action_masks = ModelUtils.list_to_tensor(batch[BufferKey.ACTION_MASK])
+        from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
+
+        if isinstance(batch, NativePocaBuffer):
+            action_mask_key = NativePocaFieldKey.ACTION_MASK
+            discrete_action_key = NativePocaFieldKey.DISCRETE_ACTION
+        else:
+            action_mask_key = BufferKey.ACTION_MASK
+            discrete_action_key = BufferKey.DISCRETE_ACTION
+        action_masks = ModelUtils.list_to_tensor(batch[action_mask_key])
         movement_activity = _bees_movement_activity(
             optimizer.policy,
             batch,
@@ -8650,7 +8684,7 @@ def install_inactive_continuous_action_masking(
         if movement_activity is not None:
             movement_activity = action_masks.new_tensor(movement_activity)
         discrete_actions = ModelUtils.list_to_tensor(
-            batch[BufferKey.DISCRETE_ACTION]
+            batch[discrete_action_key]
         )
         if communication_activity is not None:
             communication_activity = action_masks.new_tensor(
@@ -9378,7 +9412,13 @@ def install_inactive_continuous_action_masking(
             )
             slot_limits = cached["slot_limits"]
         else:
-            batch_size = len(batch[BufferKey.MASKS])
+            from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
+
+            loss_mask_key = (
+                NativePocaFieldKey.MASKS
+                if isinstance(batch, NativePocaBuffer) else BufferKey.MASKS
+            )
+            batch_size = len(batch[loss_mask_key])
             groupmate_counts = _poca_groupmate_counts(
                 self.policy,
                 batch,
