@@ -173,6 +173,53 @@ def match_summary(receipt):
     return result
 
 
+def recover_release_report(store, candidate_id, champion_id, plan_sha):
+    """Find a committed evaluation if the controller stopped before deciding."""
+    with store._connect() as db:
+        rows = db.execute(
+            "SELECT report_id, passed, reasons_json, report_json FROM evaluations "
+            "WHERE candidate_model_id = ? AND champion_model_id = ?",
+            (candidate_id, champion_id),
+        ).fetchall()
+    matches = []
+    for row in rows:
+        report = json.loads(row["report_json"])
+        if report.get("evaluator", {}).get("release_plan_sha256") != plan_sha:
+            continue
+        report_id = "eval-" + hashlib.sha256(canonical_json(report).encode("utf-8")).hexdigest()[:24]
+        if (report_id != row["report_id"] or report.get("candidate_model_id") != candidate_id or
+                report.get("champion_model_id") != champion_id or
+                report["decision"]["passed"] != bool(row["passed"]) or
+                report["decision"]["reasons"] != json.loads(row["reasons_json"]) or
+                document(store.evaluation_dir / "reports" / (report_id + ".json")) != report):
+            raise ValueError("committed native release report is inconsistent")
+        matches.append(({"report_id": report_id, "passed": bool(row["passed"])}, report))
+    if len(matches) > 1:
+        raise ValueError("multiple committed evaluations for the native release plan")
+    return matches[0] if matches else None
+
+
+def finish_release(store, candidate, recorded, historical_results):
+    """Complete idempotent matchup writes before committing the decision."""
+    candidate_id = candidate["model_id"]
+    for row in historical_results:
+        store.record_historical_matchup(
+            current_model_id=candidate_id,
+            opponent_model_id=row["opponent_model_id"],
+            current_win_rate=row["candidate_score_rate"],
+            previous_win_rate=row["baseline_score_rate"],
+            match_count=row["matches"],
+            tags=["authoritative_candidate_evaluation", "evaluation:" + recorded["report_id"]],
+        )
+    if recorded["passed"]:
+        model = store.promote(candidate_id, recorded["report_id"])
+    elif candidate["status"] == "candidate":
+        model = store.reject(candidate_id, recorded["report_id"])
+    else:
+        model = store.get_model(candidate_id)
+    return {"kind": "native_continual_release_complete", "model": model, "evaluation": recorded}
+
+
 def release(store, candidate_id, champion_source, historical_source, competency_source,
             promotion_config, binary, seed, workers, device):
     champion_id = store.current_compatible_champion_id()
@@ -215,6 +262,10 @@ def release(store, candidate_id, champion_source, historical_source, competency_
     output.mkdir(parents=True, exist_ok=True)
     with session_lock(output):
         immutable_json(output / "release-plan.json", plan)
+        recovered = recover_release_report(store, candidate_id, champion_id, batch_id)
+        if recovered is not None:
+            recorded, report = recovered
+            return finish_release(store, candidate, recorded, report["historical"])
         evidence = []
         candidate_latencies = []
 
@@ -290,6 +341,7 @@ def release(store, candidate_id, champion_source, historical_source, competency_
             "runtime_checks_passed": latency_passed,
             "evaluator": {
                 "kind": "native_balanced_physical_episode_evaluation",
+                "release_plan_sha256": batch_id,
                 "authoritative_match_runner": True,
                 "authoritative_telemetry_validated": True,
                 "artifact_integrity_verified": True,
@@ -311,26 +363,7 @@ def release(store, candidate_id, champion_source, historical_source, competency_
         # champion, historical and permanent competency gates. Its
         # promotion transaction rejects changed champions or league state.
         recorded = store.record_evaluation(report)
-        for row in historical_results:
-            store.record_historical_matchup(
-                current_model_id=candidate_id,
-                opponent_model_id=row["opponent_model_id"],
-                current_win_rate=row["candidate_score_rate"],
-                previous_win_rate=row["baseline_score_rate"],
-                match_count=row["matches"],
-                tags=["authoritative_candidate_evaluation",
-                      "evaluation:" + recorded["report_id"]],
-            )
-        if recorded["passed"]:
-            model = store.promote(candidate_id, recorded["report_id"])
-        elif candidate["status"] == "candidate":
-            model = store.reject(candidate_id, recorded["report_id"])
-        else:
-            model = store.get_model(candidate_id)
-        return {
-            "kind": "native_continual_release_complete",
-            "model": model, "evaluation": recorded,
-        }
+        return finish_release(store, candidate, recorded, historical_results)
 
 
 def publish_champion(store):
