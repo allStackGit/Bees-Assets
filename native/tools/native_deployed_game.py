@@ -190,7 +190,10 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
     policy challenge. Both use the same original physical Levels. The
     immutable per-deployment run survives later pointer changes.
     """
-    record, policy = resolve_deployment(deployment_root)
+    deployment_root = Path(deployment_root).resolve(strict=True)
+    pointer_path = deployment_root / "current-native-deployment.json"
+    pointer_bytes, pointer = document_snapshot(pointer_path)
+    record, policy = resolve_deployment(deployment_root, pointer)
     identity = record["identity"]
     run_path = run_path.resolve(strict=True)
     source_digest = file_sha256(run_path)
@@ -247,6 +250,8 @@ def bind_game(deployment_root, run_path, output, save_root=None, game_id=None):
     # One stable gallery registration follows the current deployment.
     # A running/archived battle retains the earlier immutable run/manifest.
     receipt_path = output / "current-champion-playable.json"
+    if document_snapshot(pointer_path)[0] != pointer_bytes:
+        raise ValueError("native deployment changed during gameplay publication")
     atomic_json(receipt_path, receipt)
     if save_root is not None:
         register_playable(save_root, game_id, "Continual Bees champion", receipt_path)
