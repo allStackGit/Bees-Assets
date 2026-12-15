@@ -26,6 +26,10 @@ from tempfile import TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import urlopen
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 from native_device_config import CUDA_DEVICE_CHOICES, TORCH_DEVICE_CHOICES
 from native_training_artifacts import (atomic_json, check_learner, file_sha256,
                                        native_input_dependencies,

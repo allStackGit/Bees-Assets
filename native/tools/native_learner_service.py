@@ -10,6 +10,10 @@ import socketserver
 import sys
 import traceback
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 from train_policy_capture import clear_resident_learner, main as train_capture
 from native_training_artifacts import atomic_json
 

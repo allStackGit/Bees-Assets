@@ -19,6 +19,10 @@ from pathlib import Path
 import sys
 import time
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 import numpy as np
 
 _TRAINING_DIRECTORY = str(Path(__file__).resolve().parents[2] / "Training")

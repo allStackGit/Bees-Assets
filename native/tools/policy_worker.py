@@ -19,6 +19,10 @@ import struct
 import sys
 from time import perf_counter_ns
 
+if __name__ == "__main__":
+    # A deployed policy worker must not add files to the verified release.
+    sys.dont_write_bytecode = True
+
 import numpy as np
 
 from native_device_config import TORCH_DEVICE_CHOICES

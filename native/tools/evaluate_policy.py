@@ -14,7 +14,12 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import uuid
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 from native_device_config import TORCH_DEVICE_CHOICES
 from native_windows_rollout_job import run_owned_native_process

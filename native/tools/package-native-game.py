@@ -17,9 +17,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
+
+if __name__ == "__main__":
+    # Verification must leave the immutable release inventory unchanged.
+    sys.dont_write_bytecode = True
 
 from native_release_stock import (
     STOCK_FREEPLAY_ROLES, stock_collision_matrix, stock_configuration,

@@ -25,6 +25,10 @@ import time
 import traceback
 import uuid
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 from native_mission_contract import (
     level_has_goal, verified_policy_observations, combined_policy_observations,
 )

@@ -20,6 +20,10 @@ import tempfile
 import time
 import uuid
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 from transfer_policy_inputs import import_inputs
 from native_bundle_receiver import download_input_archive, bundle_token
 from transfer_policy_bundle import checked_order

@@ -15,6 +15,10 @@ import tempfile
 import subprocess
 import sys
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 from native_training_artifacts import (
     check_learner, file_sha256, native_source_contract_sha256,
     normalized_python_source_sha256, sync_directory, publish_new_file,
