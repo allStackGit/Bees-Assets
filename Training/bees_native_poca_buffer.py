@@ -687,6 +687,37 @@ class NativePocaFieldView:
         )
         return self._field[source_index]
 
+    def copy_rows_to(self, destination):
+        """Copy a minibatch window directly into its owning dense buffer."""
+        import numpy as np
+
+        if (not isinstance(destination, np.ndarray) or destination.ndim == 0 or
+                destination.shape[0] != len(self)):
+            raise ValueError("native POCA row destination has the wrong length")
+        if not len(self):
+            return
+        field = self._field
+        view = getattr(field, "_numeric_array_view", None)
+        rows = field if isinstance(field, np.ndarray) else view() if callable(view) else None
+        if rows is not None and rows.dtype.kind in "biuf":
+            if rows.shape[1:] != destination.shape[1:]:
+                raise ValueError("native POCA dense field row shape changed")
+            if self._indices is None:
+                destination[:] = rows[self._start:self._stop]
+            elif rows.dtype == destination.dtype:
+                np.take(rows, self._indices, axis=0, out=destination)
+            else:
+                destination[:] = rows[self._indices]
+            return
+        if isinstance(field, NativePocaSegmentedField) and self._indices is None:
+            schema = field._numeric_segment_schema()
+            if schema is not None:
+                if schema[0] != destination.shape[1:]:
+                    raise ValueError("native POCA dense field row shape changed")
+                field._copy_numeric_range_to(destination, 0, self._start, len(self))
+                return
+        NativePocaDenseField._copy_dense_rows(self, destination)
+
     def __array__(self, dtype=None, copy=None):
         import numpy as np
 
