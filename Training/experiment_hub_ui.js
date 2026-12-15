@@ -7749,12 +7749,19 @@ document.addEventListener('DOMContentLoaded', () => {
     let savedLocalEvaluationSuites=new Map();
     let retiredLocalEvaluationSuites=new Set();
     let beesEvaluationWork=new Map(),beesEvaluationStatusReceived=false;
+    let beesEvaluationStatusFresh=false,beesEvaluationInventoryAvailable=false;
+    let beesEvaluationPage=0;
+    const BEES_EVALUATIONS_PER_PAGE=5;
     let beesEvaluationMessage='',beesEvaluationBusy=false;
     const beesEvaluationExpanded=new Set();
     document.addEventListener('hub-local-services-status',event=>{
-        beesEvaluationWork=new Map((event.detail?.evaluators?.bees_work||[])
-            .map(item=>[item.job_id,item]));
-        beesEvaluationStatusReceived=true;
+        const evaluationStatus=event.detail?.evaluators;
+        beesEvaluationStatusFresh=Array.isArray(evaluationStatus?.bees_work);
+        if(beesEvaluationStatusFresh) {
+            beesEvaluationWork=new Map(evaluationStatus.bees_work.map(item=>[item.job_id,item]));
+            beesEvaluationStatusReceived=true;
+            beesEvaluationInventoryAvailable=evaluationStatus.bees_inventory_available!==false;
+        }
         if(project==='bees_native'&&state)renderBeesEvaluationManagement();
         retiredLocalEvaluationSuites=new Set(event.detail?.evaluators?.retired_suite_ids||[]);
         const library=event.detail?.evaluators?.custom_library;
@@ -7770,6 +7777,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 }]));
         renderEvaluationSuiteChoices();
         if(tab==='compare')renderComparison();
+    });
+    document.addEventListener('hub-local-services-status-unavailable',()=>{
+        beesEvaluationStatusFresh=false;
+        if(project==='bees_native'&&state)renderBeesEvaluationManagement();
     });
     // The browser's datalist autocomplete is inconsistent across browsers.
     // Combine immutable locally saved suites with connected agent reports.
@@ -9140,11 +9151,48 @@ document.addEventListener('DOMContentLoaded', () => {
             ['offered','acknowledged'].includes(l.status));
         const jobs=state.jobs.filter(j=>j.project_id==='bees_native'&&
             (leases.some(l=>l.evaluator_job_id===j.id)||beesEvaluationWork.has(j.id)||
-             j.bees_evaluation_paused||j.bees_evaluation_work_pending||j.last_evaluation));
-        const rank=job=>leases.some(l=>l.evaluator_job_id===job.id)?0:
-            job.bees_evaluation_paused||job.bees_evaluation_work_pending||
-            beesEvaluationWork.get(job.id)?.checkpoint_work_pending?1:2;
-        jobs.sort((a,b)=>rank(a)-rank(b));
+             j.bees_evaluation_paused||j.bees_evaluation_work_pending||
+             j.bees_evaluation_history_pending||j.bees_evaluation_failure_pending||j.last_evaluation));
+        const rank=job=>{
+            if(leases.some(l=>l.evaluator_job_id===job.id))return 0;
+            const work=beesEvaluationWork.get(job.id);
+            const inv=beesEvaluationStatusFresh?work?.inventory:null;
+            if(job.bees_evaluation_work_pending||job.bees_evaluation_history_pending||
+                job.bees_evaluation_failure_pending||inv?.pending||inv?.queued_count||
+                work?.checkpoint_work_pending||work?.history_pending||work?.failure_pending)
+                return 1;
+            return ['running','start_requested','launch_requested','stop_requested','unverified'].includes(job.status)?2:3;
+        };
+        jobs.sort((a,b)=>rank(a)-rank(b)||
+            String(b.created_at||'').localeCompare(String(a.created_at||''))||
+            a.id.localeCompare(b.id));
+        const pages=Math.max(1,Math.ceil(jobs.length/BEES_EVALUATIONS_PER_PAGE));
+        beesEvaluationPage=Math.min(beesEvaluationPage,pages-1);
+        const offset=beesEvaluationPage*BEES_EVALUATIONS_PER_PAGE;
+        if(jobs.length) {
+            const pager=document.createElement('div');
+            pager.className='hub-controls';
+            const previous=button('Previous',()=>{
+                beesEvaluationPage--;renderBeesEvaluationManagement();
+            });
+            previous.disabled=beesEvaluationPage===0;
+            const next=button('Next',()=>{
+                beesEvaluationPage++;renderBeesEvaluationManagement();
+            });
+            next.disabled=beesEvaluationPage===pages-1;
+            pager.append(previous,document.createTextNode(
+                ' Runs '+(offset+1)+'–'+Math.min(offset+BEES_EVALUATIONS_PER_PAGE,jobs.length)+
+                ' of '+jobs.length+' · active work first, newest runs first '),next);
+            mount.append(pager);
+        }
+        if(!beesEvaluationStatusFresh||!beesEvaluationInventoryAvailable) {
+            const warning=document.createElement('p');
+            warning.className='muted';
+            warning.textContent=!beesEvaluationStatusFresh
+                ?(beesEvaluationStatusReceived?'Live evaluation status unavailable; showing last received verified history.':'Waiting for live evaluation status.')
+                :'Local evaluator identity temporarily unverified; verified history remains available.';
+            mount.append(warning);
+        }
         const evaluationDetails=(key,label,content)=>{
             const details=document.createElement('details');
             details.open=beesEvaluationExpanded.has(key);
@@ -9163,14 +9211,14 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         if(!jobs.length) {
             const line=document.createElement('p');
-            line.textContent=beesEvaluationStatusReceived?'No active, queued or reported completed Bees evaluations.':
-                'Waiting for local evaluator status.';
+            line.textContent=beesEvaluationStatusFresh?'No reported Bees evaluation runs.':
+                'Evaluation run inventory unavailable.';
             mount.append(line);
         }
-        for(const job of jobs) {
+        for(const job of jobs.slice(offset,offset+BEES_EVALUATIONS_PER_PAGE)) {
             const lease=leases.find(l=>l.evaluator_job_id===job.id);
             const work=beesEvaluationWork.get(job.id);
-            const inv=work?.inventory;
+            const inv=beesEvaluationStatusFresh?work?.inventory:null;
             const activeInventory=lease&&inv?.lease_id===lease.id?inv:null;
             const row=document.createElement('div');
             row.className='hub-standalone';
@@ -9182,6 +9230,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const pending=inv?.pending;
             const queued=inv?.queued_count;
             const hasWork=Boolean(pending||queued||job.bees_evaluation_work_pending||
+                job.bees_evaluation_history_pending||job.bees_evaluation_failure_pending||
                 work?.checkpoint_work_pending||work?.history_pending||work?.failure_pending);
             if(lease) {
                 const progress=activeInventory?.progress;
@@ -9192,9 +9241,15 @@ document.addEventListener('DOMContentLoaded', () => {
                     lease.resources.cpus+' CPUs · '+lease.resources.ram_mb.toLocaleString()+' MiB · '+
                     lease.evaluator_workers+' workers · elapsed '+duration(
                         activeInventory?.container_state==='running'?activeInventory.started_at:lease.created_at);
-            }else status.textContent=(paused||controls.paused&&hasWork?'Scheduling paused':
-                hasWork?'Evaluation work pending':'No active evaluation')+
-                (pending?' · interrupted/pending checkpoint '+pending.step.toLocaleString():'');
+            }else {
+                const unknown=!beesEvaluationStatusFresh||!beesEvaluationInventoryAvailable||
+                    (inv?.issue&&!Number.isSafeInteger(queued));
+                status.textContent=(paused?'Run scheduling paused':
+                    unknown?'Live evaluator status unavailable':
+                    controls.paused&&hasWork?'Independent scheduling paused':
+                    hasWork?'Evaluation work pending':'No active evaluation')+
+                    (pending?' · pending checkpoint '+pending.step.toLocaleString():'');
+            }
             row.append(status);
             if(inv&&Number.isSafeInteger(queued)) {
                 const line=document.createElement('p');

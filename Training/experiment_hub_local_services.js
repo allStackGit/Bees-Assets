@@ -275,26 +275,30 @@ async function status(hub) {
         issue:machine.evaluator_service_issue||null,
         services:(machine.evaluator_services||[]).map(entry=>({...entry})),
     }));
+    // Archived receipts belong to the coordinator, not to the live local
+    // agent. A failed enrollment probe must not erase the evaluation library.
     const beesJobs=snapshot.jobs.filter(job=>job.project_id==='bees_native'&&
-        job.assigned_machine_id===localId&&activeEvaluation(job)&&job.dispatch_id);
+        job.assigned_machine_id&&activeEvaluation(job)&&job.dispatch_id);
+    const localBeesJobs=beesJobs.filter(job=>job.assigned_machine_id===localId);
     const beesAvailable=Boolean(localId&&snapshot.machines.some(machine=>
         machine.id===localId&&machine.installed_projects?.includes('bees_native')));
     const eligibleBeesJobs=new Set();
     if(beesAvailable) {
-        const suites=new Set(beesJobs.flatMap(job=>
+        const suites=new Set(localBeesJobs.flatMap(job=>
             evaluationRules(activeEvaluation(job)).map(rule=>rule.suite_id)));
         for(const suite of suites)
             for(const target of hub.evaluationTargets('bees_native',localId,suite))
                 eligibleBeesJobs.add(target.job_id);
     }
     const beesLeases=snapshot.reservations.filter(lease=>lease.evaluator_owner==='bees-local'&&
-        lease.machine_id===localId&&['offered','acknowledged'].includes(lease.status));
-    const workJobs=beesJobs.filter(job=>eligibleBeesJobs.has(job.id)||
+        ['offered','acknowledged'].includes(lease.status));
+    const localBeesLeases=beesLeases.filter(lease=>lease.machine_id===localId);
+    const workJobs=localBeesJobs.filter(job=>eligibleBeesJobs.has(job.id)||
         job.bees_evaluation_work_pending||
         job.bees_evaluation_history_pending||job.bees_evaluation_failure_pending||
         job.bees_evaluation_paused||BUSY.has(job.status)||
         beesLeases.some(lease=>lease.evaluator_job_id===job.id));
-    const inventory=await beesEvaluators.inventory(localId,workJobs,beesLeases);
+    const inventory=await beesEvaluators.inventory(localId,workJobs,localBeesLeases);
     const workIds=new Set(workJobs.map(job=>job.id));
     const beesWork=beesJobs.map(job=>{
         const lease=beesLeases.find(item=>item.evaluator_job_id===job.id);
@@ -316,10 +320,14 @@ async function status(hub) {
         const cancelled=snapshot.reservations.findLast(l=>l.evaluator_owner==='bees-local'&&
             l.evaluator_job_id===job.id&&l.evaluator_dispatch_id===job.dispatch_id&&
             l.evaluator_cancel_requested_at&&l.status==='released');
-        if(!workIds.has(job.id)&&!job.last_evaluation&&!history?.recent.length&&!cancelled&&!archiveIssue)
+        if(!workIds.has(job.id)&&!lease&&!job.bees_evaluation_paused&&
+            !job.bees_evaluation_work_pending&&!job.bees_evaluation_history_pending&&
+            !job.bees_evaluation_failure_pending&&!BUSY.has(job.status)&&
+            !job.last_evaluation&&!history?.recent.length&&!cancelled&&!archiveIssue)
             return null;
         return {job_id:job.id,name:job.run_name||job.configuration_name||job.id,
             machine_id:job.assigned_machine_id,status:job.status,eligible:eligibleBeesJobs.has(job.id),
+            local_owner:localId?job.assigned_machine_id===localId:null,
             paused:job.bees_evaluation_paused===true,
             checkpoint_work_pending:job.bees_evaluation_work_pending===true,
             history_pending:job.bees_evaluation_history_pending===true,
@@ -348,7 +356,7 @@ async function status(hub) {
         agent_active_jobs:agentActivity.count,
         agent_restart_scope:agentActivity.scope,
         evaluators:{available:tinybrains.available||courier.available||beesAvailable,
-            bees_available:beesAvailable,bees_work:beesWork,
+            bees_available:beesAvailable,bees_inventory_available:Boolean(localId),bees_work:beesWork,
             bees_control:snapshot.bees_evaluation_control||{},
             tinybrains_available:tinybrains.available,
             tinybrains_reason:tinybrains.reason||null,

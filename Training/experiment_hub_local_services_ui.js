@@ -238,12 +238,18 @@
             const heading=document.createElement('strong');
             heading.textContent='Independent Bees evaluations';
             evaluatorRows.append(heading);
-            const work=info?.bees_work||[];
+            // The library owns historical listings; this panel only shows
+            // current local evaluator work and scheduler diagnostics.
+            const work=(info?.bees_work||[]).filter(job=>job.local_owner!==false&&
+                job.local_owner!==null&&(job.lease_id||job.checkpoint_work_pending||
+                job.history_pending||job.failure_pending||job.inventory?.pending||
+                job.inventory?.queued_count));
             for(const job of work) {
                 const line=document.createElement('p');
                 const status=job.lease_id
                     ?'Evaluator capacity reserved · '+job.workers+' workers · '+job.cpus+' CPUs'
-                    :job.checkpoint_work_pending?'Checkpoint evaluation queued'
+                    :job.inventory?.pending?'Checkpoint pending'
+                    :job.checkpoint_work_pending||job.inventory?.queued_count?'Checkpoint evaluation queued'
                     :job.history_pending||job.failure_pending?'Awaiting receipt archive'
                     :['running','start_requested','launch_requested'].includes(job.status)
                         ?'Waiting for checkpoints':'Awaiting evaluator status';
@@ -634,7 +640,9 @@
                 (unavailable.length?' Evaluator readiness — '+unavailable.join('; ')+'.':'');
         }catch(error){
             if(sequence<statusAppliedSequence)return;
+            statusAppliedSequence=sequence;
             state=null;
+            document.dispatchEvent(new CustomEvent('hub-local-services-status-unavailable'));
             if(evaluatorSetup)evaluatorSetup.disabled=true;
             if(courierSetup)courierSetup.disabled=true;
             coordinator.disabled=true;
