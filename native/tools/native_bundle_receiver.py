@@ -134,7 +134,8 @@ def upload_bundle_archive(path, collector_id, base_url, token=None, archive_sha2
             except (ValueError, UnicodeDecodeError) as exc:
                 raise ValueError("invalid collector acknowledgement response") from exc
             if answer.status != 200:
-                raise ValueError(f"collector acknowledgement rejected: HTTP {answer.status}: {payload.get('error')}")
+                error = payload.get("error") if isinstance(payload, dict) else None
+                raise ValueError(f"collector acknowledgement rejected: HTTP {answer.status}: {error}")
             if (not isinstance(payload, dict) or
                     payload.get("collector_id") != collector_id or
                     payload.get("archive_sha256") != sha256 or
@@ -216,13 +217,15 @@ def upload_bundle_archive(path, collector_id, base_url, token=None, archive_sha2
                         break
                     connection.send(chunk)
             response = connection.getresponse()
+            # The bounded receiver can reject a connection before entering
+            # its HTTP handler, so a 503 may have an empty body.
+            if response.status == 503:
+                raise ConnectionError("native bundle receiver is at its connection limit")
             body = response.read(64 * 1024)
             try:
                 payload = json.loads(body)
             except (ValueError, UnicodeDecodeError):
                 raise ValueError(f"invalid collector receiver response: HTTP {response.status}")
-            if response.status == 503:
-                raise ConnectionError("native bundle receiver is at its connection limit")
             if (response.status == 422 and offset > 0 and
                     isinstance(payload, dict) and
                     payload.get("error") == "collector archive checksum mismatch"):
@@ -236,7 +239,8 @@ def upload_bundle_archive(path, collector_id, base_url, token=None, archive_sha2
                 # Query its receipt rather than accepting a duplicate POST.
                 raise ConnectionError("collector bundle import is still in flight")
             if response.status != 200:
-                raise ValueError(f"collector upload rejected: HTTP {response.status}: {payload.get('error')}")
+                error = payload.get("error") if isinstance(payload, dict) else None
+                raise ValueError(f"collector upload rejected: HTTP {response.status}: {error}")
             if (not isinstance(payload, dict) or
                     payload.get("collector_id") != collector_id or
                     payload.get("archive_sha256") != sha256 or
