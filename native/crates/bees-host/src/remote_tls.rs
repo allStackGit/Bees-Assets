@@ -103,6 +103,9 @@ pub fn client_tls_from_environment() -> io::Result<Arc<ClientConfig>> {
 pub struct RemoteSocket {
     tcp: TcpStream,
     tls: Option<Connection>,
+    // A TLS write may accept plaintext before the socket reports a fatal
+    // error. Preserve that error for the next I/O operation and final drain.
+    write_error: Option<(ErrorKind, String)>,
 }
 
 impl RemoteSocket {
@@ -111,16 +114,17 @@ impl RemoteSocket {
     /// A terminal result is not fully delivered just because its JSON
     /// bytes entered the TLS writer. Drain the resulting ciphertext first.
     pub fn has_pending_output(&self) -> bool {
-        self.tls.as_ref().is_some_and(|connection| connection.wants_write())
+        self.write_error.is_some() ||
+            self.tls.as_ref().is_some_and(|connection| connection.wants_write())
     }
 
     pub fn plain(tcp: TcpStream) -> Self {
-        Self { tcp, tls: None }
+        Self { tcp, tls: None, write_error: None }
     }
 
     pub fn server(tcp: TcpStream, config: Arc<ServerConfig>) -> io::Result<Self> {
         let connection = ServerConnection::new(config).map_err(invalid)?;
-        Ok(Self { tcp, tls: Some(Connection::Server(connection)) })
+        Ok(Self { tcp, tls: Some(Connection::Server(connection)), write_error: None })
     }
 
     #[cfg(feature = "client")]
@@ -129,7 +133,7 @@ impl RemoteSocket {
     {
         let name = ServerName::try_from(hostname.to_owned()).map_err(invalid)?;
         let connection = ClientConnection::new(config, name).map_err(invalid)?;
-        Ok(Self { tcp, tls: Some(Connection::Client(connection)) })
+        Ok(Self { tcp, tls: Some(Connection::Client(connection)), write_error: None })
     }
 
     pub fn shutdown(&self, direction: Shutdown) -> io::Result<()> {
@@ -138,6 +142,13 @@ impl RemoteSocket {
 
     pub fn set_nonblocking(&self, on: bool) -> io::Result<()> {
         self.tcp.set_nonblocking(on)
+    }
+
+    fn check_write_error(&self) -> io::Result<()> {
+        match &self.write_error {
+            Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Rendered clients complete their initial handshake off the UI thread
@@ -170,6 +181,7 @@ impl RemoteSocket {
 
 impl Read for RemoteSocket {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.check_write_error()?;
         let Some(tls) = self.tls.as_mut() else { return self.tcp.read(out) };
         // Handshake writes and ACK frames must progress even if the World
         // is paused. The bounded fixed-tick poll already imposes admission
@@ -199,6 +211,7 @@ impl Read for RemoteSocket {
 
 impl Write for RemoteSocket {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.check_write_error()?;
         let Some(tls) = self.tls.as_mut() else { return self.tcp.write(data) };
         Self::flush_ciphertext(&mut self.tcp, tls)?;
         if tls.is_handshaking() || tls.wants_write() {
@@ -210,12 +223,15 @@ impl Write for RemoteSocket {
         // cause the authoritative caller to resend already queued bytes.
         let consumed = tls.writer().write(data)?;
         if consumed > 0 {
-            let _ = Self::flush_ciphertext(&mut self.tcp, tls);
+            if let Err(error) = Self::flush_ciphertext(&mut self.tcp, tls) {
+                self.write_error = Some((error.kind(), error.to_string()));
+            }
         }
         Ok(consumed)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.check_write_error()?;
         let Some(tls) = self.tls.as_mut() else { return self.tcp.flush() };
         Self::flush_ciphertext(&mut self.tcp, tls)
     }
