@@ -516,6 +516,7 @@ class NativePocaRound:
         from bees_native_poca_optimizer import (
             native_poca_lambda_return_inplace,
             validate_native_poca_reward_signals,
+            validate_native_poca_trajectory_estimates,
         )
 
         from bees_native_poca_buffer import (
@@ -526,6 +527,13 @@ class NativePocaRound:
         agent_id = trajectory.agent_id
         reward_signals = self.reward_signals
         validate_native_poca_reward_signals(reward_signals)
+        validate_native_poca_trajectory_estimates(
+            reward_signals,
+            trajectory_buffer.num_experiences,
+            value_estimates,
+            baseline_estimates,
+            value_next,
+        )
         for name, values in value_estimates.items():
             trajectory_buffer[(RewardPrefix.VALUE_ESTIMATES, name)].extend(values)
             trajectory_buffer[(RewardPrefix.BASELINES, name)].extend(

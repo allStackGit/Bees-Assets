@@ -524,6 +524,29 @@ def validate_native_poca_reward_signals(reward_signals):
         )
 
 
+def validate_native_poca_trajectory_estimates(
+    reward_signals, trajectory_length,
+    value_estimates, baseline_estimates, value_next,
+):
+    """Reject incomplete critic output before trajectory fields are mutated."""
+    expected = set(reward_signals)
+    for label, estimates in (
+        ("values", value_estimates),
+        ("baselines", baseline_estimates),
+        ("bootstrap values", value_next),
+    ):
+        if set(estimates) != expected:
+            raise ValueError(
+                f"native POCA {label} do not match configured reward signals"
+            )
+    for name in expected:
+        if (len(value_estimates[name]) != trajectory_length or
+                len(baseline_estimates[name]) != trajectory_length):
+            raise ValueError(
+                f"native POCA critic rows do not match trajectory length for {name!r}"
+            )
+
+
 def native_poca_lambda_return(rewards, value_estimates, gamma, lambd, value_next):
     """Apply the preserved POCA lambda-return recurrence to one signal."""
     import numpy as np
@@ -575,6 +598,13 @@ def native_poca_complete_trajectory(
     if reward_signals is None:
         reward_signals = trainer.optimizer.reward_signals
     validate_native_poca_reward_signals(reward_signals)
+    validate_native_poca_trajectory_estimates(
+        reward_signals,
+        buffer.num_experiences,
+        value_estimates,
+        baseline_estimates,
+        value_next,
+    )
     lambd = getattr(trainer, "lambd", None)
     if lambd is None:
         lambd = trainer.hyperparameters.lambd
