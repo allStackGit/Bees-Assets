@@ -3356,14 +3356,18 @@ def main(argv=None):
         ]:
             if hashlib.sha256(read_learner_document(path)).hexdigest() != expected:
                 raise ValueError(f"native learner document changed during the round: {path}")
-        with (ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify")
-              if learner_workers == 1 else nullcontext(None)) as verifier:
-            for receipt, digest in bundles:
-                for _ in bundle_captures(
-                    receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
-                    verifier=verifier,
-                ):
-                    pass
+        # torchrun ranks on one node share the same bundle paths. Every rank
+        # has already verified the bytes it consumed and agreed on their
+        # identities. Recheck the current files once per node, then propagate
+        # any failure through the stage collective before publication.
+        if local_rank == 0:
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-capture-verify") as verifier:
+                for receipt, digest in bundles:
+                    for _ in bundle_captures(
+                        receipt, primary_manifest_sha, input_sha, args.learner_slot, digest,
+                        verifier=verifier,
+                    ):
+                        pass
         if learner_runtime_sha256() != learner_source_sha:
             raise ValueError("native learner implementation changed during the update")
     modules = trainer.checkpoint_modules()
