@@ -9,19 +9,27 @@ use std::rc::Rc;
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 
 use super::multiplayer_menu::TypedText;
-use super::{BattleMenuRow, select_library_list, text};
+use super::{BattleMenuRow, select_library_list, show_library_notice, text};
+
+fn folder_children(folder: &Path) -> io::Result<Vec<(std::ffi::OsString, PathBuf)>> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| name.starts_with(".pending-")) { continue; }
+        if entry.file_type()?.is_dir() {
+            children.push((name, entry.path()));
+        }
+    }
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(children)
+}
 
 pub fn choose_unity_save_folder(initial: &Path) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     let mut folder = initial.canonicalize()?;
+    let mut children = folder_children(&folder)?;
     let mut selected = 0;
     loop {
-        let mut children = fs::read_dir(&folder)?.filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|name| name.starts_with(".pending-")) { return None; }
-            entry.file_type().ok()?.is_dir().then(|| (name, entry.path()))
-        }).collect::<Vec<_>>();
-        children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let title = format!("Unity save folder | {}", folder.display());
         let child_names = children.iter().map(|(name, _)| name.to_string_lossy())
             .collect::<Vec<_>>();
@@ -43,8 +51,16 @@ pub fn choose_unity_save_folder(initial: &Path) -> Result<Option<PathBuf>, Box<d
             Some(index) => Some(children[index - 3].1.clone()),
         };
         if let Some(next) = next {
-            folder = next;
-            selected = 0;
+            match folder_children(&next) {
+                Ok(next_children) => {
+                    folder = next;
+                    children = next_children;
+                    selected = 0;
+                }
+                Err(error) => show_library_notice("Folder Could Not Be Opened", &[
+                    next.display().to_string(), error.to_string(),
+                ])?,
+            }
         }
     }
 }
