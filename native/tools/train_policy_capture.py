@@ -2879,106 +2879,120 @@ def main(argv=None):
         # and the full group can be restarted as a fresh attempt.
         torch.distributed.barrier()
     next_checkpoint = args.output / "checkpoint.pt"
-    next_sha = publish_immutable_optimizer_artifact(
-        next_checkpoint,
-        lambda stream: torch.save(
-            native_checkpoint_state(modules, native_settings.network_settings.deterministic),
-            stream,
-        ),
-        binary=True,
-    )
+    # No learner state changes after the update boundary. Serialize it while
+    # independent frozen artifacts are verified and published. The executor
+    # joins even if snapshot preparation fails.
+    def publish_checkpoint():
+        started = time.perf_counter()
+        digest = publish_immutable_optimizer_artifact(
+            next_checkpoint,
+            lambda stream: torch.save(
+                native_checkpoint_state(modules, native_settings.network_settings.deterministic),
+                stream,
+            ),
+            binary=True,
+        )
+        return digest, time.perf_counter() - started
 
-    # Default to pinned frozen opponents. An explicitly scheduled self-play
-    # round can replace ONE chosen opponent with the just-completed learner
-    # checkpoint. Both slots then share immutable weights until the next
-    # scheduled promotion. The next native rollout uses the same model worker
-    # and source physics; no alternate self-play actor is introduced.
-    manifest = primary_manifest
-    if args.learner_slot is None:
-        learner_slots = {
-            entry["slot"] for entry in manifest["models"]
-            if entry["backend"] == "mlagents" and entry["sha256"] == input_sha
-        }
-    else:
-        learner_slots = {args.learner_slot}
-    # A published checkpoint lineage must be transferable to a different
-    # machine (and still runnable after old attempt directories are moved).
-    # Source opponent paths can point into older rounds or even other Windows
-    # volumes; snapshot the verified frozen bytes beside this manifest.
-    # Content-addressed hard links avoid both duplicate disk storage and
-    # expensive reads on the common same-filesystem path. A cross-volume
-    # copy is measured and verified, never silently substituted.
-    frozen_artifacts = {}
-    verified_frozen_sources = set()
-    frozen_snapshot_copies = 0
-    frozen_snapshot_copy_bytes = 0
-    frozen_snapshot_started = time.perf_counter()
-    snapshots = []
-    additional_sources = []
-    # After a historical interval, restore the actual learner actor
-    # contract instead of putting a Torch checkpoint in an ONNX slot.
-    refresh_policy = next((
-        dict(entry) for entry in manifest["models"] if entry["slot"] in learner_slots
-    ), None)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-checkpoint") as checkpoint_pool:
+        checkpoint_future = checkpoint_pool.submit(publish_checkpoint)
+
+        # Default to pinned frozen opponents. An explicitly scheduled self-play
+        # round can replace ONE chosen opponent with the just-completed learner
+        # checkpoint. Both slots then share immutable weights until the next
+        # scheduled promotion. The next native rollout uses the same model worker
+        # and source physics; no alternate self-play actor is introduced.
+        manifest = primary_manifest
+        if args.learner_slot is None:
+            learner_slots = {
+                entry["slot"] for entry in manifest["models"]
+                if entry["backend"] == "mlagents" and entry["sha256"] == input_sha
+            }
+        else:
+            learner_slots = {args.learner_slot}
+        # A published checkpoint lineage must be transferable to a different
+        # machine (and still runnable after old attempt directories are moved).
+        # Source opponent paths can point into older rounds or even other Windows
+        # volumes; snapshot the verified frozen bytes beside this manifest.
+        # Content-addressed hard links avoid both duplicate disk storage and
+        # expensive reads on the common same-filesystem path. A cross-volume
+        # copy is measured and verified, never silently substituted.
+        frozen_artifacts = {}
+        verified_frozen_sources = set()
+        frozen_snapshot_copies = 0
+        frozen_snapshot_copy_bytes = 0
+        frozen_snapshot_started = time.perf_counter()
+        snapshots = []
+        additional_sources = []
+        # After a historical interval, restore the actual learner actor
+        # contract instead of putting a Torch checkpoint in an ONNX slot.
+        refresh_policy = next((
+            dict(entry) for entry in manifest["models"] if entry["slot"] in learner_slots
+        ), None)
+        for entry in manifest["models"]:
+            if entry["slot"] == args.refresh_opponent_slot and entry["backend"] != "mlagents":
+                slot = entry["slot"]
+                entry.clear()
+                entry.update(refresh_policy, slot=slot)
+            if (entry["slot"] in learner_slots or
+                    entry["slot"] == args.refresh_opponent_slot):
+                # The checkpoint is being written concurrently. Fill in its
+                # digest after publication completes.
+                continue
+            expected = entry["sha256"]
+            if (not isinstance(expected, str) or len(expected) != 64 or
+                    any(char not in "0123456789abcdef" for char in expected)):
+                raise ValueError("frozen opponent has an invalid checkpoint digest")
+            old_artifact = (args.manifest.parent / entry["path"]).resolve(strict=True)
+            if not old_artifact.is_file():
+                raise ValueError(f"opponent artifact changed: slot {entry['slot']}")
+            source_identity = (old_artifact, expected)
+            if expected not in frozen_artifacts:
+                directory = args.output / "opponents"
+                directory.mkdir(exist_ok=True)
+                destination = directory / (expected + ".model")
+                if destination.exists():
+                    raise ValueError("frozen opponent output was already published")
+                frozen_artifacts[expected] = destination
+                snapshots.append((old_artifact, destination, expected, entry["slot"]))
+                verified_frozen_sources.add(source_identity)
+            elif source_identity not in verified_frozen_sources:
+                # Distinct files claiming the same digest each require verification.
+                additional_sources.append((old_artifact, expected, entry["slot"]))
+                verified_frozen_sources.add(source_identity)
+            entry["path"] = "opponents/" + expected + ".model"
+
+        # Independent snapshots can be copied and hashed concurrently. Bound
+        # workers so large models do not multiply the staging memory without limit.
+        if snapshots or additional_sources:
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-frozen-model") as pool:
+                pending = [
+                    (destination, slot, pool.submit(publish_verified_snapshot, source, destination, digest))
+                    for source, destination, digest, slot in snapshots
+                ]
+                checks = [
+                    (digest, slot, pool.submit(file_sha256, source))
+                    for source, digest, slot in additional_sources
+                ]
+                for destination, slot, future in pending:
+                    try:
+                        copied = future.result()
+                    except ValueError as error:
+                        raise ValueError(
+                            f"frozen opponent bytes changed during publication: {slot}"
+                        ) from error
+                    if copied:
+                        frozen_snapshot_copies += 1
+                        frozen_snapshot_copy_bytes += destination.stat().st_size
+                for digest, slot, future in checks:
+                    if future.result() != digest:
+                        raise ValueError(f"opponent artifact changed: slot {slot}")
+        frozen_snapshot_wall_seconds = time.perf_counter() - frozen_snapshot_started
+        next_sha, checkpoint_wall_seconds = checkpoint_future.result()
     for entry in manifest["models"]:
-        if entry["slot"] == args.refresh_opponent_slot and entry["backend"] != "mlagents":
-            slot = entry["slot"]
-            entry.clear()
-            entry.update(refresh_policy, slot=slot)
-        if (entry["slot"] in learner_slots or
-                entry["slot"] == args.refresh_opponent_slot):
+        if entry["slot"] in learner_slots or entry["slot"] == args.refresh_opponent_slot:
             entry["path"] = next_checkpoint.name
             entry["sha256"] = next_sha
-            continue
-        expected = entry["sha256"]
-        if (not isinstance(expected, str) or len(expected) != 64 or
-                any(char not in "0123456789abcdef" for char in expected)):
-            raise ValueError("frozen opponent has an invalid checkpoint digest")
-        old_artifact = (args.manifest.parent / entry["path"]).resolve(strict=True)
-        if not old_artifact.is_file():
-            raise ValueError(f"opponent artifact changed: slot {entry['slot']}")
-        source_identity = (old_artifact, expected)
-        if expected not in frozen_artifacts:
-            directory = args.output / "opponents"
-            directory.mkdir(exist_ok=True)
-            destination = directory / (expected + ".model")
-            if destination.exists():
-                raise ValueError("frozen opponent output was already published")
-            frozen_artifacts[expected] = destination
-            snapshots.append((old_artifact, destination, expected, entry["slot"]))
-            verified_frozen_sources.add(source_identity)
-        elif source_identity not in verified_frozen_sources:
-            # Distinct files claiming the same digest each require verification.
-            additional_sources.append((old_artifact, expected, entry["slot"]))
-            verified_frozen_sources.add(source_identity)
-        entry["path"] = "opponents/" + expected + ".model"
-
-    # Independent snapshots can be copied and hashed concurrently. Bound
-    # workers so large models do not multiply the staging memory without limit.
-    if snapshots or additional_sources:
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-frozen-model") as pool:
-            pending = [
-                (destination, slot, pool.submit(publish_verified_snapshot, source, destination, digest))
-                for source, destination, digest, slot in snapshots
-            ]
-            checks = [
-                (digest, slot, pool.submit(file_sha256, source))
-                for source, digest, slot in additional_sources
-            ]
-            for destination, slot, future in pending:
-                try:
-                    copied = future.result()
-                except ValueError as error:
-                    raise ValueError(
-                        f"frozen opponent bytes changed during publication: {slot}"
-                    ) from error
-                if copied:
-                    frozen_snapshot_copies += 1
-                    frozen_snapshot_copy_bytes += destination.stat().st_size
-            for digest, slot, future in checks:
-                if future.result() != digest:
-                    raise ValueError(f"opponent artifact changed: slot {slot}")
-    frozen_snapshot_wall_seconds = time.perf_counter() - frozen_snapshot_started
     next_manifest = args.output / "manifest.json"
     def write_manifest(stream):
         json.dump(manifest, stream, indent=2)
@@ -3001,6 +3015,7 @@ def main(argv=None):
         "next_manifest": str(next_manifest.resolve()),
         "next_manifest_sha256": file_sha256(next_manifest),
         "resident_learner_reused": bool(reuse_resident),
+        "optimizer_checkpoint_wall_seconds": checkpoint_wall_seconds,
         "frozen_opponent_snapshots": len(frozen_artifacts),
         "frozen_opponent_snapshot_fallback_copies": frozen_snapshot_copies,
         "frozen_opponent_snapshot_copy_bytes": frozen_snapshot_copy_bytes,
