@@ -17311,7 +17311,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 _POCA_UPDATE_CACHE_STATE.dual_executor = None
             lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
             if lease is not None:
-                lease.close()
+                lease.finish()
                 _POCA_UPDATE_CACHE_STATE.dual_lease = None
             if cpu_preparer is not None:
                 cpu_preparer.close()
@@ -18386,7 +18386,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                 lease = getattr(_POCA_UPDATE_CACHE_STATE,"dual_lease",None)
                 if lease is not None:
-                    lease.close()
+                    lease.finish()
                 _POCA_UPDATE_CACHE_STATE.minibatch = None
                 return _masked_poca_update_impl(self,batch,num_sequences)
             try:
@@ -18432,7 +18432,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 torch.cuda.empty_cache()
                 lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
                 if lease is not None:
-                    lease.close()
+                    lease.finish()
                 if cached.get("fixed_rows") is not None:
                     _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                     _POCA_UPDATE_CACHE_STATE.minibatch = None
@@ -18783,9 +18783,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         _poca_drop_secondary_residency(cache)
                         _POCA_UPDATE_CACHE_STATE.indices = original_indices
                         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
-        # A primary-only minibatch cannot use a retained second-device lease.
+        # A primary-only minibatch releases GPU 1. Preserve the pending
+        # handoff only when this was an eligible but refused GPU 1 attempt.
         if lease is not None:
-            lease.close()
+            if eligible:
+                lease.close()
+            else:
+                lease.finish()
         plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
         if plan_prefetcher is not None and cache is not None and indices is not None:
             _POCA_UPDATE_CACHE_STATE.indices = indices
