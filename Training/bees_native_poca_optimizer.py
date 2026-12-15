@@ -483,18 +483,20 @@ def native_poca_average_gradients(poca_optimizer):
             packed = torch.empty(
                 gradient_size + len(entries), device=device, dtype=entries[0].dtype,
             )
-            # Missing gradients need zeros. One reusable row is sufficient
-            # because concatenation only reads it.
-            zeros = torch.zeros(
-                max(parameter.numel() for parameter in entries),
-                device=device, dtype=entries[0].dtype,
-            )
+            # Reuse shaped views of the collective buffer for direct gradient
+            # copies. No concatenation temporaries or separate zero buffer.
+            views = []
+            offset = 0
+            for parameter in entries:
+                count = parameter.numel()
+                views.append(packed[offset:offset + count].view_as(parameter))
+                offset += count
             reduced = (torch.empty_like(packed, device=collective_device)
                        if collective_device != device else packed)
-            packing.append((entries, gradient_size, packed, zeros, reduced))
+            packing.append((entries, gradient_size, packed, views, reduced))
         cache = (signature, packing)
         poca_optimizer._bees_gradient_packing = cache
-    for entries, gradient_size, packed, zeros, reduced in cache[1]:
+    for entries, gradient_size, packed, views, reduced in cache[1]:
         # Pack presence alongside gradients so each dtype needs only one
         # collective. Globally unused parameters must keep grad=None: Adam
         # treats that differently from a zero gradient.
@@ -506,14 +508,17 @@ def native_poca_average_gradients(poca_optimizer):
             packed[gradient_size:].fill_(1)
         else:
             _write_native_poca_gradient_presence(packed[gradient_size:], local_presence)
-        torch.cat([
-            (
-                parameter.grad.detach()
-                if parameter.grad is not None
-                else zeros[:parameter.numel()].view_as(parameter)
-            ).reshape(-1)
-            for parameter in entries
-        ], out=packed[:gradient_size])
+        destinations, gradients, missing = [], [], []
+        for parameter, view in zip(entries, views):
+            if parameter.grad is None:
+                missing.append(view)
+            else:
+                destinations.append(view)
+                gradients.append(parameter.grad.detach())
+        if destinations:
+            torch._foreach_copy_(destinations, gradients)
+        if missing:
+            torch._foreach_zero_(missing)
         if reduced is not packed:
             reduced.copy_(packed)
         distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
