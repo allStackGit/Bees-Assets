@@ -79,7 +79,10 @@ def read_bounded_snapshot(path: Path, max_bytes: int):
         if (not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(original, metadata) or
                 not 0 < metadata.st_size <= max_bytes):
             raise ValueError(f"document is not a bounded regular file: {path}")
-        raw = stream.read(max_bytes + 1)
+        # The opened file has already been checked against the limit. Read
+        # only its observed size plus one byte to detect growth without
+        # allocating the entire limit for every small configuration file.
+        raw = stream.read(metadata.st_size + 1)
         final = os.fstat(stream.fileno())
         if (len(raw) != metadata.st_size or final.st_size != metadata.st_size or
                 final.st_mtime_ns != metadata.st_mtime_ns or
