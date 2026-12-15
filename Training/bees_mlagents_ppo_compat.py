@@ -10254,7 +10254,7 @@ def _poca_dual_device_forward(
 
     owner_grad = torch.is_grad_enabled()
     owner_inference = torch.is_inference_mode_enabled()
-    if executor is not None and shard_loss is not None and forward_source is not None:
+    if executor is not None and forward_source is not None:
         transfer_streams = getattr(optimizer,"_bees_replica_transfer_streams",None)
         if transfer_streams is None:
             transfer_streams = (torch.cuda.Stream(device=primary),
@@ -10550,19 +10550,27 @@ def _poca_dual_device_forward(
                     # Local backward is complete on this submission stream.
                     # Queue the coalescing kernel now, rather than after
                     # both shards have finished submitting their backwards.
-                    packed_secondary_gradients = exchange.pack_gradients(pairs)
-                    if exchange_stream is not None:
-                        # Copy on a destination stream independent of the
-                        # primary backward. PyTorch orders cross-device
-                        # copies with the producing secondary stream.
+                    if exchange_stream is None:
+                        packed_secondary_gradients = exchange.pack_gradients(pairs)
+                    else:
+                        losses = torch.stack(output)
+                        packets,loss_group = exchange.pack_gradients(
+                            pairs,losses=losses,loss_destination=primary)
+                        # Return both immutable results on the independent
+                        # reduction stream. Compatible loss statistics
+                        # occupy the tail of an existing gradient packet.
                         with torch.cuda.stream(exchange_stream):
-                            packed_secondary_gradients = [
-                                (destination, transfer_tensor(source, destination, non_blocking=True), entries)
-                                for destination, source, entries in packed_secondary_gradients
-                            ]
-                            secondary_losses_on_primary = transfer_tensor(
-                                torch.stack(output), primary, non_blocking=True
-                            )
+                            packed_secondary_gradients = []
+                            for index,(destination,source,entries) in enumerate(packets):
+                                received = transfer_tensor(source,destination,non_blocking=True)
+                                if index==loss_group:
+                                    count = sum(length for _,length in entries)
+                                    secondary_losses_on_primary = received[count:]
+                                    received = received[:count]
+                                packed_secondary_gradients.append((destination,received,entries))
+                            if loss_group is None:
+                                secondary_losses_on_primary = transfer_tensor(
+                                    losses,primary,non_blocking=True)
                 return output
             finally:
                 _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
@@ -17517,7 +17525,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                   local["old_log_probs"]]
                         values.extend(value for group in groups for value in group.values())
                     if graph_coefficients is not None:
-                        values.append(graph_coefficients)
+                        # The schedule is identical on both devices.
+                        # Construct the cached coefficients locally when
+                        # the secondary already owns the loss columns.
+                        values.append(graph_coefficients if local is None else
+                                      _poca_graph_coefficients(local["old_log_probs"],decay_eps,decay_bet))
                     moved = iter(transfer_readonly_tensors(values,device))
                     result = dict(zip(("sample_weights","mean_mass","policy_mass",
                                        "masks","advantages","old_log_probs"),
