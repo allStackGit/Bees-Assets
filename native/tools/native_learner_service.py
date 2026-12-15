@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import json
 import os
 from pathlib import Path
+import secrets
 import socketserver
 import sys
 import traceback
@@ -14,15 +15,26 @@ from train_policy_capture import clear_resident_learner, main as train_capture
 
 class _LearnerHandler(socketserver.StreamRequestHandler):
     def handle(self):
-        raw = self.rfile.readline(1_048_577)
+        # Bound the request handshake without imposing a deadline on training.
+        self.connection.settimeout(30)
+        try:
+            raw = self.rfile.readline(1_048_577)
+        except OSError:
+            return
+        finally:
+            self.connection.settimeout(None)
         if not raw.endswith(b"\n") or len(raw) > 1_048_576:
             self._respond(2, "learner request is too large or incomplete")
             return
         try:
             request = json.loads(raw)
+            if not isinstance(request, dict):
+                raise ValueError("invalid resident learner request")
             argv = request["argv"]
             log_path = request.get("log_path")
-            if (request.get("token") != self.server.session_token or
+            token = request.get("token")
+            if (not isinstance(token, str) or not token.isascii() or
+                    not secrets.compare_digest(token, self.server.session_token) or
                     not isinstance(argv, list) or
                     any(not isinstance(value, str) for value in argv) or
                     log_path is not None and not isinstance(log_path, str)):
@@ -31,33 +43,42 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
             self._respond(2, str(error))
             return
 
-        log = open(log_path, "w", encoding="utf-8") if log_path else None
         try:
-            if log is None:
+            if log_path is None:
                 train_capture(argv)
             else:
-                with log, redirect_stdout(log), redirect_stderr(log):
+                with open(log_path, "w", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
                     train_capture(argv)
-            self._respond(0)
         except SystemExit as error:
             clear_resident_learner()
             code = error.code if type(error.code) is int else int(error.code is not None)
-            self._respond(code, "resident learner exited during the round")
+            response = code, "resident learner exited during the round"
         except BaseException as error:
             clear_resident_learner()
             if log_path is not None:
-                with open(log_path, "a", encoding="utf-8") as failed_log:
-                    traceback.print_exc(file=failed_log)
+                try:
+                    with open(log_path, "a", encoding="utf-8") as failed_log:
+                        traceback.print_exc(file=failed_log)
+                except OSError:
+                    traceback.print_exc()
             else:
                 traceback.print_exc()
-            self._respond(1, f"{type(error).__name__}: {error}")
+            response = 1, f"{type(error).__name__}: {error}"
+        else:
+            response = 0, None
+        self._respond(*response)
 
     def _respond(self, returncode, error=None):
         response = {"returncode": returncode}
         if error is not None:
             response["error"] = error[:1000]
-        self.wfile.write(json.dumps(response).encode("utf-8") + b"\n")
-        self.wfile.flush()
+        try:
+            self.wfile.write(json.dumps(response).encode("utf-8") + b"\n")
+            self.wfile.flush()
+        except OSError:
+            # The durable round may already have committed. A lost response
+            # must not discard the successfully updated resident learner.
+            pass
 
 
 class _LearnerServer(socketserver.TCPServer):
