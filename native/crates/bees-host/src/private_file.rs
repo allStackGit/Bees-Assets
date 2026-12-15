@@ -64,9 +64,13 @@ pub(crate) fn open_bounded_regular_file(
     {
         use std::os::windows::fs::OpenOptionsExt;
         // Open a reparse point itself instead of following a link swapped in
-        // after symlink_metadata inspected the path.
+        // after symlink_metadata inspected the path. Share only reads so a
+        // writer or replacement cannot change the bounded snapshot while it
+        // is being copied; concurrent readers remain unaffected.
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        options.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     let opened = file.metadata()?;
