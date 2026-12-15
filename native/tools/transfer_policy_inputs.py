@@ -397,9 +397,6 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
                 if files.get(name, {}).get("sha256") != digest:
                     raise ValueError("portable frozen model weights failed verification")
         run = json.loads((root / "run.json").read_text(encoding="utf-8"))
-        # Old orders pin the original run file's bytes. Preserve that
-        # identity before replacing machine-local paths below.
-        original_run_sha = files["run.json"]["sha256"]
         for index in range(len(run.get("levels", []))):
             expected_files.add(f"scene/{index:04d}.json")
         for name in ("collision_matrix", "stage_palette"):
@@ -446,7 +443,7 @@ def import_inputs(archive_path, destination, policy_worker, interpreter=None,
         actual = (native_source_contract_sha256(root / "run.json",
                                                include_allocation=source_version != 2)
                   if "source_run_contract_sha256" in orders
-                  else original_run_sha)
+                  else file_sha256(root / "run.json"))
         expected = orders.get("source_run_contract_sha256",
                               orders.get("source_run_config_sha256"))
         if actual != expected or info.get("source_contract_sha256") != expected:
