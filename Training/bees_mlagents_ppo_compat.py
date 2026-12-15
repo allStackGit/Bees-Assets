@@ -6349,12 +6349,9 @@ def _poca_full_cuda_graph_update(
 
 def _native_poca_distributed_context():
     """The existing MA-POCA optimizer uses one rank per leased GPU."""
-    from mlagents.torch_utils import torch
+    from bees_native_poca_optimizer import native_poca_distributed_context
 
-    distributed = torch.distributed
-    if distributed.is_available() and distributed.is_initialized():
-        return distributed.get_rank(), distributed.get_world_size()
-    return 0, 1
+    return native_poca_distributed_context()
 
 
 def _native_poca_global_loss_scales(poca_optimizer, denominators):
@@ -8953,6 +8950,8 @@ def install_inactive_continuous_action_masking(
         if native_buffer:
             from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
             from bees_native_poca_optimizer import (
+                native_poca_average_gradients,
+                native_poca_global_loss_scales,
                 native_poca_policy_loss,
                 native_poca_tensor,
                 native_poca_value_loss,
@@ -9372,7 +9371,11 @@ def install_inactive_continuous_action_masking(
             denominators = [baseline_denominator, value_denominator]
             if actor_update:
                 denominators.extend([policy_denominator, entropy_denominator])
-            factors = _native_poca_global_loss_scales(self, denominators)
+            factors = (
+                native_poca_global_loss_scales(self, denominators)
+                if native_buffer else
+                _native_poca_global_loss_scales(self, denominators)
+            )
             baseline_loss = baseline_loss * factors[0]
             value_loss_value = value_loss_value * factors[1]
             if actor_update:
@@ -9424,7 +9427,10 @@ def install_inactive_continuous_action_masking(
         # Synchronous data-parallel MA-POCA: the shared actor and critic
         # backpropagate on each GPU's exclusive minibatch shard, then every
         # rank receives the same mean gradient before advancing Adam.
-        _native_poca_average_gradients(self)
+        if native_buffer:
+            native_poca_average_gradients(self)
+        else:
+            _native_poca_average_gradients(self)
 
         started = time.perf_counter()
         cuda_timing = _poca_cuda_timing_begin("optimizer_step")

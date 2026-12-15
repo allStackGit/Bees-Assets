@@ -304,6 +304,147 @@ def native_poca_group_size_weights(
     return weights
 
 
+def native_poca_distributed_context():
+    """Return the active distributed learner rank and world size."""
+    import torch
+
+    distributed = torch.distributed
+    if distributed.is_available() and distributed.is_initialized():
+        return distributed.get_rank(), distributed.get_world_size()
+    return 0, 1
+
+
+def native_poca_global_loss_scales(poca_optimizer, denominators):
+    """Scale rank-local losses to the exact global masked denominators."""
+    import time
+
+    import torch
+
+    sync_started = time.perf_counter()
+    distributed = torch.distributed
+    world_size = distributed.get_world_size()
+    if any(value is None for value in denominators):
+        raise RuntimeError(
+            "Native distributed MA-POCA loss lacks masked normalization evidence"
+        )
+    parameters = [
+        parameter
+        for group in poca_optimizer.optimizer.param_groups
+        for parameter in group["params"]
+        if parameter.requires_grad
+    ]
+    if not parameters:
+        raise RuntimeError(
+            "Native distributed learner has no trainable PPO parameters"
+        )
+    device = parameters[0].device
+    backend = distributed.get_backend()
+    collective_device = torch.device("cpu") if backend == "gloo" else device
+    local = torch.stack([
+        value.detach().to(device=collective_device, dtype=torch.float32)
+        for value in denominators
+    ])
+    global_denominators = local.clone()
+    distributed.all_reduce(
+        global_denominators,
+        op=distributed.ReduceOp.SUM,
+    )
+    factors = (
+        world_size * torch.clamp(local, min=1.0)
+        / torch.clamp(global_denominators, min=1.0)
+    )
+    if collective_device != device:
+        factors = factors.to(device)
+    poca_optimizer._bees_distributed_masked_loss_syncs = (
+        getattr(poca_optimizer, "_bees_distributed_masked_loss_syncs", 0) + 1
+    )
+    poca_optimizer._bees_distributed_masked_loss_submission_seconds = (
+        getattr(
+            poca_optimizer,
+            "_bees_distributed_masked_loss_submission_seconds",
+            0.0,
+        ) + time.perf_counter() - sync_started
+    )
+    return factors.unbind()
+
+
+def native_poca_average_gradients(poca_optimizer):
+    """Average rank-sharded actor/critic gradients with one packed reduction per dtype."""
+    import time
+
+    import torch
+
+    distributed = torch.distributed
+    if not distributed.is_available() or not distributed.is_initialized():
+        return
+    world_size = distributed.get_world_size()
+    if world_size <= 1:
+        return
+    sync_started = time.perf_counter()
+    optimizer = poca_optimizer.optimizer
+    parameters = [
+        parameter
+        for group in optimizer.param_groups
+        for parameter in group["params"]
+        if parameter.requires_grad
+    ]
+    if (not parameters or
+            any(parameter.device.type != "cuda" for parameter in parameters)):
+        raise RuntimeError(
+            "Native distributed MA-POCA needs CUDA/ROCm actor and critic parameters"
+        )
+    device = parameters[0].device
+    if any(parameter.device != device for parameter in parameters):
+        raise RuntimeError(
+            "Native distributed optimizer parameters span local devices"
+        )
+    backend = distributed.get_backend()
+    collective_device = torch.device("cpu") if backend == "gloo" else device
+    presence = torch.tensor(
+        [int(parameter.grad is not None) for parameter in parameters],
+        device=collective_device,
+        dtype=torch.int32,
+    )
+    distributed.all_reduce(presence, op=distributed.ReduceOp.MAX)
+    active = presence.tolist()
+    groups = {}
+    for index, parameter in enumerate(parameters):
+        if active[index]:
+            groups.setdefault(parameter.dtype, []).append((index, parameter))
+    for entries in groups.values():
+        flattened = torch.cat([
+            (
+                parameter.grad.detach()
+                if parameter.grad is not None else torch.zeros_like(parameter)
+            ).reshape(-1)
+            for _, parameter in entries
+        ])
+        reduced = flattened.to(collective_device)
+        distributed.all_reduce(reduced, op=distributed.ReduceOp.SUM)
+        if collective_device != device:
+            reduced = reduced.to(device)
+        reduced.mul_(1.0 / world_size)
+        offset = 0
+        for _, parameter in entries:
+            count = parameter.numel()
+            value = reduced[offset:offset + count].view_as(parameter)
+            if parameter.grad is None:
+                parameter.grad = value.clone()
+            else:
+                parameter.grad.copy_(value)
+            offset += count
+    poca_optimizer._bees_distributed_grad_syncs = (
+        getattr(poca_optimizer, "_bees_distributed_grad_syncs", 0) + 1
+    )
+    poca_optimizer._bees_distributed_sync_submission_seconds = (
+        getattr(
+            poca_optimizer,
+            "_bees_distributed_sync_submission_seconds",
+            0.0,
+        ) + time.perf_counter() - sync_started
+    )
+
+
 class NativePocaExtrinsicRewardProvider:
     """Evaluate Bees' extrinsic, teammate, and POCA group reward streams."""
 
