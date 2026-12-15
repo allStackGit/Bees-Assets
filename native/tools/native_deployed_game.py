@@ -93,16 +93,36 @@ def verify_deployment(package, pointer):
     return record, verified
 
 
+def validate_deployment_id(deployment_id):
+    if (not isinstance(deployment_id, str) or
+            not deployment_id.startswith("native-") or len(deployment_id) != 31 or
+            any(c not in "0123456789abcdef" for c in deployment_id[7:])):
+        raise ValueError("invalid native deployment package name")
+
+
 def resolve_deployment(root, pointer=None):
     root = Path(root).resolve(strict=True)
     if pointer is None:
         pointer = document(root / "current-native-deployment.json")
     deployment_id = pointer.get("deployment_id")
-    if (not isinstance(deployment_id, str) or
-            not deployment_id.startswith("native-") or len(deployment_id) != 31 or
-            any(c not in "0123456789abcdef" for c in deployment_id[7:])):
-        raise ValueError("invalid native deployment package name")
+    validate_deployment_id(deployment_id)
     return verify_deployment(root / "packages" / deployment_id, pointer)
+
+
+def activate_deployment(root, deployment_id):
+    """Restore an installed immutable deployment after verifying its contents."""
+    validate_deployment_id(deployment_id)
+    root = Path(root).resolve(strict=True)
+    package = root / "packages" / deployment_id
+    raw, record = document_snapshot(package / "deployment.json")
+    pointer = {
+        "schema_version": 1, "deployment_id": deployment_id,
+        "model_id": record["identity"]["model_id"],
+        "deployment_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    verify_deployment(package, pointer)
+    atomic_json(root / "current-native-deployment.json", pointer)
+    return pointer
 
 
 def install_deployment(source, target):
@@ -265,6 +285,9 @@ def main():
     install = commands.add_parser("install")
     install.add_argument("source", type=Path)
     install.add_argument("target", type=Path)
+    activate = commands.add_parser("activate", help="restore an installed deployment")
+    activate.add_argument("deployment_root", type=Path)
+    activate.add_argument("deployment_id")
     bind = commands.add_parser("bind")
     bind.add_argument("deployment_root", type=Path)
     bind.add_argument("run_config", type=Path)
@@ -274,6 +297,8 @@ def main():
     args = parser.parse_args()
     if args.command == "install":
         result = install_deployment(args.source, args.target)
+    elif args.command == "activate":
+        result = activate_deployment(args.deployment_root, args.deployment_id)
     else:
         result = bind_game(args.deployment_root, args.run_config, args.output,
                            args.library_save_root, args.library_game_id)
