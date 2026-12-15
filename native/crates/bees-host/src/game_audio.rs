@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bees_sim::collision::Aabb;
 use bees_sim::combat_world::{CombatEvent, CombatWorld, WARP_GATE_OPENING_SECONDS};
@@ -29,6 +29,7 @@ const MAX_DELAYED_EXPLOSIONS: usize = 256;
 pub(crate) const BEEHIVE_FINAL_BLAST_SECONDS: f32 = 1.4;
 const MUSIC_VOLUME: f32 = 0.14;
 const EFFECT_VOLUME: f32 = 0.30;
+const PREFERENCES_SAVE_DELAY: Duration = Duration::from_millis(300);
 // AudioController.SetupMusic schedules each loop with the serialized
 // IntroLength from Prefabs/UI/Audio.prefab. Use those authored clock values
 // rather than deriving loop timing from MP3 metadata, which can differ by
@@ -337,6 +338,7 @@ pub struct NativeGameAudio {
     music_level: f32,
     effects_level: f32,
     preferences_path: Option<PathBuf>,
+    preferences_changed_at: Option<Instant>,
     measurements: NativeAudioMeasurements,
     // Drop the output stream only AFTER music and effect sinks.
     _stream: Option<OutputStream>,
@@ -381,7 +383,7 @@ impl NativeGameAudio {
             warp_gate_loops: HashMap::new(),
             paused: false, muted: false, gameplay_enabled: true,
             music_level: 1.0, effects_level: 1.0,
-            preferences_path: None,
+            preferences_path: None, preferences_changed_at: None,
             measurements, _stream: stream,
         }
     }
@@ -442,6 +444,9 @@ impl NativeGameAudio {
     /// replay, network authorization and trainer checkpoints. Malformed or
     /// inaccessible preferences cannot prevent the physical game starting.
     pub fn load_preferences(&mut self, path: PathBuf) {
+        if self.preferences_changed_at.take().is_some() {
+            self.record_preferences();
+        }
         // Preferences are user-controlled data, not an unbounded game
         // asset. Read at most 4097 bytes even when a file changes size
         // between metadata inspection and opening on disk.
@@ -500,6 +505,15 @@ impl NativeGameAudio {
         }
     }
 
+    /// Coalesce slider movement into one durable write after input settles.
+    /// Shutdown also flushes pending changes.
+    pub(crate) fn flush_pending_preferences(&mut self) {
+        if self.preferences_changed_at.is_some_and(|changed| changed.elapsed() >= PREFERENCES_SAVE_DELAY) {
+            self.preferences_changed_at = None;
+            self.record_preferences();
+        }
+    }
+
     fn music_volume(&self) -> f32 {
         if self.muted { 0.0 } else { MUSIC_VOLUME * self.music_level }
     }
@@ -540,14 +554,14 @@ impl NativeGameAudio {
         let updated = value.clamp(0.0, 1.0);
         *level = updated;
         self.apply_levels();
-        self.record_preferences();
+        self.preferences_changed_at = Some(Instant::now());
         updated
     }
 
     pub fn toggle_muted(&mut self) -> bool {
         self.muted = !self.muted;
         self.apply_levels();
-        self.record_preferences();
+        self.preferences_changed_at = Some(Instant::now());
         self.muted
     }
 
@@ -1355,5 +1369,13 @@ impl NativeGameAudio {
             }
         }
         self.finish_warp_gate_audio();
+    }
+}
+
+impl Drop for NativeGameAudio {
+    fn drop(&mut self) {
+        if self.preferences_changed_at.take().is_some() {
+            self.record_preferences();
+        }
     }
 }

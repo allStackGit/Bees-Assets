@@ -992,6 +992,7 @@ impl NativeClient {
     pub fn poll(
         &mut self, view: NativeRenderWorldView<'_>, bounds: Aabb, world_count: usize, fixed_dt: Duration,
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
+        self.audio.flush_pending_preferences();
         let mut cursor_drawn = false;
         let result = self.poll_frame(view, bounds, world_count, fixed_dt, &mut cursor_drawn);
         if self.manual_fire_cursor_drawn != cursor_drawn {
