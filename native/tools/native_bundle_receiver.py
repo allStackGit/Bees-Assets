@@ -43,6 +43,41 @@ CA_ENV = "BEES_NATIVE_BUNDLE_CA_FILE"
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def open_upload_stage(path, *, create=False, append=False):
+    """Open a regular staging file without following links.
+
+    New prefixes contain policy and experience data, so restrict their
+    permissions independently of the receiver's process umask.
+    """
+    previous = None if create else path.lstat()
+    if previous is not None and not stat.S_ISREG(previous.st_mode):
+        raise ValueError("staged collector file is not regular")
+    flags = (os.O_WRONLY | os.O_APPEND) if append else os.O_RDONLY
+    if create:
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or
+                previous is not None and not os.path.samestat(previous, opened)):
+            raise ValueError("staged collector file changed while opening")
+        return os.fdopen(fd, "r+b" if create else "ab" if append else "rb"), opened
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def remove_upload_stage(state):
+    """Leave a replacement file alone if the staging path was redirected."""
+    try:
+        current = state["path"].lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(current.st_mode) and os.path.samestat(current, state["identity"]):
+        state["path"].unlink(missing_ok=True)
+
+
 def bundle_token(token_file=None):
     if token_file is None:
         token = os.environ.get(TOKEN_ENV)
@@ -698,7 +733,7 @@ class BundleReceiver:
             self.upload_and_verify_seconds = 0.0
             self.completed_uploads = 0
         for state in staged:
-            state["path"].unlink(missing_ok=True)
+            remove_upload_stage(state)
 
     def deactivate(self):
         with self.idle:
@@ -713,7 +748,7 @@ class BundleReceiver:
             self.verified_deliveries.clear()
             self.input_archives.clear()
         for state in staged:
-            state["path"].unlink(missing_ok=True)
+            remove_upload_stage(state)
 
     def prepared_input(self, collector_id):
         with self.lock:
@@ -818,7 +853,10 @@ class BundleReceiver:
                 return None
             if not path.is_file():
                 raise ValueError("staged collector file is not regular")
-            received = path.stat().st_size
+            metadata = path.stat()
+            if state is not None and not os.path.samestat(metadata, state["identity"]):
+                raise ValueError("staged collector file was replaced")
+            received = metadata.st_size
             if received > total and state is None:
                 # An interrupted, uncommitted prefix cannot exceed the
                 # pinned archive length. Restart cleanly rather than
@@ -845,23 +883,29 @@ class BundleReceiver:
             if path.is_symlink():
                 raise ValueError("staged collector file is a symlink")
             if path.exists():
-                if not path.is_file() or path.stat().st_size > total:
-                    raise ValueError("invalid recovered native upload prefix")
                 hasher = hashlib.sha256()
                 received = 0
-                with path.open("rb") as stream:
+                stream, identity = open_upload_stage(path)
+                with stream:
+                    if identity.st_size > total:
+                        raise ValueError("invalid recovered native upload prefix")
                     while chunk := stream.read(CHUNK):
                         hasher.update(chunk)
                         received += len(chunk)
+                    current = os.fstat(stream.fileno())
+                    if (received != identity.st_size or current.st_size != identity.st_size or
+                            current.st_mtime_ns != identity.st_mtime_ns or
+                            current.st_ctime_ns != identity.st_ctime_ns):
+                        raise ValueError("staged collector prefix changed during recovery")
             else:
                 if offset:
                     raise ValueError("collector resume has no matching staged prefix")
-                with path.open("xb"):
-                    pass
+                stream, identity = open_upload_stage(path, create=True)
+                stream.close()
                 hasher, received = hashlib.sha256(), 0
             state = {
                 "path": path, "digest": digest, "total": total,
-                "received": received, "hasher": hasher,
+                "received": received, "hasher": hasher, "identity": identity,
             }
             with self.lock:
                 if collector_id not in self.inflight:
@@ -880,7 +924,7 @@ class BundleReceiver:
         with self.lock:
             state = self.staged_uploads.pop(collector_id, None)
         if state is not None:
-            state["path"].unlink(missing_ok=True)
+            remove_upload_stage(state)
 
 
 def _receiver_handler(owner):
@@ -1083,7 +1127,11 @@ def _receiver_handler(owner):
             try:
                 self.connection.settimeout(CLIENT_SOCKET_TIMEOUT_SECONDS)
                 staged = owner.prepare_upload(collector_id, digest, total, offset)
-                with staged["path"].open("ab") as stream:
+                stream, identity = open_upload_stage(staged["path"], append=True)
+                with stream:
+                    if (not os.path.samestat(identity, staged["identity"]) or
+                            identity.st_size != staged["received"]):
+                        raise ValueError("staged collector file changed before append")
                     remaining = count
                     while remaining:
                         data = self.rfile.read(min(CHUNK, remaining))
