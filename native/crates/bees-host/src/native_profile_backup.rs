@@ -231,6 +231,13 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
             Err(error) => return Err(error),
         }
     };
+    // Restrict inherited Windows ACLs before writing any profile data.
+    // Unix staging is already created with mode 0700 above.
+    #[cfg(windows)]
+    if let Err(error) = bees_private_permissions::protect_private_directory(&staging) {
+        let _ = fs::remove_dir(&staging);
+        return Err(error);
+    }
     let result = (|| {
         for (relative, bytes) in &decoded {
             let mut directory = staging.clone();
