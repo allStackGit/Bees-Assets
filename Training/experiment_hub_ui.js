@@ -7768,7 +7768,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // is allowed, but native Start still requires fresh agent approval.
     let savedLocalEvaluationSuites=new Map();
     let retiredLocalEvaluationSuites=new Set();
-    let beesEvaluationWork=new Map(),beesEvaluationStatusReceived=false;
+    let beesEvaluationWork=new Map(),beesEvaluationScheduleIssues=[];
+    let beesEvaluationStatusReceived=false;
     let beesEvaluationStatusFresh=false,beesEvaluationInventoryAvailable=false;
     let beesEvaluationPage=0;
     const BEES_EVALUATIONS_PER_PAGE=5;
@@ -7779,6 +7780,8 @@ document.addEventListener('DOMContentLoaded', () => {
         beesEvaluationStatusFresh=Array.isArray(evaluationStatus?.bees_work);
         if(beesEvaluationStatusFresh) {
             beesEvaluationWork=new Map(evaluationStatus.bees_work.map(item=>[item.job_id,item]));
+            beesEvaluationScheduleIssues=Array.isArray(evaluationStatus.automatic_schedule_issues?.bees_native)
+                ?evaluationStatus.automatic_schedule_issues.bees_native:[];
             beesEvaluationStatusReceived=true;
             beesEvaluationInventoryAvailable=evaluationStatus.bees_inventory_available!==false;
         }
@@ -9271,6 +9274,17 @@ document.addEventListener('DOMContentLoaded', () => {
                     (pending?' · pending checkpoint '+pending.step.toLocaleString():'');
             }
             row.append(status);
+            if(!lease&&beesEvaluationStatusFresh&&hasWork) {
+                const prefix='Job '+job.id.slice(0,8)+': ';
+                const blocked=beesEvaluationScheduleIssues.find(issue=>
+                    typeof issue==='string'&&issue.startsWith(prefix));
+                if(blocked) {
+                    const diagnostic=document.createElement('p');
+                    diagnostic.setAttribute('role','status');
+                    diagnostic.textContent='Evaluator not started: '+blocked.slice(prefix.length);
+                    row.append(diagnostic);
+                }
+            }
             if(inv&&Number.isSafeInteger(queued)) {
                 const line=document.createElement('p');
                 line.textContent=queued+' queued · '+inv.local_completed_count+
