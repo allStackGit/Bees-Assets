@@ -1909,7 +1909,7 @@ def main(argv=None):
     import yaml
     from bees_native_poca_update import native_poca_update_policy
     from mlagents.trainers.settings import TorchSettings
-    from mlagents.trainers.torch_entities.networks import SimpleActor
+    from bees_native_actor import NativeBeesActor
     from mlagents.torch_utils import set_torch_config
     from bees_mlagents_ppo_compat import (
         native_poca_optimizer_type,
@@ -2079,7 +2079,7 @@ def main(argv=None):
             seed,
             behavior_spec,
             native_settings.network_settings,
-            SimpleActor,
+            NativeBeesActor,
             {"conditional_sigma": False, "tanh_squash": False},
             device,
         )

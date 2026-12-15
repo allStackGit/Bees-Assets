@@ -395,13 +395,14 @@ class MlagentsPolicy:
     def __init__(self, model_file: Path, config: dict):
         import torch
         from mlagents.trainers.settings import NetworkSettings
-        from mlagents.trainers.torch_entities.networks import SimpleActor
 
         install_bees_actor(native_runtime=True)
+        from bees_native_actor import NativeBeesActor
+
         spec = mlagents_behavior_spec()
         self.torch = torch
         self.device = torch.device(config.get("device", "cpu"))
-        self.actor = SimpleActor(
+        self.actor = NativeBeesActor(
             observation_specs=spec.observation_specs,
             network_settings=NetworkSettings(normalize=True, hidden_units=128, num_layers=3),
             action_spec=spec.action_spec,

@@ -7,6 +7,7 @@
   ],
   "mlagents": [
     "Training/bees_mlagents_ppo_compat.py",
+    "Training/bees_native_actor.py",
     "Training/bees_native_poca_buffer.py",
     "Training/bees_native_poca_optimizer.py",
     "Training/bees_native_poca_update.py",
