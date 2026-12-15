@@ -379,6 +379,20 @@ def _native_poca_trainable_parameters(poca_optimizer):
     """Reuse the fixed native optimizer topology between distributed minibatches."""
     optimizer = poca_optimizer.optimizer
     cached = getattr(poca_optimizer, "_bees_trainable_parameters", None)
+    if not isinstance(poca_optimizer, NativePocaOptimizer):
+        # Legacy callers may change parameter groups or move modules after
+        # construction. Preserve their dynamic topology checks.
+        parameters = tuple(
+            parameter for group in optimizer.param_groups
+            for parameter in group["params"] if parameter.requires_grad
+        )
+        signature = tuple((id(p), p.dtype, p.device) for p in parameters)
+        if not parameters:
+            raise RuntimeError("Native distributed learner has no trainable PPO parameters")
+        if cached is None or cached[0] is not optimizer or cached[2] != signature:
+            cached = optimizer, parameters, signature
+            poca_optimizer._bees_trainable_parameters = cached
+        return cached[1]
     if cached is None or cached[0] is not optimizer:
         parameters = tuple(
             parameter for group in optimizer.param_groups
