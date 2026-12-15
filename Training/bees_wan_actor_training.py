@@ -649,7 +649,7 @@ class WanActorBroker:
                 compact_admission = (return_serialized
                     and getattr(broker, "preserve_compact_admission", False)
                     and getattr(broker, "threaded_mode", False))
-                direct = compact_admission and getattr(broker,"retain_decoded_trajectories",False)
+                direct = compact_admission and getattr(broker,"numeric_ingress",getattr(broker,"retain_decoded_trajectories",False))
                 storage = broker.store_direct_experience if direct else None
                 if raw_trajectory:
                     from bees_wan_transport import decode_trajectory_frame
@@ -699,7 +699,7 @@ class WanActorBroker:
                         credit = query.get("credit",["0"])[0]=="1"
                         decoded_bytes = int(query.get("decoded_bytes",["0"])[0])
                         if not 0<=decoded_bytes<=MAX_DECOMPRESSED_PAYLOAD_BYTES or (
-                                credit and (not body_bytes or not getattr(broker,"retain_decoded_trajectories",False))):
+                                credit and (not body_bytes or not getattr(broker,"numeric_ingress",getattr(broker,"retain_decoded_trajectories",False)))):
                             raise ValueError("Invalid upload credit request.")
                         reservation = body_bytes+decoded_bytes
                         rejection = broker.wait_upload_admission(steps, wait_seconds, reservation)
@@ -782,7 +782,7 @@ class WanActorBroker:
                         body_length = self._payload_length()
                         encoding = self.headers.get("X-Bees-Trajectory-Encoding","zlib")
                         raw_size = int(self.headers.get("X-Bees-Trajectory-Raw-Bytes","0"))
-                        direct = bool(getattr(broker,"retain_decoded_trajectories",False))
+                        direct = bool(getattr(broker,"numeric_ingress",getattr(broker,"retain_decoded_trajectories",False)))
                         if encoding not in ("raw","zlib"):
                             from bees_wan_transport import available_trajectory_codecs
                             if not direct or encoding not in available_trajectory_codecs() or not raw_size:
