@@ -2875,6 +2875,8 @@ def _poca_staged_value_source(parts, counts, limits):
         return None
     from bees_poca_compact_observations import complete_native_observation_cohorts
     parts = complete_native_observation_cohorts(parts)
+    first_scalars_present = all(part.get("_bees_first_scalars_present", False)
+                                for part in parts)
 
     def segmented_source():
         from bees_poca_compact_observations import PreparedObservationChunks
@@ -2885,6 +2887,7 @@ def _poca_staged_value_source(parts, counts, limits):
         fields = tuple(_PocaPackedGroupPosition(
             np.ascontiguousarray(groups[:,i]),pool,presence) for i in range(maximum))
         return {"current_obs":[pool],"groupmate_counts":counts,
+                "_bees_first_scalars_present": first_scalars_present,
                 "_dual_focal_presence":{name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs":_PocaPackedGroupObs(
                     (fields,),groups.nbytes,focal_ids=np.arange(size,dtype=np.int32))}
@@ -2904,6 +2907,7 @@ def _poca_staged_value_source(parts, counts, limits):
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
         return {"current_obs": [pool], "groupmate_counts": counts,
+                "_bees_first_scalars_present": first_scalars_present,
                 "_dual_focal_presence": {name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
@@ -3020,6 +3024,7 @@ def _poca_staged_value_source(parts, counts, limits):
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
         return {"current_obs": [pool], "groupmate_counts": counts,
+                "_bees_first_scalars_present": first_scalars_present,
                 "_dual_focal_presence": {name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
@@ -10226,7 +10231,9 @@ def _poca_dual_device_forward(
         _POCA_UPDATE_CACHE_STATE, "dual_executor", None)
     prefetched_plans = (value_plans if value_plans is not None else
                         getattr(_POCA_UPDATE_CACHE_STATE, "dual_prefetched_plans", None))
-    from bees_poca_device_exchange import DeviceExchange
+    from bees_poca_device_exchange import (
+        DeviceExchange, transfer_immutable_tensors, transfer_readonly_tensors,
+    )
     # Functional-call replicas have separate Python structures but stable
     # device-local tensor storage. Refresh their weights independently of
     # wide observation packing whenever both shards will train.
@@ -10238,7 +10245,9 @@ def _poca_dual_device_forward(
     state = pairs = None
     transfer_streams = None
     known_maximum = None
-    if (shard_loss is not None and forward_source is not None and cached is not None
+    value_only = actions is None and not torch.is_grad_enabled()
+    if ((shard_loss is not None or value_only)
+            and forward_source is not None and cached is not None
             and forward_source[0].get("_bees_first_scalars_present",False)):
         from mlagents.trainers.torch_entities.networks import MultiAgentNetworkBody
         if type(body) is MultiAgentNetworkBody:
@@ -10391,6 +10400,22 @@ def _poca_dual_device_forward(
         and getattr(optimizer,"_bees_dual_timing",None) is None
         and getattr(_POCA_UPDATE_CACHE_STATE,"dual_minibatches",0)%8 == 0
     )
+
+    def move_value_outputs(output):
+        # Preserve the shared duel value/baseline identity. Move immutable
+        # reward heads together, on the caller's destination stream.
+        shared = output[3] is output[2]
+        heads = [(index, name, value)
+                 for index in ((2,) if shared else (2, 3))
+                 if output[index] is not None
+                 for name, value in output[index].items()]
+        received = transfer_readonly_tensors(
+            [value for _, _, value in heads], primary)
+        values = {}
+        baselines = values if shared else None if output[3] is None else {}
+        for (index, name, _), value in zip(heads, received):
+            (values if index == 2 else baselines)[name] = value
+        return output[0], output[1], values, baselines
 
     def run(start, end, device, secondary_shard, replica=None, replica_state=None):
         nonlocal packed_secondary_gradients, secondary_losses_on_primary
@@ -10560,17 +10585,21 @@ def _poca_dual_device_forward(
                         # reduction stream. Compatible loss statistics
                         # occupy the tail of an existing gradient packet.
                         with torch.cuda.stream(exchange_stream):
+                            requests = [(source, destination)
+                                        for destination, source, _ in packets]
+                            if loss_group is None:
+                                requests.append((losses, primary))
+                            received_packets = transfer_immutable_tensors(requests)
                             packed_secondary_gradients = []
-                            for index,(destination,source,entries) in enumerate(packets):
-                                received = transfer_tensor(source,destination,non_blocking=True)
+                            for index,(destination,_,entries) in enumerate(packets):
+                                received = received_packets[index]
                                 if index==loss_group:
                                     count = sum(length for _,length in entries)
                                     secondary_losses_on_primary = received[count:]
                                     received = received[:count]
                                 packed_secondary_gradients.append((destination,received,entries))
                             if loss_group is None:
-                                secondary_losses_on_primary = transfer_tensor(
-                                    losses,primary,non_blocking=True)
+                                secondary_losses_on_primary = received_packets[-1]
                 return output
             finally:
                 _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
@@ -10609,7 +10638,7 @@ def _poca_dual_device_forward(
             inference_mode = torch.is_inference_mode_enabled()
             primary_stream = torch.cuda.current_stream(primary)
             secondary_stream = torch.cuda.current_stream(secondary)
-            if shard_loss is not None:
+            if shard_loss is not None or value_only:
                 # Never overlap extra stream submissions with graph capture.
                 # At this point both shards have captured or disabled graphs.
                 exchange_stream = getattr(optimizer, "_bees_gradient_exchange_stream", None)
@@ -10619,7 +10648,8 @@ def _poca_dual_device_forward(
                 # Secondary action/target slices originate on the primary.
                 # Fence only their producers, not the primary forward or
                 # backward that is about to be submitted concurrently.
-                exchange_stream.wait_stream(primary_stream)
+                if shard_loss is not None:
+                    exchange_stream.wait_stream(primary_stream)
 
             counter_names = ("graph_replays","dual_graph_replays",
                              "graph_layout_skips","graph_memory_skips")
@@ -10650,6 +10680,8 @@ def _poca_dual_device_forward(
                             prepared[split],_ = prepare_shard(split,size,secondary,secondary_stream)
                             secondary_stream.wait_stream(scopy)
                         output = run(split,size,secondary,True,replica,state)
+                        if value_only:
+                            output = move_value_outputs(output)
                 increments = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) - count
                                    for name, count in zip(counter_names, before))
                 return output, increments
@@ -10709,22 +10741,21 @@ def _poca_dual_device_forward(
             # Contributions to one objective, never independently normalized.
             return tuple(a+b for a,b in zip(left,right))
 
-        shared_duel_outputs = (actions is None and not torch.is_grad_enabled()
+        shared_duel_outputs = (value_only
                                and left[3] is left[2] and right[3] is right[2])
-        if actions is None and not torch.is_grad_enabled():
-            # Value-only shards return immutable reward-head outputs. Pack
-            # them before crossing devices to amortize non-peer D2H fences.
-            from bees_poca_device_exchange import transfer_readonly_tensors
-            heads = [(index, name, value)
-                     for index in ((2,) if shared_duel_outputs else (2,3))
-                     if right[index] is not None
-                     for name, value in right[index].items()]
-            received = transfer_readonly_tensors(
-                [value for _, _, value in heads], primary)
-            right = (right[0], right[1], dict(right[2]),
-                     None if right[3] is None else dict(right[3]))
-            for (index, name, _), value in zip(heads, received):
-                right[index][name] = value
+        if value_only:
+            if exchange_stream is None:
+                right = move_value_outputs(right)
+            else:
+                # The secondary worker returned immutable heads on an
+                # independent destination stream while GPU 0 evaluated
+                # its own shard. Join only at the actual consumer.
+                consumer = torch.cuda.current_stream(primary)
+                consumer.wait_stream(exchange_stream)
+                for heads in ((right[2],) if right[3] is right[2] else right[2:4]):
+                    if heads is not None:
+                        for value in heads.values():
+                            value.record_stream(consumer)
 
         def join(a, b):
             if a is None and b is None:

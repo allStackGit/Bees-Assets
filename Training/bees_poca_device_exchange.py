@@ -56,6 +56,51 @@ def copy_tensor(destination, source, *, non_blocking=False):
     return destination.copy_(source, non_blocking=non_blocking)
 
 
+def _stage_non_peer_batch(requests):
+    """Submit all non-peer D2H copies before waiting on each producer.
+
+    The pinned allocator owns asynchronous H2D lifetimes. Retain every
+    host allocation until its D2H event completes, including failures.
+    The ordinary one-packet route retains its existing single-copy path.
+    """
+    import torch
+
+    staged = [source for source, _ in requests]
+    pending = [(i, source) for i, (source, device) in enumerate(requests)
+               if _needs_host_staging(source, device)]
+    if len(pending) == 1:
+        i, source = pending[0]
+        staged[i] = _host_stage(source)
+    elif pending:
+        streams = {}
+        try:
+            for i, source in pending:
+                stream = streams.get(source.device)
+                if stream is None:
+                    stream = streams[source.device] = torch.cuda.current_stream(source.device)
+                with torch.cuda.stream(stream):
+                    host = torch.empty_like(source, device="cpu", pin_memory=True)
+                    staged[i] = host
+                    host.copy_(source, non_blocking=True)
+            events = [stream.record_event() for stream in streams.values()]
+            for event in events:
+                event.synchronize()
+        except BaseException:
+            for stream in streams.values():
+                stream.synchronize()
+            raise
+    return staged
+
+
+def transfer_immutable_tensors(requests):
+    """Transfer detached packets, fencing each non-peer producer once."""
+    requests = tuple(requests)
+    if any(source.requires_grad for source, _ in requests):
+        raise ValueError("Cannot stage a differentiable tensor as an immutable packet.")
+    return [source.to(device=device, non_blocking=True)
+            for source, (_, device) in zip(_stage_non_peer_batch(requests), requests)]
+
+
 def transfer_readonly_tensors(values, device):
     """Coalesce immutable loss inputs by source and dtype before transfer.
 
@@ -74,17 +119,18 @@ def transfer_readonly_tensors(values, device):
         if value.device != device:
             groups[(value.device,value.dtype)].append((index,value))
     with torch.no_grad():
-        for entries in groups.values():
+        packs = [entries[0][1] if len(entries)==1 else
+                 torch.cat([value.reshape(-1) for _,value in entries])
+                 for entries in groups.values()]
+        received = transfer_immutable_tensors((pack, device) for pack in packs)
+        for entries, packet in zip(groups.values(), received):
             if len(entries)==1:
-                index,value = entries[0]
-                output[index] = transfer_tensor(value,device,non_blocking=True)
+                output[entries[0][0]] = packet
                 continue
-            packed = torch.cat([value.reshape(-1) for _,value in entries])
-            received = transfer_tensor(packed,device,non_blocking=True)
             offset = 0
             for index,value in entries:
                 end = offset+value.numel()
-                output[index] = received[offset:end].view(value.shape)
+                output[index] = packet[offset:end].view(value.shape)
                 offset = end
     return output
 
@@ -269,17 +315,18 @@ class DeviceExchange:
             if source_ready is not None:
                 source_ready()
             with torch.no_grad():
-                for target,packed,runs in copies:
+                staged = _stage_non_peer_batch([(packed, device) for _, packed, _ in copies])
+                for (target,packed,runs), source in zip(copies, staged):
                     cursor = 0
-                    if len(runs)==1 or (len(runs)==2 and not _needs_host_staging(packed,device)):
+                    if len(runs)==1 or (len(runs)==2 and source is packed):
                         for start,end in runs:
-                            copy_tensor(target[start:end],
-                                packed[cursor:cursor+end-start],non_blocking=True)
+                            target[start:end].copy_(
+                                source[cursor:cursor+end-start],non_blocking=True)
                             cursor += end-start
                     else:
                         # Fragmented updates use one transfer followed by
                         # a local scatter, not one D2H fence per run.
-                        received = transfer_tensor(packed,device,non_blocking=True)
+                        received = source.to(device=device,non_blocking=True)
                         destinations,sources = [],[]
                         for start,end in runs:
                             destinations.append(target[start:end])
@@ -332,8 +379,9 @@ class DeviceExchange:
         if packed_groups is None:
             packed_groups = self.pack_gradients(pairs)
         with torch.no_grad():
-            for destination, source, entries in packed_groups:
-                packed = transfer_tensor(source, destination, non_blocking=True)
+            received = transfer_immutable_tensors(
+                (source, destination) for destination, source, _ in packed_groups)
+            for (_, _, entries), packed in zip(packed_groups, received):
                 self.gradient_transfer_bytes += packed.numel()*packed.element_size()
                 offset = 0
                 accumulated, contributions = [], []
