@@ -2645,6 +2645,51 @@ def _poca_prepare_group_action_batch(buffers):
     return tuple(result)
 
 
+def _poca_index_transfers(indices):
+    """Reuse one CPU index and one transfer per consuming device."""
+    from mlagents.torch_utils import torch
+
+    cpu = torch.device("cpu")
+    host = torch.as_tensor(indices,dtype=torch.long,device=cpu)
+    cached = {cpu:host}
+    pinned = None
+    pin_available = True
+
+    def index_on(device):
+        nonlocal pinned,pin_available
+        result = cached.get(device)
+        if result is None:
+            if device.type=="cuda" and pinned is None and pin_available:
+                try:
+                    pinned = host if host.is_pinned() else host.pin_memory()
+                except RuntimeError:
+                    pin_available = False
+            result = transfer_tensor(pinned if pinned is not None else host,device,
+                                     non_blocking=pinned is not None)
+            cached[device] = result
+        return result
+    return index_on
+
+
+def _poca_gather_transfer(tensor, dim, ids, device, *, non_blocking=False):
+    """Gather immutable CPU columns directly into their DMA source."""
+    from mlagents.torch_utils import torch
+
+    if (non_blocking and tensor.device.type=="cpu" and device.type=="cuda"
+            and not tensor.requires_grad):
+        shape = list(tensor.shape)
+        shape[dim] = ids.numel()
+        try:
+            selected = torch.empty(shape,dtype=tensor.dtype,device="cpu",pin_memory=True)
+        except RuntimeError:
+            # Pinning is an optimization, not a requirement for correctness.
+            non_blocking = False
+        else:
+            torch.index_select(tensor,dim,ids,out=selected)
+            return transfer_tensor(selected,device,non_blocking=True)
+    return transfer_tensor(tensor.index_select(dim,ids),device,non_blocking=non_blocking)
+
+
 def _poca_select_compact_group_actions(compact, ids, maximum, device, *, non_blocking=False):
     """Both consumers select exact group rows from the same indexed table."""
     from mlagents.torch_utils import torch
@@ -2653,11 +2698,8 @@ def _poca_select_compact_group_actions(compact, ids, maximum, device, *, non_blo
     flat = selected.reshape(-1).to(dtype=torch.long)
     def gather(key):
         table = compact[key]
-        result = table.index_select(0,flat.to(device=table.device)).reshape(maximum,len(ids),-1)
-        if (non_blocking and result.device.type=="cpu" and device.type=="cuda"
-                and not result.is_pinned()):
-            result = result.pin_memory()
-        return transfer_tensor(result,device,non_blocking=non_blocking)
+        return _poca_gather_transfer(table,0,flat.to(device=table.device),device,
+                                     non_blocking=non_blocking).reshape(maximum,len(ids),-1)
     return gather("continuous"),gather("discrete")
 
 
@@ -2668,14 +2710,32 @@ def _poca_shared_group_actions(fixed, indices, maximum, device):
 
     if not maximum:
         return [], []
+    index_on = _poca_index_transfers(indices)
     compact = fixed.get("compact_group_actions")
     if compact is not None:
-        ids = torch.as_tensor(indices,dtype=torch.long,device=compact["lookup"].device)
-        continuous,discrete = _poca_select_compact_group_actions(compact,ids,maximum,device)
+        ids = index_on(compact["lookup"].device)
+        continuous,discrete = _poca_select_compact_group_actions(
+            compact,ids,maximum,device,non_blocking=True)
     else:
         def gather(values):
-            ids = torch.as_tensor(indices,dtype=torch.long,device=values[0].device)
-            selected = torch.stack([value.index_select(0,ids) for value in values[:maximum]])
+            values = values[:maximum]
+            first = values[0]
+            if (device.type=="cuda" and first.device.type=="cpu"
+                    and all(value.device==first.device and value.dtype==first.dtype
+                            and value.shape==first.shape and not value.requires_grad
+                            for value in values)):
+                ids = index_on(first.device)
+                try:
+                    selected = torch.empty((len(values),len(ids),*first.shape[1:]),
+                                           dtype=first.dtype,device="cpu",pin_memory=True)
+                except RuntimeError:
+                    pass
+                else:
+                    for position,value in enumerate(values):
+                        torch.index_select(value,0,ids,out=selected[position])
+                    return transfer_tensor(selected,device,non_blocking=True)
+            selected = torch.stack([value.index_select(0,index_on(value.device))
+                                    for value in values])
             return transfer_tensor(selected,device)
         continuous = gather(fixed["group_continuous"])
         discrete = gather(fixed["group_discrete"])
@@ -6513,7 +6573,7 @@ def _build_poca_static_tensor_cache(optimizer, buffer, *, groupmate_counts=None,
 
 def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=None,
                                     groupmate_counts=None, prepared_loss_masks=None,
-                                    prepared_static=None):
+                                    prepared_static=None, registered_observations=None):
     """Finalize only model-dependent columns after the last critic pass."""
     from mlagents.torch_utils import torch
     from mlagents.trainers.buffer import BufferKey, RewardSignalUtil
@@ -6521,7 +6581,8 @@ def _build_poca_update_tensor_cache(optimizer, buffer, *, normalized_advantages=
     cache = prepared_static
     if cache is None:
         cache = _build_poca_static_tensor_cache(optimizer,buffer,
-            groupmate_counts=groupmate_counts,prepared_loss_masks=prepared_loss_masks)
+            groupmate_counts=groupmate_counts,prepared_loss_masks=prepared_loss_masks,
+            registered_observations=registered_observations)
     if cache is None:
         return None
     size = buffer.num_experiences
@@ -6835,13 +6896,9 @@ def _poca_select_observation_rows(pool, ids, device, *, non_blocking=False):
 
     if isinstance(pool, CompactObservationPool):
         return pool.select(ids, device, non_blocking=non_blocking)
-    selected = pool.index_select(
-        0, torch.as_tensor(ids, dtype=torch.long, device=pool.device)
-    )
-    if non_blocking and selected.device.type == "cpu" and device.type == "cuda":
-        if not selected.is_pinned():
-            selected = selected.pin_memory()
-    return transfer_tensor(selected, device, non_blocking=non_blocking)
+    index_on = _poca_index_transfers(ids)
+    return _poca_gather_transfer(pool,0,index_on(pool.device),device,
+                                 non_blocking=non_blocking)
 
 
 def _poca_tensor_cache_nbytes(value) -> int:
@@ -8814,46 +8871,20 @@ def _select_poca_update_tensor_cache(
     # Keep one immutable CPU index and stage its GPU copies asynchronously.
     # torch.as_tensor(numpy, device="cuda") uses a blocking H2D copy,
     # fencing outstanding kernels even for the 64 KiB shuffled index.
-    cpu = torch.device("cpu")
-    index_tensor = torch.as_tensor(indices, dtype=torch.long, device=cpu)
-    device_indices = {cpu: index_tensor}
-    pinned_index = None
+    index_on = _poca_index_transfers(indices)
     scalar_pack = cache.get("_resident_scalar_pack")
     selected_scalars = None
-
-    def index_on(target):
-        nonlocal pinned_index
-        local_index = device_indices.get(target)
-        if local_index is None:
-            if target.type == "cuda":
-                if pinned_index is None:
-                    pinned_index = index_tensor.pin_memory()
-                local_index = transfer_tensor(pinned_index, target, non_blocking=True)
-            else:
-                local_index = transfer_tensor(index_tensor, target)
-            device_indices[target] = local_index
-        return local_index
 
     def take(tensor):
         nonlocal selected_scalars
         if scalar_pack is not None and id(tensor) in scalar_pack[1]:
             if selected_scalars is None:
                 backing = scalar_pack[0]
-                selected_scalars = transfer_tensor(
-                    backing.index_select(1, index_on(backing.device)),
-                    device, non_blocking=non_blocking)
+                selected_scalars = _poca_gather_transfer(
+                    backing,1,index_on(backing.device),device,non_blocking=non_blocking)
             return selected_scalars[scalar_pack[1][id(tensor)]]
-        selected = tensor.index_select(0, index_on(tensor.device))
-        if selected.device == device:
-            return selected
-        if (
-            non_blocking
-            and selected.device.type == "cpu"
-            and device.type == "cuda"
-            and not selected.is_pinned()
-        ):
-            selected = selected.pin_memory()
-        return transfer_tensor(selected, device, non_blocking=non_blocking)
+        return _poca_gather_transfer(tensor,0,index_on(tensor.device),device,
+                                     non_blocking=non_blocking)
 
     selected_groupmate_counts = cache["groupmate_counts"][indices]
     max_groupmates = (
@@ -10434,10 +10465,12 @@ def _poca_dual_device_forward(
         with torch.cuda.device(device), torch.device(device):
             local_fixed = None
             if secondary_shard and actions is not None and forward_source is not None:
-                resident_fixed = forward_source[0].get("_dual_fixed_cache")
-                if resident_fixed is not None:
+                fixed_source = forward_source[0].get("_dual_fixed_cache")
+                if fixed_source is None:
+                    fixed_source = forward_source[0].get("_cpu_fixed_source")
+                if fixed_source is not None:
                     local_fixed = _select_poca_update_tensor_cache(
-                        resident_fixed,forward_source[1][start:end],device_override=device,
+                        fixed_source,forward_source[1][start:end],device_override=device,
                         non_blocking=True,defer_observations=True)
             _POCA_GROUP_BATCH_STATE.valid_rows = (
                 _poca_groupmate_valid_row_indices(cached["groupmate_counts"][start:end])
@@ -14115,10 +14148,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         """Incrementally register the next FIFO update on the existing CPU lanes."""
         plan = getattr(trainer,"_bees_poca_next_cache",None)
         if _poca_profile_pending() or trainer.update_buffer.num_experiences:
-            # A partial preview is useful only before admission starts.
-            # A complete preview must survive until the frozen FIFO handoff.
-            if plan and plan[0] is not None and getattr(plan[2],"_bees_observation_prefix",0):
-                _retire_poca_next_cache(trainer,plan)
+            # Do not extend a preview after admission begins. Both a full
+            # cache and a registered prefix remain useful if their exact
+            # FIFO identities survive the eventual frozen-buffer handoff.
             return
         if plan is False:
             return
@@ -14403,6 +14435,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             for field in group.fields)
         source = {
             "current_obs":[pool],"groupmate_counts":cache["groupmate_counts"],
+            "_bees_first_scalars_present":cache.get("_bees_first_scalars_present",False),
             "_dual_focal_presence":narrow(cache["_dual_focal_presence"]),
             "groupmate_obs":_PocaPackedGroupObs(fields,group.nbytes,
                 input_rows=group.input_rows,unique_rows=group.unique_rows,focal_ids=group.focal_ids),
@@ -15143,15 +15176,23 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             parts,actions,prepared_future = plan
             observations = getattr(frozen_buffer,"_bees_observation_chunks",None)
             actual_actions = getattr(frozen_buffer,"_bees_action_chunks",None)
-            if (parts is not None and not getattr(prepared_future,"_bees_observation_prefix",0)
+            prefix = getattr(prepared_future,"_bees_observation_prefix",None)
+            if (parts is not None and not prepared_future.cancelled()
                     and isinstance(frozen_buffer,_PocaPreparedUpdateBuffer)
                     and frozen_buffer._stock is None
                     and observations is not None and observations.rows==frozen_experiences
                     and actual_actions is not None
-                    and len(parts)==len(observations.chunks)==len(actions)==len(actual_actions)
+                    and len(parts)==len(actions)
+                    and len(observations.chunks)==len(actual_actions)
+                    and (len(parts)<=len(actual_actions) if prefix
+                         else len(parts)==len(actual_actions))
                     and all(a is b for a,b in zip(parts,observations.chunks))
                     and all(a is b for a,b in zip(actions,actual_actions))):
                 frozen_buffer._bees_prepared_update_future = prepared_future
+                if prefix:
+                    # The future owns registration of only these exact rows;
+                    # the optimizer extends it with the admitted suffix.
+                    frozen_buffer._bees_registered_prefix_parts = len(parts)
                 if not prepared_future.done():
                     trainer._bees_poca_next_cache = (None,None,prepared_future)
             else:
@@ -15552,9 +15593,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.dedup_input_rows = 0
         _POCA_TIMING_STATE.dedup_unique_rows = 0
 
-        prepared_static = None
+        prepared_static = registered_observations = None
         prepared_future = getattr(update_buffer,"_bees_prepared_update_future",None)
-        if prepared_future is not None:
+        prefix_parts = getattr(update_buffer,"_bees_registered_prefix_parts",0)
+        if prepared_future is not None and not prefix_parts:
             update_buffer._bees_prepared_update_future = None
             wait_started = time.perf_counter()
             # These exact rows have been admitted. Reuse the in-flight
@@ -15603,13 +15645,27 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         materialize_started = time.perf_counter()
         with learner_stage("ppo.materialize"):
+            if prefix_parts:
+                update_buffer._bees_prepared_update_future = None
+                update_buffer._bees_registered_prefix_parts = 0
+                registered = prepared_future.result()
+                prepared_future = None
+                if registered is not None:
+                    registered_observations = _poca_register_observation_prefix(
+                        registered,update_buffer._bees_observation_chunks.chunks[prefix_parts:])
+                    if (registered_observations is not None
+                            and registered_observations.rows!=buffer_length):
+                        raise RuntimeError("Registered PPO prefix differs from admitted rows.")
+                del registered
             tensor_cache = _build_poca_update_tensor_cache(
                 self.optimizer,
                 update_buffer,
                 normalized_advantages=normalized_advantages,
                 groupmate_counts=counts,prepared_loss_masks=loss_masks,
                 prepared_static=prepared_static,
+                registered_observations=registered_observations,
             )
+        del registered_observations
         if isinstance(update_buffer, _PocaPreparedUpdateBuffer):
             print("[Bees PPO prepared buffer] "
                   f"rows={buffer_length} "
@@ -17590,16 +17646,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             values, baselines, targets["old_values"], targets["old_baselines"],
                             targets["returns"], epsilon, masks,
                         )
+                        entropy_mean, entropy_stats = _poca_entropy_statistics(
+                            entropy, masks, include_objective=True)
                         objective = policy + 0.5 * (value + 0.5 * baseline) - (
                             (epsilon[3] if torch.is_tensor(epsilon) else
-                             _entropy_loss_scale(targets["beta"])) * ModelUtils.masked_mean(entropy[:, 0], masks)
+                             _entropy_loss_scale(targets["beta"])) * entropy_mean
                         )
                         if backward is None:
                             objective.backward()
                         else:
                             backward(objective)
                         return (policy.detach(), value.detach(), baseline.detach(),
-                                *_poca_entropy_statistics(entropy, masks))
+                                *entropy_stats)
                     finally:
                         _POLICY_DIMENSION_MASK_STATE.sample_weights = previous_weights
                         _POLICY_DIMENSION_MASK_STATE.global_mean_mass = previous_mean
