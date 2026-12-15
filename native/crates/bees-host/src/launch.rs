@@ -3761,7 +3761,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if library.is_file() {
                         let saves = default_native_user_save_root(folder);
                         env::set_current_dir(folder)?;
-                        return run_library(&library, &saves);
+                        let active = desktop_profile(&saves)?;
+                        return run_library(&library, &active, Some(&saves));
                     }
                 }
             }
@@ -4760,7 +4761,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             let save_root = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
             if args.next().is_some() { return Err(invalid(USAGE).into()); }
-            return run_library(&library, &save_root);
+            return run_library(&library, &save_root, None);
         }
         #[cfg(not(feature = "client"))]
         return Err(invalid("The native game library requires building with --features client").into());
@@ -12287,7 +12288,142 @@ fn restart_library_career(save_root: &Path, games: &[&NativeLibraryGame]) -> Res
 }
 
 #[cfg(feature = "client")]
-fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Error>> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopProfileSelection {
+    schema: u8,
+    path: PathBuf,
+}
+
+#[cfg(feature = "client")]
+fn desktop_profile_selection_file(default: &Path) -> PathBuf {
+    let mut name = default.as_os_str().to_os_string();
+    name.push(".active-profile.json");
+    PathBuf::from(name)
+}
+
+#[cfg(feature = "client")]
+fn desktop_profile(default: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let selection = desktop_profile_selection_file(default);
+    let loaded = (|| -> Result<PathBuf, Box<dyn Error>> {
+        let metadata = fs::symlink_metadata(&selection)?;
+        if !metadata.file_type().is_file() || metadata.len() > 4096 {
+            return Err(invalid("invalid desktop profile selection file").into());
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&selection)?.take(4097).read_to_end(&mut bytes)?;
+        if bytes.len() > 4096 { return Err(invalid("desktop profile selection is too large").into()); }
+        let selected: DesktopProfileSelection = serde_json::from_slice(&bytes)?;
+        if selected.schema != 1 || !selected.path.is_absolute() || !selected.path.is_dir() {
+            return Err(invalid("selected desktop profile is unavailable").into());
+        }
+        Ok(selected.path.canonicalize()?)
+    })();
+    match loaded {
+        Ok(path) => Ok(path),
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::NotFound) && !selection.exists() =>
+                Ok(default.to_owned()),
+        Err(error) => {
+            bees_host::presentation::show_library_notice("Profile selection unavailable", &[
+                error.to_string(), "Opening the default profile".into(),
+            ])?;
+            Ok(default.to_owned())
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn select_desktop_profile(default: &Path, selected: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let selection = desktop_profile_selection_file(default);
+    if let Some(path) = selected {
+        if let Some(parent) = selection.parent() { fs::create_dir_all(parent)?; }
+        bees_host::checkpoint_file::persist_atomic_json(&selection, &DesktopProfileSelection {
+            schema: 1, path: path.canonicalize()?,
+        })?;
+    } else {
+        match fs::remove_file(selection) {
+            Ok(()) => {},
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+fn export_library_profile(save_root: &Path) -> Result<(), Box<dyn Error>> {
+    use bees_host::presentation::{enter_profile_path, show_library_notice};
+    let parent = save_root.parent().unwrap_or(save_root);
+    let Some(destination) = enter_profile_path(parent, "New profile backup file path")? else {
+        return Ok(());
+    };
+    let result = (|| -> Result<u64, Box<dyn Error>> {
+        let source = save_root.canonicalize()?;
+        let destination = bees_host::checkpoint_file::canonical_writer_checkpoint_path(destination.clone())?;
+        if destination.starts_with(&source) {
+            return Err(invalid("profile backup must be outside the active profile").into());
+        }
+        Ok(native_profile_backup::write_local_profile(&source, &destination)?)
+    })();
+    match result {
+        Ok(bytes) => show_library_notice("Profile exported", &[
+            destination.display().to_string(), format!("{bytes} bytes written"),
+        ])?,
+        Err(error) => show_library_notice("Profile export failed", &[error.to_string()])?,
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
+fn restore_library_profile(save_root: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    use bees_host::presentation::{enter_profile_path, show_library_notice};
+    let parent = save_root.parent().unwrap_or(save_root);
+    let Some(source) = enter_profile_path(parent, "Profile backup file path")? else {
+        return Ok(None);
+    };
+    let Some(destination) = enter_profile_path(parent, "New profile folder path")? else {
+        return Ok(None);
+    };
+    let result = (|| -> Result<PathBuf, Box<dyn Error>> {
+        let destination = bees_host::checkpoint_file::canonical_writer_checkpoint_path(destination)?;
+        let active = save_root.canonicalize()?;
+        if destination.starts_with(&active) {
+            return Err(invalid("restore to a new folder outside the active profile").into());
+        }
+        native_profile_backup::restore_profile_file(&source, &destination)?;
+        Ok(destination)
+    })();
+    match result {
+        Ok(destination) => {
+            show_library_notice("Profile restored", &[
+                destination.display().to_string(),
+                "Opening restored profile".into(),
+            ])?;
+            Ok(Some(destination))
+        }
+        Err(error) => {
+            show_library_notice("Profile restore failed", &[error.to_string()])?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn run_library(library_path: &Path, save_root: &Path, desktop_default: Option<&Path>)
+    -> Result<(), Box<dyn Error>> {
+    let mut active = save_root.to_owned();
+    loop {
+        match run_library_profile(library_path, &active, desktop_default)? {
+            Some(next) => active = next,
+            None => return Ok(()),
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn run_library_profile(library_path: &Path, save_root: &Path, desktop_default: Option<&Path>)
+    -> Result<Option<PathBuf>, Box<dyn Error>> {
     use bees_host::presentation::{BattleMenuRow, select_library};
     use std::path::Component;
 
@@ -12962,6 +13098,18 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         });
         let unity_import_index = rows.len();
         rows.push(BattleMenuRow { title: "Import Unity Saves", status: "", unlocked: true });
+        let export_profile_index = rows.len();
+        rows.push(BattleMenuRow { title: "Export Native Profile", status: "", unlocked: true });
+        let restore_profile_index = rows.len();
+        rows.push(BattleMenuRow { title: "Restore Native Profile", status: "", unlocked: true });
+        let default_profile_index = desktop_default.map(|default| {
+            let index = rows.len();
+            rows.push(BattleMenuRow {
+                title: "Use Default Profile", status: "",
+                unlocked: desktop_profile_selection_file(default).exists() || save_root != default,
+            });
+            index
+        });
         let audio_settings_index = rows.len();
         rows.push(BattleMenuRow { title: "Audio Settings", status: "", unlocked: true });
         let control_settings_index = rows.len();
@@ -12969,6 +13117,37 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         menu_audio.load_preferences(audio_preferences.clone());
         menu_audio.play_menu_music();
         let Some(index) = select_library(&rows, &mut selected, launch_failed)? else { break };
+        if index == export_profile_index {
+            export_library_profile(save_root)?;
+            continue;
+        }
+        if index == restore_profile_index {
+            if let Some(restored) = restore_library_profile(save_root)? {
+                if let Some(default) = desktop_default {
+                    if let Err(error) = select_desktop_profile(default, Some(&restored)) {
+                        bees_host::presentation::show_library_notice("Profile selection was not saved", &[
+                            error.to_string(), "Opening restored profile for this session".into(),
+                        ])?;
+                    }
+                }
+                // Drop this profile's menu and cached assets before opening another.
+                return Ok(Some(restored));
+            }
+            continue;
+        }
+        if Some(index) == default_profile_index {
+            if let Some(default) = desktop_default {
+                match select_desktop_profile(default, None) {
+                    Ok(()) => {
+                        return Ok(Some(default.to_owned()));
+                    }
+                    Err(error) => bees_host::presentation::show_library_notice(
+                        "Could not select default profile", &[error.to_string()],
+                    )?,
+                }
+            }
+            continue;
+        }
         if index == commander_name_index {
             if let Some(name) = bees_host::presentation::enter_commander_name(
                 commander_name.as_deref().unwrap_or_default(),
@@ -13785,7 +13964,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             eprintln!("Could not open {game_title}: {error}");
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(feature = "client")]

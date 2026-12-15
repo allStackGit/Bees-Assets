@@ -85,11 +85,21 @@ pub fn choose_unity_save_folder(initial: &Path) -> Result<Option<PathBuf>, Box<d
 }
 
 fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
+    enter_path(current, None)
+}
+
+/// Enter a local path for a profile operation. The caller validates whether
+/// the operation requires an existing file or a new destination.
+pub fn enter_profile_path(current: &Path, prompt: &str) -> Result<Option<PathBuf>, minifb::Error> {
+    enter_path(current, Some(prompt))
+}
+
+fn enter_path(current: &Path, prompt: Option<&str>) -> Result<Option<PathBuf>, minifb::Error> {
     const WIDTH: usize = 800;
     const HEIGHT: usize = 480;
     const TEXT: [u8; 3] = [232, 240, 250];
     const MUTED: [u8; 3] = [155, 178, 206];
-    let mut window = Window::new("Bees | Unity save folder", WIDTH, HEIGHT, WindowOptions {
+    let mut window = Window::new("Bees | Local path", WIDTH, HEIGHT, WindowOptions {
         resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
     })?;
     window.set_target_fps(30);
@@ -129,6 +139,9 @@ fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
         mouse_down = pressed;
         if window.is_key_pressed(Key::Enter, KeyRepeat::No) && !value.trim().is_empty() {
             let path = current.join(value.trim());
+            if prompt.is_some() {
+                return Ok(Some(path));
+            }
             match path.canonicalize().and_then(|path| {
                 if fs::metadata(&path)?.is_dir() { Ok(path) } else { Err(io::ErrorKind::NotADirectory.into()) }
             }) {
@@ -137,7 +150,7 @@ fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
             }
         }
         pixels.fill(0x080e19);
-        text::draw_centered(&mut pixels, WIDTH, 76, "Open a folder", 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 76, prompt.unwrap_or("Open a folder"), 2, TEXT);
         let current_path = current.to_string_lossy();
         text::draw_centered(&mut pixels, WIDTH, 130, text::fit_tail(&current_path, WIDTH - 100), 1, MUTED);
         cursor.draw(&mut pixels, WIDTH, 50, 230, WIDTH - 100, &value, TEXT);

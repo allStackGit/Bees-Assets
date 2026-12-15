@@ -254,7 +254,7 @@ pub use multiplayer_menu::{choose_multiplayer_host, choose_multiplayer_join, Mul
 #[cfg(feature = "client")]
 mod import_menu;
 #[cfg(feature = "client")]
-pub use import_menu::choose_unity_save_folder;
+pub use import_menu::{choose_unity_save_folder, enter_profile_path};
 #[cfg(feature = "client")]
 mod remote_window;
 #[cfg(feature = "client")]
