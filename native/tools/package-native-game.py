@@ -75,6 +75,16 @@ PROTECTED_SOURCE_NAMES = {
 }
 
 
+def release_tree_ignore(folder: str, names: list[str]) -> list[str]:
+    """Keep local artifacts and redirected files out of training releases."""
+    ignored = [name for name in names if name in PROTECTED_SOURCE_NAMES or
+               name.endswith((".meta", ".pyc"))]
+    for name in names:
+        if name not in ignored and (Path(folder) / name).is_symlink():
+            raise ValueError(f"native release source is a symlink: {Path(folder) / name}")
+    return ignored
+
+
 
 def validate_portable_hivemind(value: dict | None) -> None:
     """Permit native gameplay's original HiveMind connection, never a saved session.
@@ -217,15 +227,11 @@ def package_native_training_runtime(
     native.mkdir(exist_ok=True)
     for name in ("Cargo.toml", "Cargo.lock"):
         shutil.copy2(ROOT / "native" / name, native / name)
-    shutil.copytree(
-        ROOT / "native" / "crates", native / "crates",
-        ignore=lambda folder, names: [
-            name for name in names if name in PROTECTED_SOURCE_NAMES or
-            name.endswith(".meta") or name.endswith(".pyc")
-        ],
-    )
-    shutil.copytree(ROOT / "native" / "assets", native / "assets")
-    shutil.copytree(ROOT / "native" / "examples", native / "examples")
+    for name in ("crates", "assets", "examples"):
+        source = ROOT / "native" / name
+        if source.is_symlink():
+            raise ValueError(f"native release source is a symlink: {source}")
+        shutil.copytree(source, native / name, ignore=release_tree_ignore)
     tools = native / "tools"
     tools.mkdir(exist_ok=True)
     for source in (ROOT / "native" / "tools").glob("*.py"):
