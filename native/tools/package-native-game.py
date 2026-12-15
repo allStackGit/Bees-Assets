@@ -899,7 +899,7 @@ def write_launchers(output: Path, binary_name: str,
 def create_manifest(
     output: Path, *, include_training: bool = False, audio_paths: list[Path] | None = None,
     dedicated_server: bool = False, original_source: dict | None = None,
-    steam_runtime: str | None = None,
+    steam_runtime: str | None = None, policy_runtime: bool = False,
 ) -> None:
     files = []
     for path in sorted(output.rglob("*")):
@@ -918,6 +918,7 @@ def create_manifest(
         "format": "bees-native-game-package",
         "version": 2,
         "training_runtime": include_training,
+        "policy_runtime": policy_runtime,
         "content": files,
         **({"dedicated_server": True} if dedicated_server else {}),
         **({"original_source": original_source} if original_source is not None else {}),
@@ -1315,6 +1316,12 @@ def verify_native_package(directory: Path) -> dict:
         raise ValueError("native release inventory does not match its files")
     if any(f"native/tools/{name}" not in expected for name in RELEASE_TOOL_SOURCES):
         raise ValueError("native release lacks required verification tools")
+    policy_runtime = manifest.get("policy_runtime", False)
+    if type(policy_runtime) is not bool:
+        raise ValueError("invalid native policy runtime marker")
+    if policy_runtime and any(name not in expected for name in
+                              POLICY_WORKER_SOURCES + MLAGENTS_ACTOR_SOURCES + DEPLOYED_GAME_SOURCES):
+        raise ValueError("native release lacks its declared policy and deployment runtime")
     for name, (size, digest) in expected.items():
         file = directory / name
         if file.stat().st_size != size:
@@ -1654,7 +1661,7 @@ def main() -> None:
     parser.add_argument("--challenge-unlock-after",
                         help="main packaged CAMPAIGN:MISSION that unlocks the additional Challenge")
     parser.add_argument("--include-policies", action="store_true",
-                        help="include SHA-verified model manifests, weights and the native worker")
+                        help="include verified policies and the runtime for installing deployed champions")
     parser.add_argument("--include-training", action="store_true",
                         help="ship the canonical native Rust workspace, Python learner and Hub bridge for Train Saved Fleet")
     parser.add_argument("--rollout-binary", type=Path,
@@ -1779,7 +1786,7 @@ def main() -> None:
                 copied_manifests=exported_manifests,
             )
             policy_used |= challenge_policy_used
-        if policy_used:
+        if policy_used or args.include_policies:
             package_policy_runtime(staging)
         if args.include_training:
             package_native_training_runtime(staging, rollout_binary, manifest_binary)
@@ -1802,7 +1809,8 @@ def main() -> None:
         create_manifest(staging, include_training=args.include_training,
                         audio_paths=[relative for _, relative in audio],
                         dedicated_server=server_binary is not None, original_source=original_source,
-                        steam_runtime=steam_runtime[1] if steam_runtime is not None else None)
+                        steam_runtime=steam_runtime[1] if steam_runtime is not None else None,
+                        policy_runtime=bool(policy_used or args.include_policies))
         # A release is only discoverable once all playable scenes, model
         # assets and optional learner/source dependencies have passed the
         # same complete inventory verifier used by a receiving computer.
