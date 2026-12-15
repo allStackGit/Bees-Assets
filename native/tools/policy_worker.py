@@ -793,13 +793,23 @@ class InferenceOutputBuffers:
         rows = len(indices)
         obs = self.gathered_observations
         mask = self.gathered_allowed
-        if (obs is None or obs.shape[0] < rows or obs.shape[1:] != observations.shape[1:] or
-                obs.dtype != observations.dtype or mask.shape[1:] != allowed.shape[1:] or
-                mask.dtype != allowed.dtype):
+        compatible = (
+            obs is not None and obs.shape[1:] == observations.shape[1:] and
+            obs.dtype == observations.dtype and mask.shape[1:] == allowed.shape[1:] and
+            mask.dtype == allowed.dtype
+        )
+        if not compatible or obs.shape[0] < rows:
+            capacity = rows
+            if compatible:
+                # Grow gradually for fluctuating routes, while limiting
+                # spare storage for the wide observation rows to 64 MiB.
+                row_bytes = max(1, observations[0:1].nbytes + allowed[0:1].nbytes)
+                growth = min(max(1, obs.shape[0] // 2), max(1, (64 << 20) // row_bytes))
+                capacity = max(rows, min(MAX_BATCH_ROWS, len(observations), obs.shape[0] + growth))
             self.gathered_observations = self.gathered_allowed = None
             obs = mask = None
-            obs = np.empty((rows, *observations.shape[1:]), dtype=observations.dtype)
-            mask = np.empty((rows, *allowed.shape[1:]), dtype=allowed.dtype)
+            obs = np.empty((capacity, *observations.shape[1:]), dtype=observations.dtype)
+            mask = np.empty((capacity, *allowed.shape[1:]), dtype=allowed.dtype)
             self.gathered_observations, self.gathered_allowed = obs, mask
         # Indices come from flatnonzero on this batch, so they are in range.
         # Clip mode lets NumPy write directly to out without a full temporary.
