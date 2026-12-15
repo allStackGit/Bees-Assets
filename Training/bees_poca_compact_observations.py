@@ -1111,6 +1111,25 @@ class SegmentedCompactObservationPool(CompactObservationPool):
         result._row_owner_ref = None
         return result
 
+    def slice_rows(self,start,stop):
+        """Borrow a contiguous logical range from the same physical cohort."""
+        if not 0<=start<=stop<=len(self):
+            raise ValueError("Invalid compact cohort row range.")
+        selected = slice(start,stop)
+        result = type(self).__new__(type(self))
+        result.pools = self.pools
+        result.width = self.width
+        result.blocks = self.blocks
+        result.source = self.source[selected]
+        result.rows = self.rows[selected]
+        result.offsets = self.offsets[start:stop+1]-self.offsets[start]
+        result.weapon_index = (None if self.weapon_index is None else
+                               self.weapon_index.subset(selected))
+        result.feature_counts = (None if self.feature_counts is None else
+                                 self.feature_counts[selected])
+        result._row_owner_ref = None
+        return result
+
     @property
     def device(self):
         return torch.device("cpu")
