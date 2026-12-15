@@ -3609,6 +3609,7 @@ class _PocaPreparedUpdateBuffer:
         # Allocate only for the admitted buffer, not speculative lookahead.
         self._target_capacity = int(target_capacity)
         self._target_storage = None
+        self._target_tensor = None
         self._target_rows = 0
         self._records = []
         self._stock = None
@@ -3699,14 +3700,18 @@ class _PocaPreparedUpdateBuffer:
                 # on GPU jobs instead of repacking at update promotion.
                 from mlagents.torch_utils import default_device, torch
                 shape = (len(keys)+3, capacity)
+                # Preserve the actual torch allocation context through
+                # DMA, not a tensor recreated from an offset NumPy view.
+                self._target_tensor = None
                 if default_device().type == "cuda":
                     try:
-                        self._target_storage = torch.empty(
-                            shape,dtype=torch.float32,device="cpu",pin_memory=True).numpy()
+                        self._target_tensor = torch.empty(
+                            shape,dtype=torch.float32,device="cpu",pin_memory=True)
                     except RuntimeError:
-                        self._target_storage = np.empty(shape,dtype=np.float32)
-                else:
-                    self._target_storage = np.empty(shape,dtype=np.float32)
+                        pass
+                if self._target_tensor is None:
+                    self._target_tensor = torch.empty(shape,dtype=torch.float32,device="cpu")
+                self._target_storage = self._target_tensor.numpy()
                 if old is not None:
                     self._target_storage[:len(keys), :before] = old[:len(keys), :before]
             if finalized_targets is not None:
@@ -3738,6 +3743,7 @@ class _PocaPreparedUpdateBuffer:
         except (KeyError, ValueError, MemoryError):
             # The retained records remain the exact compatibility source.
             self._target_storage = None
+            self._target_tensor = None
             self._target_rows = -1
 
     def target_column(self, key):
@@ -3779,13 +3785,13 @@ class _PocaPreparedUpdateBuffer:
         if movement is not None:
             np.copyto(storage[6,:size],movement.numpy())
             names.append((None,"movement_activity"))
-        host = storage[1:1+len(names),:size]
+        host = self._target_tensor[1:1+len(names),:size]
         # This is a descriptor of existing field storage, not a second
         # tensor cache. It is intentionally not counted twice in admission.
         cache["_admitted_scalar_pack"] = (host,tuple(names))
         for i,(parent,key) in enumerate(names):
             owner = cache if parent is None else cache[parent]
-            owner[key] = torch.from_numpy(host[i])
+            owner[key] = host[i]
 
     def materialize(self):
         """Build the stock representation only at a compatibility boundary."""
@@ -3844,6 +3850,7 @@ class _PocaPreparedUpdateBuffer:
         self._records.clear()
         self._stock = None
         self._target_storage = None
+        self._target_tensor = None
         self._target_rows = -1
 
     def reset_agent(self):
@@ -6168,7 +6175,9 @@ def _poca_tensor_cache_nbytes(value) -> int:
             seen.add(identity)
             return int(item.numel()) * int(item.element_size())
         if isinstance(item, dict):
-            return sum(visit(child) for child in item.values())
+            # The admitted pack aliases scalar fields already counted.
+            return sum(visit(child) for key,child in item.items()
+                       if key!="_admitted_scalar_pack")
         if isinstance(item, (list, tuple)):
             return sum(visit(child) for child in item)
         return 0
@@ -6183,7 +6192,7 @@ def _poca_promote_fixed_scalar_pack(source,promoted,device,*,critic_spans=None):
     admitted = source.get("_admitted_scalar_pack")
     if admitted is not None and not critic_spans:
         host,names = admitted
-        packed = transfer_tensor(torch.from_numpy(host),device,non_blocking=True)
+        packed = transfer_tensor(host,device,non_blocking=host.is_pinned())
         rows = {}
         for index,(parent,key) in enumerate(names):
             owner = promoted if parent is None else promoted[parent]
