@@ -3333,6 +3333,14 @@ def _evaluate_poca_trajectory_batch(
         _POCA_GROUP_BATCH_STATE.encoded_cache = None
 
 
+def _poca_append_policy_segment(segments,start,end,collected):
+    """Coalesce adjacent experience from the same learner version."""
+    if segments and segments[-1][1]==start and segments[-1][2]==collected:
+        segments[-1] = (segments[-1][0],end,collected)
+    else:
+        segments.append((start,end,collected))
+
+
 def _poca_finish_episode_reward_stats(trainer, agent_id):
     """Stock episode statistics retain zero entries for retired episode IDs."""
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
@@ -3535,7 +3543,7 @@ def _complete_poca_trajectory(
         segments = getattr(trainer.update_buffer, '_bees_policy_segments', None)
         if segments is None:
             segments = trainer.update_buffer._bees_policy_segments = []
-        segments.append((before, after, collected))
+        _poca_append_policy_segment(segments,before,after,collected)
 
     if trajectory.done_reached:
         _poca_finish_episode_reward_stats(trainer, agent_id)
@@ -4084,7 +4092,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
         actions.append(action)
         collected = getattr(trajectory, "collection_learner_update", None)
         if type(collected) is int and segments is not None:
-            segments.append((before + lo, before + hi, collected))
+            _poca_append_policy_segment(segments,before+lo,before+hi,collected)
         buffer._bees_prepared_actions = None
         buffer._bees_prepared_observations = None
         buffer._bees_completed_observation_rows = None
@@ -14462,11 +14470,33 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                            cache_metrics=cache_metrics)
         return True
 
-    def _poca_policy_age_rows(update_buffer):
+    def _poca_policy_age_rows(update_buffer, *, sample_rows=False):
         import numpy as np
-        from bees_hub_live_metrics import completed_ppo_work, policy_lag_buckets
+        from bees_hub_live_metrics import completed_ppo_work, policy_lag_buckets, policy_lag_bucket
         index = completed_ppo_work()['completed_ppo_updates']
-        ages = np.full(update_buffer.num_experiences, -1, dtype=np.int64)
+        sample_rows = sample_rows and (index<4 or index%16==0)
+        size = update_buffer.num_experiences
+        segments = getattr(update_buffer,'_bees_policy_segments',())
+        counts = dict.fromkeys(policy_lag_buckets(),0)
+        # On ordinary updates only the counts are published. Do not
+        # allocate a row-age vector and twelve index arrays for telemetry.
+        if not sample_rows:
+            cursor = 0
+            counts["unknown"] = size
+            for start,end,collected in segments:
+                if not (0<=start<=end<=size and 0<=collected<=index):
+                    continue
+                if start<cursor:
+                    # Preserve last-writer semantics for unusual stock
+                    # callers; the native append contract is ordered.
+                    break
+                length = end-start
+                counts[policy_lag_bucket(index-collected)] += length
+                counts["unknown"] -= length
+                cursor = end
+            else:
+                return index+1,counts,None
+        ages = np.full(size, -1, dtype=np.int64)
         for start, end, collected in getattr(update_buffer, '_bees_policy_segments', ()):
             if 0 <= start <= end <= len(ages) and 0 <= collected <= index:
                 ages[start:end] = index - collected
@@ -14483,7 +14513,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             else:
                 rows = np.flatnonzero(ages == int(bucket))
             groups[bucket] = rows
-        return index + 1, groups
+        return index+1,{bucket:len(rows) for bucket,rows in groups.items()},(
+            groups if sample_rows else None)
 
     def _sample_poca_policy_lag(self, update_buffer, tensor_cache, batch_size, index, groups):
         """Bounded, fixed-weight actor gradient and action-ratio samples by learner age."""
@@ -14916,12 +14947,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_hub_live_metrics import configured as metrics_configured
             lag_counts = lag_probe = None
             if metrics_configured():
-                lag_index, lag_groups = _poca_policy_age_rows(update_buffer)
+                lag_index, counts, lag_groups = _poca_policy_age_rows(
+                    update_buffer,sample_rows=tensor_cache is not None and self.policy.sequence_length==1)
                 lag_counts = {'policy_lag_counts_update': lag_index,
-                              **{f'policy_lag_{bucket}_ppo_experiences': len(rows)
-                                 for bucket, rows in lag_groups.items()}}
-                lag_probe = _sample_poca_policy_lag(self, update_buffer, tensor_cache, batch_size,
-                                                    lag_index, lag_groups)
+                              **{f'policy_lag_{bucket}_ppo_experiences': count
+                                 for bucket,count in counts.items()}}
+                if lag_groups is not None:
+                    lag_probe = _sample_poca_policy_lag(self,update_buffer,tensor_cache,
+                                                        batch_size,lag_index,lag_groups)
                 del lag_groups
             for _epoch_index in range(num_epoch):
                 _POCA_UPDATE_CACHE_STATE.actor_update = True
