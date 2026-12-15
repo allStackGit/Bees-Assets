@@ -723,8 +723,8 @@ class InferenceOutputBuffers:
     """Retain action and mask arrays across batches, not model-owned state.
 
     The binary protocol writes each completed frame before reading the next
-    request. A per-worker buffer can therefore be reused without copying
-    observations, retaining episode data or changing action ownership.
+    request. A per-worker buffer can therefore be reused without retaining
+    episode data or changing action ownership.
     """
 
     def __init__(self):
@@ -733,6 +733,8 @@ class InferenceOutputBuffers:
         self.discrete = np.empty((0, DISCRETE), dtype=np.uint8)
         self.allowed = np.empty((0, MASK_WIDTH), dtype="<f4")
         self.row_indices = np.empty(0, dtype=np.intp)
+        self.gathered_observations = None
+        self.gathered_allowed = None
         self.behavior = None
         self.action_growths = 0
         self.behavior_allocations = 0
@@ -781,6 +783,25 @@ class InferenceOutputBuffers:
         if zero_nonlearner:
             current.fill(0)
         return current
+
+    def gather_inputs(self, observations, allowed, indices):
+        """Reuse host storage for noncontiguous model routes until readback."""
+        rows = len(indices)
+        obs = self.gathered_observations
+        mask = self.gathered_allowed
+        if (obs is None or obs.shape[0] < rows or obs.shape[1:] != observations.shape[1:] or
+                obs.dtype != observations.dtype or mask.shape[1:] != allowed.shape[1:] or
+                mask.dtype != allowed.dtype):
+            self.gathered_observations = self.gathered_allowed = None
+            obs = mask = None
+            obs = np.empty((rows, *observations.shape[1:]), dtype=observations.dtype)
+            mask = np.empty((rows, *allowed.shape[1:]), dtype=allowed.dtype)
+            self.gathered_observations, self.gathered_allowed = obs, mask
+        # Indices come from flatnonzero on this batch, so they are in range.
+        # Clip mode lets NumPy write directly to out without a full temporary.
+        np.take(observations, indices, axis=0, out=obs[:rows], mode="clip")
+        np.take(allowed, indices, axis=0, out=mask[:rows], mode="clip")
+        return obs[:rows], mask[:rows]
 
 
 def collect_predictions(
@@ -859,7 +880,11 @@ def collect_predictions(
             first, last = int(indices[0]), int(indices[-1])
             if last - first + 1 == count:
                 indices = slice(first, last + 1)
-            sub_obs, sub_mask = observations[indices], allowed[indices]
+                sub_obs, sub_mask = observations[indices], allowed[indices]
+            elif output_buffers is not None:
+                sub_obs, sub_mask = output_buffers.gather_inputs(observations, allowed, indices)
+            else:
+                sub_obs, sub_mask = observations[indices], allowed[indices]
         # Only fixed evaluation requests full latency coverage. Ordinary
         # gameplay and training do not time every individual model call.
         started = perf_counter_ns() if forward_timings is not None else None
@@ -931,6 +956,9 @@ def collect_predictions(
             raise ValueError("discrete output cannot be represented as u8")
         continuous[indices] = np.asarray(out_cont, dtype="<f4")
         discrete[indices] = np.asarray(out_disc, dtype=np.uint8)
+        # The backend has completed readback. Do not retain the previous
+        # gathered views while the next model grows the shared workspace.
+        del sub_obs, sub_mask
     if np.any(discrete[:, :5] > 1) or np.any(discrete[:, 5] > 4):
         raise ValueError("out-of-range discrete branch")
     if rows <= 3:
