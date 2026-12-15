@@ -4804,7 +4804,7 @@ def _poca_transform_selected_minibatch(value, tensor_transform):
     """Apply one tensor transform while preserving AgentAction/container shape."""
 
     import torch
-    from mlagents.trainers.torch_entities.agent_action import AgentAction
+    from bees_native_poca_optimizer import NativePocaAction
 
     if isinstance(value, torch.Tensor):
         return tensor_transform(value)
@@ -4824,7 +4824,11 @@ def _poca_transform_selected_minibatch(value, tensor_transform):
                     )
             fields.append(tuple(positions))
         return _PocaPreparedGroupObs(fields, value.batch_size)
-    if isinstance(value, AgentAction):
+    # Legacy actions can only exist after their module has been imported.
+    # Native minibatches must work with the standalone learner dependencies.
+    legacy_actions = sys.modules.get("mlagents.trainers.torch_entities.agent_action")
+    legacy_action_type = getattr(legacy_actions, "AgentAction", ())
+    if isinstance(value, NativePocaAction) or isinstance(value, legacy_action_type):
         continuous = (
             None
             if value.continuous_tensor is None
@@ -4835,7 +4839,7 @@ def _poca_transform_selected_minibatch(value, tensor_transform):
             if value.discrete_list is None
             else [tensor_transform(item) for item in value.discrete_list]
         )
-        return AgentAction(continuous, discrete)
+        return type(value)(continuous, discrete)
     if isinstance(value, dict):
         return {
             key: _poca_transform_selected_minibatch(child, tensor_transform)
