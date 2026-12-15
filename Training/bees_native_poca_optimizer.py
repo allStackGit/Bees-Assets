@@ -632,6 +632,7 @@ def native_poca_complete_trajectory(
     )
 
     global_advantages = None
+    advantage_count = 0
     for name, reward_signal in reward_signals.items():
         rewards = buffer[(RewardPrefix.REWARDS, name)]
         reward_total = reward_signal.evaluate_into(buffer, rewards)
@@ -673,6 +674,7 @@ def native_poca_complete_trajectory(
                 out=global_advantages,
                 casting="unsafe",
             )
+        advantage_count += 1
     np.divide(
         global_advantages,
         np.float32(advantage_count),
