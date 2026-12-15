@@ -556,8 +556,13 @@ class SecondaryLearnerLease:
         if self.guard is not None and self._inference_waiting():
             self.close()
         if self.guard is None:
-            if self._inference_waiting():
-                self._clear_handoff()
+            # Inference has priority on an unrequested device. Announce the
+            # learner's pending turn rather than dropping it. Once announced,
+            # retry the nonblocking GPU lock even while inference is waiting:
+            # the inference owner has yielded at its cohort boundary and
+            # waits for this request to clear before starting another cohort.
+            if self._demand is None and self._inference_waiting():
+                self._request_handoff()
                 yield False
                 return
             guard = try_gpu_slot(self.path, 1)
