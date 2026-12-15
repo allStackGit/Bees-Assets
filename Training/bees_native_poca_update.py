@@ -164,7 +164,6 @@ def native_poca_update_policy(self):
     # factorized-critic experiment must never silently change PPO semantics.
     if getattr(self.optimizer, "_bees_factorized_poca", False):
         raise RuntimeError("Retired factorized MA-POCA critic is not supported")
-    factorized_poca = False
     group_observation_width = BEES_OBSERVATION_SIZE
 
     batch_size = (
@@ -232,11 +231,6 @@ def native_poca_update_policy(self):
         "advantage_normalization",
         normalization_finished - normalization_started,
     )
-    if factorized_poca and tensor_cache is None:
-        raise RuntimeError(
-            "Bees factorized POCA requires the cached feed-forward "
-            "minibatch path; refusing to fall back to full group observations."
-        )
     # The cached optimizer will not read these source rows again. Release
     # them before optional GPU promotion so source, CPU cache, and GPU cache
     # do not all remain live through the transfer peak.
@@ -324,7 +318,7 @@ def native_poca_update_policy(self):
             f"critic_batch={batch_size} epochs={num_epoch} "
             f"actor_epochs={num_epoch} critic_epochs={num_epoch} "
             f"minibatches={total_minibatches} "
-            f"factorized={'on' if factorized_poca else 'off'} "
+            "factorized=off "
             f"group_width={group_observation_width} "
             f"sync_cleanup={'on' if execution_options.effective_sync_cleanup else 'off'} "
             f"stream_shards={execution_options.stream_shards} "
@@ -452,7 +446,6 @@ def native_poca_update_policy(self):
                 ) & 0xffffffff
                 np.random.seed(epoch_seed)
                 random.seed(epoch_seed)
-            _POCA_UPDATE_CACHE_STATE.actor_update = True
             current_batch_size = shard_batch_size
             current_n_sequences = max(
                 int(
@@ -685,7 +678,6 @@ def native_poca_update_policy(self):
         _POCA_UPDATE_CACHE_STATE.cache = None
         _POCA_UPDATE_CACHE_STATE.indices = None
         _POCA_UPDATE_CACHE_STATE.minibatch = None
-        _POCA_UPDATE_CACHE_STATE.actor_update = True
         try:
             _finish_poca_one_update_profile(operator_profiler)
             hardware_loop_seconds = (
@@ -1070,9 +1062,6 @@ def profiled_poca_update(self, batch, num_sequences):
         return loss
 
     cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
-    actor_update = bool(
-        getattr(_POCA_UPDATE_CACHE_STATE, "actor_update", True)
-    )
 
     started = time.perf_counter()
     decay_lr = self.decay_learning_rate.get_value(self.policy.get_current_step())
@@ -1250,7 +1239,6 @@ def profiled_poca_update(self, batch, num_sequences):
 
     if (
         _native_poca_distributed_context()[1] == 1
-        and actor_update
         and not getattr(self, "_bees_factorized_poca", False)
         and cached is not None
         and not memories
@@ -1279,46 +1267,41 @@ def profiled_poca_update(self, batch, num_sequences):
             _POCA_TIMING_STATE.parallel_streams = ()
             return graph_update
 
-    parallel_forward = (
-        _poca_parallel_forward(
-            self,
-            current_obs,
-            actions,
-            act_masks,
-            groupmate_obs,
-            groupmate_actions,
-            memories,
-            value_memories,
-            baseline_memories,
-            cached,
-        )
-        if actor_update
-        else None
+    parallel_forward = _poca_parallel_forward(
+        self,
+        current_obs,
+        actions,
+        act_masks,
+        groupmate_obs,
+        groupmate_actions,
+        memories,
+        value_memories,
+        baseline_memories,
+        cached,
     )
     if parallel_forward is None:
         log_probs = None
         entropy = None
-        if actor_update:
-            started = time.perf_counter()
-            cuda_timing = _poca_cuda_timing_begin("actor_get_stats")
-            nvtx = _poca_nsight_begin("Bees:actor_forward")
-            try:
-                run_out = self.policy.actor.get_stats(
-                    current_obs,
-                    actions,
-                    masks=act_masks,
-                    memories=memories,
-                    sequence_length=self.policy.sequence_length,
-                )
-            finally:
-                _poca_nsight_end(nvtx)
-            _poca_cuda_timing_end(cuda_timing)
-            log_probs = run_out["log_probs"]
-            entropy = run_out["entropy"]
-            _poca_record_timing(
-                "actor_get_stats",
-                time.perf_counter() - started,
+        started = time.perf_counter()
+        cuda_timing = _poca_cuda_timing_begin("actor_get_stats")
+        nvtx = _poca_nsight_begin("Bees:actor_forward")
+        try:
+            run_out = self.policy.actor.get_stats(
+                current_obs,
+                actions,
+                masks=act_masks,
+                memories=memories,
+                sequence_length=self.policy.sequence_length,
             )
+        finally:
+            _poca_nsight_end(nvtx)
+        _poca_cuda_timing_end(cuda_timing)
+        log_probs = run_out["log_probs"]
+        entropy = run_out["entropy"]
+        _poca_record_timing(
+            "actor_get_stats",
+            time.perf_counter() - started,
+        )
 
         started = time.perf_counter()
         cuda_timing = _poca_cuda_timing_begin("critic_pass")
@@ -1381,63 +1364,59 @@ def profiled_poca_update(self, batch, num_sequences):
     value_denominator = getattr(
         _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
     ) if distributed_update else None
-    if actor_update:
-        if distributed_update:
-            _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-        if native_buffer:
-            dimension_mask = getattr(
-                _POLICY_DIMENSION_MASK_STATE, "mask", None,
-            )
-            sample_weights = getattr(
-                _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
-            )
-            policy_loss, policy_denominator = native_poca_policy_loss(
-                advantages,
-                log_probs,
-                old_log_probs,
-                loss_masks,
-                decay_eps,
-                dimension_mask=dimension_mask,
-                sample_weights=sample_weights,
-            )
-            _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = (
-                policy_denominator
-            )
-        else:
-            policy_loss = ModelUtils.trust_region_policy_loss(
-                advantages,
-                log_probs,
-                old_log_probs,
-                loss_masks,
-                decay_eps,
-            )
-        policy_denominator = getattr(
-            _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
-        ) if distributed_update else None
-        if distributed_update:
-            _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
-        if native_buffer:
-            entropy_mean, entropy_denominator = native_poca_weighted_mean(
-                entropy,
-                loss_masks,
-                sample_weights=getattr(
-                    _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
-                ),
-            )
-            _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = (
-                entropy_denominator
-            )
-        else:
-            entropy_mean = ModelUtils.masked_mean(entropy, loss_masks)
-        entropy_denominator = getattr(
-            _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
-        ) if distributed_update else None
+    if distributed_update:
+        _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
+    if native_buffer:
+        dimension_mask = getattr(
+            _POLICY_DIMENSION_MASK_STATE, "mask", None,
+        )
+        sample_weights = getattr(
+            _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
+        )
+        policy_loss, policy_denominator = native_poca_policy_loss(
+            advantages,
+            log_probs,
+            old_log_probs,
+            loss_masks,
+            decay_eps,
+            dimension_mask=dimension_mask,
+            sample_weights=sample_weights,
+        )
+        _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = (
+            policy_denominator
+        )
     else:
-        policy_loss = value_loss_value.detach().new_zeros(())
+        policy_loss = ModelUtils.trust_region_policy_loss(
+            advantages,
+            log_probs,
+            old_log_probs,
+            loss_masks,
+            decay_eps,
+        )
+    policy_denominator = getattr(
+        _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
+    ) if distributed_update else None
+    if distributed_update:
+        _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
+    if native_buffer:
+        entropy_mean, entropy_denominator = native_poca_weighted_mean(
+            entropy,
+            loss_masks,
+            sample_weights=getattr(
+                _POLICY_DIMENSION_MASK_STATE, "sample_weights", None,
+            ),
+        )
+        _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = (
+            entropy_denominator
+        )
+    else:
+        entropy_mean = ModelUtils.masked_mean(entropy, loss_masks)
+    entropy_denominator = getattr(
+        _POLICY_DIMENSION_MASK_STATE, "last_loss_denominator", None,
+    ) if distributed_update else None
     if distributed_update:
         denominators = [baseline_denominator, value_denominator]
-        if actor_update:
-            denominators.extend([policy_denominator, entropy_denominator])
+        denominators.extend([policy_denominator, entropy_denominator])
         factors = (
             native_poca_global_loss_scales(self, denominators)
             if native_buffer else
@@ -1445,22 +1424,17 @@ def profiled_poca_update(self, batch, num_sequences):
         )
         baseline_loss = baseline_loss * factors[0]
         value_loss_value = value_loss_value * factors[1]
-        if actor_update:
-            policy_loss = policy_loss * factors[2]
-            entropy_mean = entropy_mean * factors[3]
-    if actor_update:
-        loss = (
-            policy_loss
-            + 0.5 * (value_loss_value + 0.5 * baseline_loss)
-            - decay_bet * entropy_mean
-        )
-    else:
-        loss = 0.5 * (value_loss_value + 0.5 * baseline_loss)
+        policy_loss = policy_loss * factors[2]
+        entropy_mean = entropy_mean * factors[3]
+    loss = (
+        policy_loss
+        + 0.5 * (value_loss_value + 0.5 * baseline_loss)
+        - decay_bet * entropy_mean
+    )
     _poca_record_timing("losses", time.perf_counter() - started)
 
     graph_eligible = bool(
         _native_poca_distributed_context()[1] == 1
-        and actor_update
         and not getattr(self, "_bees_factorized_poca", False)
         and _poca_cuda_graph_minibatch_eligible(cached)
     )
@@ -1527,8 +1501,7 @@ def profiled_poca_update(self, batch, num_sequences):
         "Policy/Epsilon": decay_eps,
         "Policy/Beta": decay_bet,
     }
-    if actor_update:
-        update_stats["Losses/Policy Loss"] = policy_stat
+    update_stats["Losses/Policy Loss"] = policy_stat
     _poca_record_timing("stats", time.perf_counter() - started)
     return update_stats
 
