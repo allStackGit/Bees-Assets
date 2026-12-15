@@ -6236,8 +6236,10 @@ class _PocaStagedActionStorage:
             # Keep the native gather's trailing element axis from allocation.
             # Reshaping a one-row strided span can invent incompatible strides.
             lookup = np.zeros((width,self.capacity,1),dtype=np.int32)
-            if old_width:
-                lookup[:old_width] = self.group_lookup
+            if old_width and self.cursor:
+                # Preserve only rows belonging to the current FIFO buffer.
+                # Reused capacity contains stale rows from the prior update.
+                lookup[:old_width, :self.cursor] = self.group_lookup[:, :self.cursor]
         if capacity!=old_rows:
             tables = (np.empty((capacity,11),dtype=np.float32),
                       np.empty((capacity,11),dtype=np.int64))
