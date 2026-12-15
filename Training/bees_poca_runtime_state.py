@@ -314,72 +314,28 @@ def _poca_cgroup_memory_remaining_bytes():
 
     if not sys.platform.startswith("linux"):
         return None
-    try:
-        memberships = []
-        with open("/proc/self/cgroup", encoding="ascii") as stream:
-            for line in stream:
-                hierarchy, controllers, path = line.rstrip("\n").split(":", 2)
-                if hierarchy == "0" and not controllers:
-                    memberships.append(("v2", path))
-                elif "memory" in controllers.split(","):
-                    memberships.append(("v1", path))
-        if not memberships:
-            return None
+    from pathlib import Path
+    from bees_cgroup import linux_cgroup_directories
 
-        headrooms = []
-        for controller, membership in memberships:
-            root = (
-                "/sys/fs/cgroup" if controller == "v2"
-                else "/sys/fs/cgroup/memory"
-            )
-            target = os.path.normpath(
-                os.path.join(root, membership.lstrip("/")),
-            )
-            if os.path.commonpath((root, target)) != root:
-                continue
-            maximum_name = (
-                "memory.max" if controller == "v2"
-                else "memory.limit_in_bytes"
-            )
-            current_name = (
-                "memory.current" if controller == "v2"
-                else "memory.usage_in_bytes"
-            )
-            # A leaf can have an unlimited local setting while a parent
-            # limits the entire subtree. Apply the tightest visible limit
-            # for both cgroup layouts before selecting a full-update cache.
-            directories = [target]
-            parent = target
-            while parent != root:
-                parent = os.path.dirname(parent)
-                directories.append(parent)
-            remaining = None
-            for directory in directories:
-                try:
-                    with open(
-                        os.path.join(directory, maximum_name),
-                        encoding="ascii",
-                    ) as stream:
-                        maximum = stream.read().strip()
-                    if maximum == "max":
-                        continue
-                    with open(
-                        os.path.join(directory, current_name),
-                        encoding="ascii",
-                    ) as stream:
-                        current = int(stream.read().strip())
-                except OSError:
-                    continue
-                headroom = max(0, int(maximum) - current)
-                remaining = (
-                    headroom if remaining is None
-                    else min(remaining, headroom)
-                )
-            if remaining is not None:
-                headrooms.append(remaining)
-        return min(headrooms) if headrooms else None
-    except (OSError, ValueError):
+    try:
+        groups = Path("/proc/self/cgroup").read_text(encoding="ascii")
+        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except OSError:
         return None
+    headrooms = []
+    for unified, directory in linux_cgroup_directories(groups, mounts, "memory"):
+        maximum_name = "memory.max" if unified else "memory.limit_in_bytes"
+        current_name = "memory.current" if unified else "memory.usage_in_bytes"
+        try:
+            maximum = (directory / maximum_name).read_text(encoding="ascii").strip()
+            if maximum == "max":
+                continue
+            current = int((directory / current_name).read_text(encoding="ascii").strip())
+            headrooms.append(max(0, int(maximum) - current))
+        except (OSError, ValueError):
+            continue
+    return min(headrooms) if headrooms else None
+
 
 def _poca_available_ram_bytes():
     """Use the tightest host, cgroup, or Hub Job Object memory headroom."""

@@ -323,6 +323,7 @@ NATIVE_LEARNER_SOURCES = (
     "native/tools/native_device_config.py",
     "native/tools/native_mission_contract.py",
     "Training/bees_cpu_budget.py",
+    "Training/bees_cgroup.py",
     "Training/bees_native_actor.py",
     "Training/bees_native_critic.py",
     "Training/bees_native_policy_contract.py",
