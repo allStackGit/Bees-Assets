@@ -3141,7 +3141,7 @@ def _poca_staged_value_source(parts, counts, limits):
                 "_dual_focal_presence": {name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
-    except (MemoryError, RuntimeError):
+    except MemoryError:
         return segmented_source()
 
 
@@ -4294,7 +4294,7 @@ def _try_complete_prepared_mc_cohort(trainer, trajectories, buffers, values,
     if observations is not None:
         try:
             observations.append_many(observation_parts)
-        except (MemoryError, RuntimeError):
+        except MemoryError:
             observations = None
             target._bees_observation_suffix = {}
     else:
@@ -5988,7 +5988,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
             if packed is not None:
                 finish(table,records,packed,(rows for _,rows,_ in records))
                 continue
-        except (MemoryError,RuntimeError):
+        except MemoryError:
             # Successfully completed parts are authoritative. The remaining
             # parts can use bounded cohort or single-trajectory preparation.
             records = [record for record in records if record[0] not in result]
@@ -6008,7 +6008,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                     continue
                 ends = np.cumsum([len(rows) for _,rows,_ in cohort],dtype=np.int64)
                 finish(table,cohort,packed,np.split(inverse,ends[:-1]))
-            except (MemoryError,RuntimeError):
+            except MemoryError:
                 continue
     return result
 
@@ -6158,7 +6158,7 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, 
                 prepared.append(part)
                 replace_completed_observation_rows(buffer,source,start,part)
                 start = stop
-        except (MemoryError,RuntimeError):
+        except MemoryError:
             return None
         print(f"[Bees PPO compact] recovered full staged coverage rows={size}",flush=True)
     from mlagents.torch_utils import default_device
@@ -6177,7 +6177,7 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts, *, 
         if available is None or prepared.nbytes <= max(0,available-512*1024**2):
             try:
                 result = prepared.finish()
-            except (MemoryError,RuntimeError):
+            except MemoryError:
                 pass
         if result is None:
             result = prepared.finish_segmented()
@@ -8389,7 +8389,7 @@ def _poca_compact_frozen_observations(cache):
         sources.append((original, extras))
     try:
         pool = CompactObservationPool.build(sources, max_bytes=budget)
-    except (MemoryError, RuntimeError):
+    except MemoryError:
         return
     if pool is None:
         return
@@ -14722,7 +14722,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 else:
                     target._bees_observation_suffix[before] = part
                 replace_completed_observation_rows(target,source,before,part)
-            except (MemoryError,RuntimeError):
+            except MemoryError:
                 chunks = None
         target._bees_observation_chunks = chunks
         return result
