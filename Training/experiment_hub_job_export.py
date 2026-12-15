@@ -82,7 +82,10 @@ def safe_source(root: Path, source: Path, include_replays: bool) -> bool:
     if not include_replays and any(part.lower() == "replays"
                                    for part in (*root.parts, *rel.parts)):
         return False
-    if source.suffix.lower() not in SUFFIXES:
+    if source.suffix.lower() not in SUFFIXES and not (
+        source.name.startswith("BeesEpisode-") and
+        source.name.endswith(".jsonl.gz")
+    ):
         return False
     if source.is_symlink() or not source.is_file():
         return False
@@ -418,6 +421,7 @@ def export(spec: dict, output: Path) -> dict:
         "missing_sources": [],
         "entries_recorded_in_each_part_manifest": True,
         "file_capture_scope": "Each source is captured through its size when opened; later appended bytes are excluded.",
+        "episode_history_storage": "Closed, fully processed BeesEpisode JSONL segments may be stored losslessly as .jsonl.gz; decompress to recover the original text.",
         "remote_log_scope": ("Agent mirrors are bounded periodic snapshots; "
                              "remote files may be stale or omitted by transfer limits. "
                              "A machine mount can provide additional original histories."),
@@ -438,7 +442,7 @@ def export(spec: dict, output: Path) -> dict:
         )
         archive = zipfile.ZipFile(
             archive_file, "x", compression=zipfile.ZIP_DEFLATED,
-            compresslevel=1, allowZip64=True
+            compresslevel=6, allowZip64=True
         )
         created.append(archive_file)
         part_entries = []
@@ -475,7 +479,12 @@ def export(spec: dict, output: Path) -> dict:
         # Large input files are independently segmented, with their position
         # and source length retained so they can be reconstructed in order.
         target = name if source_bytes <= CHUNK_BYTES else f"{name}.part{index:05d}"
-        with archive.open(target, "w", force_zip64=True) as handle:
+        # Already-compressed episode segments remain byte-for-byte intact:
+        # deflating gzip again wastes CPU without shrinking the archive.
+        info = zipfile.ZipInfo(target)
+        info.compress_type = (zipfile.ZIP_STORED if name.endswith(".jsonl.gz")
+                              else zipfile.ZIP_DEFLATED)
+        with archive.open(info, "w", force_zip64=True) as handle:
             handle.write(data)
         item = {
             "name": target, "source": name, "segment": index,

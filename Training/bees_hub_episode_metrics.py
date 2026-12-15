@@ -3,10 +3,15 @@
 Counters are cumulative within a reader epoch. The Hub owns interval
 formation, cross-machine aggregation, and all statistical analysis.
 """
+import gzip
+import hashlib
 import json
 import math
 import os
 import secrets
+import stat
+import threading
+import time
 from pathlib import Path
 
 
@@ -23,6 +28,67 @@ DEATH_CAUSES = ("enemy", "friendly_fire", "static_obstacle_wall", "collision_ast
 SHIP_FIELDS = ["ships","survivors","lifetime_sum","shots","hits","completed_shots","near_misses","damage_dealt","damage_received","aim_samples","aim_error_sum"]
 
 
+
+def _compress_closed_episode(path, expected):
+    """Losslessly retire one fully consumed, closed 8-MB JSONL segment off-thread."""
+    target = Path(str(path) + ".gz")
+    temporary = Path(str(target) + "." + secrets.token_hex(8) + ".tmp")
+    try:
+        def unchanged():
+            current = path.lstat()
+            return (stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and
+                    (current.st_dev, current.st_ino, current.st_size,
+                     current.st_mtime_ns) == expected and
+                    path.resolve() == path.absolute())
+
+        if not unchanged():
+            return
+        # Recover a crash after publishing the gzip but before retiring the
+        # original. Never discard a source unless the existing gzip matches.
+        if not target.exists():
+            original = hashlib.sha256()
+            with path.open("rb") as source, temporary.open("xb") as output:
+                with gzip.GzipFile(filename="", fileobj=output, mode="wb",
+                                   compresslevel=6, mtime=0) as compressed:
+                    while True:
+                        block = source.read(256 * 1024)
+                        if not block:
+                            break
+                        original.update(block)
+                        compressed.write(block)
+                        time.sleep(0.002)
+                output.flush()
+                os.fsync(output.fileno())
+            if not unchanged():
+                return
+            verify = hashlib.sha256()
+            with gzip.open(temporary, "rb") as check:
+                for block in iter(lambda: check.read(1024 * 1024), b""):
+                    verify.update(block)
+            if verify.digest() != original.digest() or not unchanged():
+                return
+            os.replace(temporary, target)
+        else:
+            original = hashlib.sha256()
+            with path.open("rb") as source:
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    original.update(block)
+            verify = hashlib.sha256()
+            with gzip.open(target, "rb") as check:
+                for block in iter(lambda: check.read(1024 * 1024), b""):
+                    verify.update(block)
+            if verify.digest() != original.digest():
+                return
+        if unchanged():
+            path.unlink()
+    except (OSError, EOFError, ValueError):
+        # A compression failure must never prevent trainer progress or erase
+        # original episode evidence.
+        pass
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class EpisodeMetrics:
     def __init__(self, root: Path):
         self.root = root
@@ -37,6 +103,8 @@ class EpisodeMetrics:
         # A damaged journal must not trigger a silent rescan of old episodes.
         self.loaded = False
         self._cache_advised = {}
+        self._compaction_thread = None
+        self._recover_compressed = False
 
     def load(self):
         if self.loaded:
@@ -67,6 +135,7 @@ class EpisodeMetrics:
             self.totals = totals
         else:
             self.dirty = True
+            self._recover_compressed = True
         self.loaded = True
 
     def persist(self):
@@ -186,6 +255,31 @@ class EpisodeMetrics:
 
     def refresh(self, drain=False):
         self.load()
+        if self._recover_compressed:
+            # Only a missing counter journal requires replaying old gzip
+            # segments. Ordinary polls never decompress historical records.
+            for compressed in sorted(self.root.rglob("BeesEpisode-*.jsonl.gz")):
+                raw = compressed.with_suffix("")
+                if raw.exists():
+                    continue
+                if (compressed.is_symlink() or not compressed.is_file() or
+                        compressed.resolve() != compressed.absolute()):
+                    raise ValueError("Unsafe compressed episode history")
+                source = raw.relative_to(self.root).as_posix()
+                with gzip.open(compressed, "rb") as handle:
+                    while True:
+                        line = handle.readline(1024 * 1024 + 1)
+                        if not line:
+                            break
+                        if len(line) > 1024 * 1024 or not line.endswith(b"\\n"):
+                            raise ValueError("Invalid compressed episode record")
+                        try:
+                            self.consume(json.loads(line))
+                        except (ValueError, TypeError, UnicodeError):
+                            pass
+                        self.positions[source] = handle.tell()
+                        self.dirty = True
+            self._recover_compressed = False
         # Per-process/session filenames are immutable except for appends.
         # Do not reset the cursor and recount a truncated source file.
         paths = sorted(self.root.rglob("BeesEpisode-*.jsonl"))
@@ -197,13 +291,15 @@ class EpisodeMetrics:
             if segment.isdecimal():
                 key = (path.parent, prefix)
                 latest[key] = max(latest.get(key, -1), int(segment))
+        compactable = []
         for path in paths:
             if path.is_symlink() or not path.is_file() or path.resolve() != path.absolute():
                 continue
             try:
                 source = path.relative_to(self.root).as_posix()
                 offset = self.positions.get(source, 0)
-                size = path.stat().st_size
+                info = path.stat()
+                size = info.st_size
                 if size < offset:
                     continue
                 prefix, _, segment = path.stem.rpartition("-")
@@ -238,6 +334,9 @@ class EpisodeMetrics:
                                 pass
                         self.positions[source] = handle.tell()
                         self.dirty = True
+                    if closed and size >= 256 * 1024 and self.positions.get(source, 0) >= size:
+                        compactable.append((path, (info.st_dev, info.st_ino, size,
+                                                   info.st_mtime_ns)))
                     if advise and self.positions.get(source, 0) >= size:
                         # DONTNEED is advisory and does not discard dirty
                         # data or alter the file. A closed segment cannot
@@ -251,6 +350,15 @@ class EpisodeMetrics:
             except OSError:
                 continue
         self.persist()
+        # Commit the additive journal before any asynchronous source retirement.
+        # Only one small, immutable segment is compressed at a time.
+        if (compactable and
+                (self._compaction_thread is None or not self._compaction_thread.is_alive())):
+            path, identity = compactable[0]
+            self._compaction_thread = threading.Thread(
+                target=_compress_closed_episode, args=(path, identity),
+                name="bees-episode-history-compress", daemon=True)
+            self._compaction_thread.start()
         # No completed record means no evidence, not a measured zero (logging
         # could be disabled). Require real records from every source.
         if not self.total:

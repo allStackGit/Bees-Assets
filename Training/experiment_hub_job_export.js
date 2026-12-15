@@ -517,7 +517,8 @@ class JobExporter {
                 opened.size!==record.bytes||opened.dev!==stat.dev||
                 opened.ino!==stat.ino)
                 throw Error('Export part changed or disappeared.');
-            stream=fs.createReadStream(target,{fd,autoClose:true});
+            stream=fs.createReadStream(target,{fd,autoClose:true,
+                highWaterMark:1024*1024});
             // Optional downloads must not crash the training coordinator.
             stream.on('error',()=>res.destroy());
             res.on('close',()=>stream.destroy());
