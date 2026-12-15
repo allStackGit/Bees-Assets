@@ -8,7 +8,7 @@ from torch import nn
 from bees_native_structure import (
     BeesStructuredObservationEncoder, Initialization, LinearEncoder, linear_layer,
 )
-from bees_mlagents_ppo_compat import (
+from bees_poca_runtime_state import (
     POCA_ENCODER_CHUNK_ROWS, _POCA_GROUP_BATCH_STATE,
     _poca_expand_dedup_encoding, _poca_record_timing,
 )

@@ -10,6 +10,10 @@ import subprocess
 import sys
 import threading
 import time
+from bees_poca_runtime_state import (
+    POCA_ENCODER_CHUNK_ROWS, _POCA_TIMING_STATE, _POCA_GROUP_BATCH_STATE,
+    _poca_record_timing, _poca_expand_dedup_encoding,
+)
 from bees_learner_stall_diagnostics import learner_stage
 from bees_native_policy_contract import (
     _POLICY_DIMENSION_MASK_STATE, _build_bees_continuous_activity_mask,
@@ -38,7 +42,6 @@ BEES_CAPABILITY_SPECIAL_PHASE_INDEX = BEES_CAPABILITY_START + 4
 BEES_BARGE_SHIP_TYPE_SCALAR = -1.0 / 23.0
 BEES_HEALING_SPECIAL_ACTION = 3
 ACTION_ENTROPY_EPSILON = 1e-7
-POCA_ENCODER_CHUNK_ROWS = 2048
 POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES = 2048
 POCA_TRAJECTORY_TIMING_REPORT_SECONDS = 30.0
 # A normal optimizer update is measured in seconds. A ten-minute incomplete update
@@ -315,8 +318,6 @@ _ORIGINAL_BC_LOSS = None
 _ORIGINAL_PPO_CREATE_OPTIMIZER = None
 _ORIGINAL_PPO_PROCESS_TRAJECTORY = None
 _BC_MASK_STATE = threading.local()
-_POCA_TIMING_STATE = threading.local()
-_POCA_GROUP_BATCH_STATE = threading.local()
 _POCA_UPDATE_CACHE_STATE = threading.local()
 _POCA_ASYNC_UPDATE_STATE = threading.local()
 _POCA_UPDATE_BUSY_LOCK = threading.Lock()
@@ -1881,17 +1882,6 @@ def _poca_record_variability_history(update_seconds, workload, hardware):
     )
 
 
-def _poca_record_timing(label, seconds):
-    totals = getattr(_POCA_TIMING_STATE, "timing_totals", None)
-    counts = getattr(_POCA_TIMING_STATE, "timing_counts", None)
-    if totals is None or counts is None:
-        return
-    value = float(seconds)
-    totals[label] = totals.get(label, 0.0) + value
-    counts[label] = counts.get(label, 0) + 1
-    samples = getattr(_POCA_TIMING_STATE, "timing_samples", None)
-    if samples is not None:
-        samples.setdefault(label, []).append(value)
 
 
 def _poca_cuda_timing_begin(label):
@@ -4996,46 +4986,6 @@ def _poca_move_selected_minibatch(cached, device):
     return _poca_transform_selected_minibatch(cached, move)
 
 
-def _poca_expand_dedup_encoding(
-    unique_encoded,
-    mapping,
-    valid_rows,
-    batch_size: int,
-):
-    """Fan unique encoded rows back to their exact POCA member positions."""
-
-    import torch
-
-    mapping = mapping.to(
-        device=unique_encoded.device,
-        dtype=torch.long,
-    )
-    part = unique_encoded.index_select(0, mapping)
-    if valid_rows is None:
-        if int(part.shape[0]) != int(batch_size):
-            raise RuntimeError(
-                "POCA dedup current-observation mapping has unexpected size."
-            )
-        return part
-
-    if int(part.shape[0]) != int(len(valid_rows)):
-        raise RuntimeError(
-            "POCA dedup group-observation mapping has unexpected size."
-        )
-    if int(len(valid_rows)) == int(batch_size):
-        return part
-    index = torch.as_tensor(
-        valid_rows,
-        dtype=torch.long,
-        device=unique_encoded.device,
-    )
-    return part.new_zeros(
-        (int(batch_size), int(part.shape[1]))
-    ).index_copy(
-        0,
-        index,
-        part,
-    )
 
 
 def _poca_cuda_streams(count: int):
