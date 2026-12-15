@@ -2884,6 +2884,8 @@ def main(argv=None):
     frozen_snapshot_copies = 0
     frozen_snapshot_copy_bytes = 0
     frozen_snapshot_started = time.perf_counter()
+    snapshots = []
+    additional_sources = []
     # After a historical interval, restore the actual learner actor
     # contract instead of putting a Torch checkpoint in an ONNX slot.
     refresh_policy = next((
@@ -2913,25 +2915,40 @@ def main(argv=None):
             destination = directory / (expected + ".model")
             if destination.exists():
                 raise ValueError("frozen opponent output was already published")
-            try:
-                copied = publish_verified_snapshot(old_artifact, destination, expected)
-            except ValueError as error:
-                raise ValueError(
-                    f"frozen opponent bytes changed during publication: {entry['slot']}"
-                ) from error
-            if copied:
-                frozen_snapshot_copies += 1
-                frozen_snapshot_copy_bytes += destination.stat().st_size
             frozen_artifacts[expected] = destination
-            # The snapshot authenticates the source used to create it.
+            snapshots.append((old_artifact, destination, expected, entry["slot"]))
             verified_frozen_sources.add(source_identity)
         elif source_identity not in verified_frozen_sources:
-            # A different source claiming the same digest still needs its
-            # own verification even when we reuse the published snapshot.
-            if file_sha256(old_artifact) != expected:
-                raise ValueError(f"opponent artifact changed: slot {entry['slot']}")
+            # Distinct files claiming the same digest each require verification.
+            additional_sources.append((old_artifact, expected, entry["slot"]))
             verified_frozen_sources.add(source_identity)
         entry["path"] = "opponents/" + expected + ".model"
+
+    # Independent snapshots can be copied and hashed concurrently. Bound
+    # workers so large models do not multiply the staging memory without limit.
+    if snapshots or additional_sources:
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="bees-frozen-model") as pool:
+            pending = [
+                (destination, slot, pool.submit(publish_verified_snapshot, source, destination, digest))
+                for source, destination, digest, slot in snapshots
+            ]
+            checks = [
+                (digest, slot, pool.submit(file_sha256, source))
+                for source, digest, slot in additional_sources
+            ]
+            for destination, slot, future in pending:
+                try:
+                    copied = future.result()
+                except ValueError as error:
+                    raise ValueError(
+                        f"frozen opponent bytes changed during publication: {slot}"
+                    ) from error
+                if copied:
+                    frozen_snapshot_copies += 1
+                    frozen_snapshot_copy_bytes += destination.stat().st_size
+            for digest, slot, future in checks:
+                if future.result() != digest:
+                    raise ValueError(f"opponent artifact changed: slot {slot}")
     frozen_snapshot_wall_seconds = time.perf_counter() - frozen_snapshot_started
     next_manifest = args.output / "manifest.json"
     def write_manifest(stream):
