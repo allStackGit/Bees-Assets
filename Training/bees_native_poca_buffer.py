@@ -709,11 +709,17 @@ class NativePocaFieldView:
             else:
                 destination[:] = rows[self._indices]
             return
-        if isinstance(field, NativePocaSegmentedField) and self._indices is None:
+        if isinstance(field, NativePocaSegmentedField):
             schema = field._numeric_segment_schema()
             if schema is not None:
                 if schema[0] != destination.shape[1:]:
                     raise ValueError("native POCA dense field row shape changed")
+                if self._indices is not None:
+                    field._take_numeric_rows(
+                        self._indices, destination.dtype, self._selection_cache,
+                        destination=destination,
+                    )
+                    return
                 field._copy_numeric_range_to(destination, 0, self._start, len(self))
                 return
         NativePocaDenseField._copy_dense_rows(self, destination)
@@ -1004,7 +1010,7 @@ class NativePocaSegmentedField:
         self._copy_numeric_range_to(rows, 0, start, stop - start)
         return rows
 
-    def _take_numeric_rows(self, indices, dtype=None, selection_cache=None):
+    def _take_numeric_rows(self, indices, dtype=None, selection_cache=None, *, destination=None):
         import numpy as np
 
         schema = self._numeric_segment_schema()
@@ -1025,6 +1031,8 @@ class NativePocaSegmentedField:
             groups = None
         if source_indices.ndim != 1:
             raise ValueError("native POCA row indices must be one-dimensional")
+        if destination is not None and destination.shape != (len(source_indices), *row_shape):
+            raise ValueError("native POCA row destination has the wrong shape")
         if plan is None:
             if np.any(source_indices < 0):
                 source_indices = np.where(source_indices < 0,
@@ -1035,8 +1043,16 @@ class NativePocaSegmentedField:
         # minibatches can index it directly without sorting indices or
         # building a segment-routing plan for every field.
         if len(self._fields) == 1:
+            if destination is not None:
+                if self._fields[0].dtype == destination.dtype:
+                    np.take(self._fields[0], source_indices, axis=0, out=destination)
+                else:
+                    destination[:] = self._fields[0][source_indices]
+                return destination
             return np.asarray(self._fields[0][source_indices], dtype=result_dtype)
-        rows = np.empty((len(source_indices), *row_shape), dtype=result_dtype)
+        rows = destination if destination is not None else np.empty(
+            (len(source_indices), *row_shape), dtype=result_dtype,
+        )
         if not len(source_indices):
             return rows
 
