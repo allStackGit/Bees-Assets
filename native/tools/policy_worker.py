@@ -153,6 +153,7 @@ class DeviceInferenceInputs:
         self.capacity = 0
         self.observations = None
         self.allowed = None
+        self._host_inputs = None
         self.allocations = 0
         self.staged_rows = 0
         self.reused_forwards = 0
@@ -193,10 +194,13 @@ class DeviceInferenceInputs:
             self.reused_forwards += 1
         device_obs = self.observations[:rows]
         device_mask = self.allowed[:rows]
-        # Both copies use the actor's normal default device stream. No
-        # external CUDA event or unsynchronized buffer lifetime is added.
-        device_obs.copy_(source)
-        device_mask.copy_(mask)
+        # Queue both copies on the actor's normal device stream. Keep the
+        # NumPy-backed tensors alive until the next call, after the previous
+        # prediction has read its outputs back to the host.
+        self._host_inputs = source, mask
+        non_blocking = self.device.type == "cuda"
+        device_obs.copy_(source, non_blocking=non_blocking)
+        device_mask.copy_(mask, non_blocking=non_blocking)
         self.staged_rows += rows
         if sampled_at is not None:
             # .copy_ may enqueue device work asynchronously. This is the
@@ -209,6 +213,10 @@ class DeviceInferenceInputs:
                 self.staging_max_host_nanoseconds, elapsed
             )
         return device_obs, device_mask
+
+    def release_host_inputs(self):
+        """Release borrowed host storage after the prediction's CPU readback."""
+        self._host_inputs = None
 
 
 class TorchScriptPolicy:
@@ -236,7 +244,14 @@ class TorchScriptPolicy:
         cont, disc = result
         if not isinstance(cont, torch.Tensor) or not isinstance(disc, torch.Tensor):
             raise ValueError("TorchScript actions must be tensors")
-        return cont.detach().to("cpu").numpy(), disc.detach().to("cpu").numpy()
+        result = cont.detach().to("cpu").numpy(), disc.detach().to("cpu").numpy()
+        if self.device.type == "cuda" and not any(
+                tensor.device == self.device for tensor in (cont, disc)):
+            # A scripted model may return CPU tensors without synchronizing
+            # the device stream that consumed the staged inputs.
+            torch.cuda.current_stream(self.device).synchronize()
+        self.input_staging.release_host_inputs()
+        return result
 
 
 class OnnxPolicy:
@@ -421,11 +436,13 @@ class MlagentsPolicy:
             if not capture_behavior:
                 applied = self.actor.get_applied_action([observations], masks=allowed)
                 continuous, discrete, _, _ = native_action_outputs_to_numpy(torch, applied)
+                self.input_staging.release_host_inputs()
                 return continuous, discrete
             action, stats, _ = self.actor.get_action_and_stats([observations], masks=allowed)
             continuous, discrete, sampled_continuous, log_probs = native_action_outputs_to_numpy(
                 torch, stats["env_action"], action.continuous_tensor, stats["log_probs"].flatten(),
             )
+            self.input_staging.release_host_inputs()
         if behavior_output is not None:
             sampled_continuous = np.asarray(sampled_continuous, dtype="<f4")
             if (sampled_continuous.shape != (len(observations), CONTINUOUS) or
