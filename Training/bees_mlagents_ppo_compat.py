@@ -13848,7 +13848,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # A completed preparation task retires all its records together,
             # so a partial (below-target) prefix ends at a closed cohort.
             # Transfer only new descriptors to the existing registration.
-            focal_capacity = target + max(1, int(trainer.trainer_settings.time_horizon))
+            focal_capacity = target + max(1, int(getattr(trainer.trainer_settings, "time_horizon", 1)))
             future = executor.submit(_poca_register_observation_prefix,registered,
                                      [dict(part) for part in parts[prefix_parts:]],focal_capacity)
             future._bees_observation_prefix = (rows,pool_rows,group_width,presence_widths)
