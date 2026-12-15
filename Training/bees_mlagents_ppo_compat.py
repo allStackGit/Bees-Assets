@@ -4107,18 +4107,29 @@ def _poca_staged_focal_tensor(parts, size):
     return _poca_cpu_tensor(dense, torch.float32)
 
 
-def _poca_merge_focal_moments(parts):
-    """Compute the unchanged logical batch's moments without reading the model."""
+def _poca_merge_focal_moments(parts, *, source=None):
+    """Reduce a closed logical cohort; never retain ABI-width trajectory sidecars."""
     import numpy as np
 
-    if not parts or any(part.get("normalization_moments") is None for part in parts):
+    if not parts or any(not part.get("normalize_focal", False) for part in parts):
         return None
+    if source is not None:
+        # The value union preserves every focal row in FIFO order, even
+        # when group observations share a physical row with a focal sample.
+        pool = source["current_obs"][0]
+        moments = pool.focal_moments(sum(part["rows"] for part in parts))
+        return None if moments is None else np.stack(moments)
+    # Compatibility path: reduce one part at a time without retaining
+    # its statistics throughout the staged trajectory's lifetime.
     count = 0
     mean = np.zeros(BEES_OBSERVATION_SIZE,dtype=np.float64)
     m2 = np.zeros_like(mean)
     for part in parts:
         n = part["rows"]
-        local_mean,local_m2 = part["normalization_moments"]
+        moments = part["pool"].focal_moments(n)
+        if moments is None:
+            return None
+        local_mean,local_m2 = moments
         delta = local_mean-mean
         combined = count+n
         m2 += local_m2 + delta*delta*(count*n/combined)
@@ -4358,7 +4369,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers, *, p
         )
     for part in parts:
         if part is not None:
-            part.pop("normalization_moments", None)
+            part.pop("normalize_focal", None)
     evaluate_seconds = time.perf_counter() - evaluate_started
 
     complete_started = time.perf_counter()
@@ -5173,8 +5184,7 @@ def _poca_cohort_features(pools,backing,counts,workspace):
 
 
 def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, row_ids=None,
-                                workspace=None, prepared_moments=None, moments_prepared=False,
-                                prepared_features=None):
+                                workspace=None, prepared_features=None):
     """Derive all sidecar metadata from consumed columns and occupied blocks."""
     from bees_poca_compact_observations import (
         PreparedObservationChunks,WeaponSetIndex,wire_observation_identities)
@@ -5189,15 +5199,13 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound, *, table=None, 
     presence,limits,movement,faction = prepared_features
     weapons = WeaponSetIndex.build([(pool,None)],presence,
                    max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
-    moments = (prepared_moments if moments_prepared else
-               pool.focal_moments(count) if policy.network_settings.normalize else None)
     # A decoded group plan may borrow the entire sealed frame. Keep only
     # its narrow lookup matrix once the trajectory is staged.
     if not lookups.flags.owndata:
         lookups = lookups.copy()
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
-            "normalization_moments":moments,"faction":faction,
+            "normalize_focal":bool(policy.network_settings.normalize),"faction":faction,
             "wire_identities":wire_observation_identities(table,row_ids)
                                if table is not None and row_ids is not None else None,
             "fingerprints":PreparedObservationChunks.fingerprints(pool)
@@ -5354,8 +5362,7 @@ def _prepare_poca_typed_cohort(policy,buffers,available):
                                                 else lookups.copy()),"limits":limits,
                 "presence":masks,"weapons":part_weapons,
                 "movement":movement[selected[:n]],"faction":faction[selected[:n]],
-                "normalization_moments":(pool.focal_moments(n)
-                    if policy.network_settings.normalize else None),
+                "normalize_focal":bool(policy.network_settings.normalize),
                 "wire_identities":wire_observation_identities(table,rows),
                 "fingerprints":None}
 
@@ -6027,7 +6034,10 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size):
         if not comparable or pool.device_bytes+2*reserve>free:
             return
         started = time.perf_counter()
-        stream = torch.cuda.Stream(device=device)
+        stream = getattr(_POCA_PREPARATION_LOCAL,"observation_preload_stream",None)
+        if stream is None or stream.device != device:
+            stream = torch.cuda.Stream(device=device)
+            _POCA_PREPARATION_LOCAL.observation_preload_stream = stream
         try:
             with torch.cuda.stream(stream):
                 resident = pool.to(device)
@@ -6042,13 +6052,15 @@ def _preload_poca_observation_pool(cache, device, workspace, batch_size):
 
 
 def _prepare_poca_static_lookahead(optimizer, source, observation_future,
-                                   preload_device=None, workspace=None, batch_size=0):
+                                   preload_device=None, workspace=None, batch_size=0,
+                                   active_update=None):
     """Assemble immutable numerical fields and overlap observation residency."""
     started = time.perf_counter()
     try:
         cache = _build_poca_static_tensor_cache(optimizer,source,
                                                 observation_future=observation_future)
-        _preload_poca_observation_pool(cache,preload_device,workspace,batch_size)
+        if active_update is not None and not active_update.done():
+            _preload_poca_observation_pool(cache,preload_device,workspace,batch_size)
         print("[Bees PPO lookahead] "
               f"prepared_rows={source.num_experiences} success={int(cache is not None)} "
               f"prepare_seconds={time.perf_counter()-started:.6f}",flush=True)
@@ -13096,7 +13108,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             plans = {"full":full,"secondary_rows":rows,"dual":dual}
         return {"merged": merged, "counts": counts, "limits": limits,
                 "source": source, "forward_plans": plans,
-                "moments": _poca_merge_focal_moments(parts),
+                "moments": _poca_merge_focal_moments(parts,source=source),
                 "valid_rows": _poca_groupmate_valid_row_indices(counts),
                 "bootstrap_members": _poca_observed_bootstrap_members(trajectories),
                 "group_actions":group_actions}
@@ -13219,7 +13231,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                           and not secondary_learner_share() else None)
         workspace = getattr(trainer.optimizer,"_bees_single_device_workspace",None)
         future = executor.submit(_prepare_poca_static_lookahead,trainer.optimizer,source,union,
-                                 preload_device,workspace,int(trainer.hyperparameters.batch_size))
+                                 preload_device,workspace,int(trainer.hyperparameters.batch_size),active)
         trainer._bees_poca_next_cache = (tuple(parts),tuple(actions),future,union)
 
     def _schedule_poca_value_input(trainer, step, boundary):
@@ -14581,6 +14593,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _poca_update_graph_lifetime(self.optimizer, workspace_shape, requested_secondary_share)
         promotion_started = time.perf_counter()
         with learner_stage("ppo.device_cache_promotion"):
+            if requested_secondary_share and tensor_cache is not None:
+                tensor_cache.pop("_preloaded_observation_pool",None)
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache, batch_size=batch_size,
                 previous_workspace=getattr(self.optimizer, "_bees_workspace", None),
