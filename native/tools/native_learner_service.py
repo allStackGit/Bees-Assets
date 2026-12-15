@@ -30,6 +30,19 @@ from train_policy_capture import clear_resident_learner, main as train_capture
 from native_training_artifacts import atomic_json
 
 
+def release_unused_device_memory():
+    """Return unused allocator blocks between rounds while retaining learner state."""
+    import torch
+
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
+def run_resident_capture(argv):
+    train_capture(argv)
+    release_unused_device_memory()
+
+
 class _LearnerHandler(socketserver.StreamRequestHandler):
     def handle(self):
         # Bound the request handshake without imposing a deadline on training.
@@ -101,7 +114,7 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
 class _LearnerServer(socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = 1
-    train_capture = staticmethod(train_capture)
+    train_capture = staticmethod(run_resident_capture)
 
 
 def main():

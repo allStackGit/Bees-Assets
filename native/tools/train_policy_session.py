@@ -2768,8 +2768,9 @@ def main():
             if service_info is not None:
                 service_info.unlink(missing_ok=True)
 
-        if (not distributed and
-                args.rounds - first_pending_round >= 1 and
+        # Distributed collection still uses the local optimizer when the
+        # session has one learner node. Keep that learner across rounds too.
+        if (args.rounds - first_pending_round >= 1 and
                 not (stop_state is not None and stop_state["stop"]) and
                 not (args.operator_stop_file is not None and
                      args.operator_stop_file.is_file())):

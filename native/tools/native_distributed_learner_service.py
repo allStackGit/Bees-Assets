@@ -61,7 +61,7 @@ def main():
         threading.Thread(target=watch_controller, daemon=True).start()
 
     import torch
-    from native_learner_service import _LearnerHandler, _LearnerServer
+    from native_learner_service import _LearnerHandler, _LearnerServer, release_unused_device_memory
     from native_training_artifacts import atomic_json, load_unique_json
     from train_policy_capture import (
         commit_resident_distributed_checkpoint, configure_native_learner_threads,
@@ -134,6 +134,7 @@ def main():
                     if not isinstance(committed, dict):
                         raise ValueError("invalid native checkpoint acknowledgement")
                     commit_resident_distributed_checkpoint(committed.get("checkpoint_sha256"))
+                    release_unused_device_memory()
                 except BaseException:
                     _fatal()
         return
@@ -166,6 +167,7 @@ def main():
                 ensure_process_group()
                 train_capture(argv)
                 checkpoint_sha = resident_distributed_checkpoint_sha256()
+                release_unused_device_memory()
                 for connection in peers.values():
                     _send_message(connection, {"checkpoint_sha256": checkpoint_sha})
             except BaseException:
