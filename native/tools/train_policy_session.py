@@ -1910,6 +1910,21 @@ def launch_round(command, log_path, *, finish_optimizer=False):
         raise subprocess.CalledProcessError(code, command)
 
 
+def stop_resident_learner_process(process):
+    """Reap the owned service and release its controller pipe."""
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    finally:
+        if process.stdin is not None:
+            process.stdin.close()
+
+
 def start_resident_learner_service(root, python):
     """Start one local single-rank learner for a multi-round session."""
     ready_file = root / (
@@ -1927,32 +1942,28 @@ def start_resident_learner_service(root, python):
             command, stdin=subprocess.PIPE, stdout=stream,
             stderr=subprocess.STDOUT, env=service_environment,
         )
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if ready_file.is_file():
-            try:
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if ready_file.is_file():
                 service = read_json(ready_file)
-            except BaseException:
-                process.terminate()
-                process.wait()
-                raise
-            if (not isinstance(service, dict) or
-                    service.get("host") != "127.0.0.1" or
-                    type(service.get("port")) is not int or
-                    not 1 <= service["port"] <= 65535 or
-                    not isinstance(service.get("token"), str) or
-                    len(service["token"]) != 64):
-                process.terminate()
-                process.wait()
-                raise ValueError("resident learner published an invalid local endpoint")
-            return process, ready_file
-        code = process.poll()
-        if code is not None:
-            raise subprocess.CalledProcessError(code, command)
-        time.sleep(0.05)
-    process.terminate()
-    process.wait()
-    raise TimeoutError("resident learner service did not become ready")
+                if (not isinstance(service, dict) or
+                        service.get("host") != "127.0.0.1" or
+                        type(service.get("port")) is not int or
+                        not 1 <= service["port"] <= 65535 or
+                        not isinstance(service.get("token"), str) or
+                        len(service["token"]) != 64):
+                    raise ValueError("resident learner published an invalid local endpoint")
+                return process, ready_file
+            code = process.poll()
+            if code is not None:
+                raise subprocess.CalledProcessError(code, command)
+            time.sleep(0.05)
+        raise TimeoutError("resident learner service did not become ready")
+    except BaseException:
+        stop_resident_learner_process(process)
+        ready_file.unlink(missing_ok=True)
+        raise
 
 
 def main():
@@ -2620,13 +2631,7 @@ def main():
                     os.environ.pop("BEES_NATIVE_LEARNER_SERVICE_INFO", None)
                 else:
                     os.environ["BEES_NATIVE_LEARNER_SERVICE_INFO"] = previous_service_info
-                if service_process.poll() is None:
-                    service_process.terminate()
-                    try:
-                        service_process.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        service_process.kill()
-                        service_process.wait()
+                stop_resident_learner_process(service_process)
                 service_info.unlink(missing_ok=True)
 
             atexit.register(stop_resident_service)
@@ -2647,6 +2652,7 @@ def main():
             if service_process is not None and service_process.poll() is not None:
                 # Only replace a confirmed exited service between rounds. The
                 # checkpoint is the authority for restoring its learner state.
+                stop_resident_learner_process(service_process)
                 service_info.unlink(missing_ok=True)
                 service_process, service_info = start_resident_learner_service(
                     root, round_python,
