@@ -39,6 +39,7 @@ from bees_poca_runtime_state import (
     _poca_groupmate_valid_row_indices, _poca_communication_activity,
     _poca_record_timing, _poca_expand_dedup_encoding,
     _POCA_ASYNC_UPDATE_STATE, run_native_poca_async_update,
+    stage_native_poca_trajectories,
 )
 from bees_learner_stall_diagnostics import learner_stage
 from bees_native_policy_contract import (
@@ -5155,48 +5156,13 @@ def install_inactive_continuous_action_masking(
     def _stage_poca_trajectories(trainer):
         from mlagents.trainers.agent_processor import AgentManagerQueue
 
-        if getattr(trainer, "_bees_poca_staged_trajectories", None) is None:
-            from collections import deque
+        def prepare(trajectory):
+            buffer = trajectory.to_poca_buffer()
+            if getattr(trainer.optimizer, "_bees_factorized_poca", False):
+                _compact_factorized_poca_buffer_group_observations(buffer)
+            return buffer
 
-            trainer._bees_poca_staged_trajectories = deque()
-            trainer._bees_poca_staged_experiences = 0
-        staged = trainer._bees_poca_staged_trajectories
-        staged_experiences = int(trainer._bees_poca_staged_experiences)
-        # One complete next PPO buffer is enough to keep the learner continuously
-        # busy when the in-flight update finishes.  Holding a second full buffer here
-        # duplicated several GiB of 7,743-float focal/group observations and eventually
-        # forced the optimizer's packed group cache onto the slower ragged path.
-        staging_limit = (
-            int(trainer.hyperparameters.buffer_size)
-            + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
-        )
-        queried = False
-        for trajectory_queue in trainer.trajectory_queues:
-            queue_size = trajectory_queue.qsize()
-            for _ in range(queue_size):
-                # Count each trajectory's fixed wrapper/buffer overhead as
-                # one staging unit so zero-step bookkeeping records cannot
-                # bypass the experience-based memory bound.
-                if staged_experiences + len(staged) >= staging_limit:
-                    break
-                try:
-                    trajectory = trajectory_queue.get_nowait()
-                except AgentManagerQueue.Empty:
-                    break
-                queried = True
-                # Empty bookkeeping trajectories are handled by ML-Agents'
-                # original trajectory path during drain. They have no rows
-                # to materialize, and NativePocaTrajectory.to_poca_buffer()
-                # correctly rejects an empty experience sequence.
-                buffer = trajectory.to_poca_buffer() if trajectory.step_count else None
-                if buffer is not None and getattr(
-                    trainer.optimizer, "_bees_factorized_poca", False
-                ):
-                    _compact_factorized_poca_buffer_group_observations(buffer)
-                staged.append((trajectory, buffer))
-                staged_experiences += trajectory.step_count
-        trainer._bees_poca_staged_experiences = staged_experiences
-        return queried
+        return stage_native_poca_trajectories(trainer, AgentManagerQueue.Empty, prepare)
 
     def _drain_prepared_poca_trajectories(trainer):
         staged = trainer._bees_poca_staged_trajectories

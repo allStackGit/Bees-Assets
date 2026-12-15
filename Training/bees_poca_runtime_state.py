@@ -184,6 +184,48 @@ POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES = 2048
 _NATIVE_DISTRIBUTED_SHUFFLE_SEED = None
 
 
+def stage_native_poca_trajectories(trainer, queue_empty, prepare_buffer):
+    """Materialize a bounded set of trajectories across producer queues fairly."""
+    from collections import deque
+
+    if getattr(trainer, "_bees_poca_staged_trajectories", None) is None:
+        trainer._bees_poca_staged_trajectories = deque()
+        trainer._bees_poca_staged_experiences = 0
+    staged = trainer._bees_poca_staged_trajectories
+    experiences = int(trainer._bees_poca_staged_experiences)
+    limit = int(trainer.hyperparameters.buffer_size) + POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+    queues = trainer.trajectory_queues
+    count = len(queues)
+    if not count or experiences + len(staged) >= limit:
+        return False
+
+    # Snapshot availability so a producer cannot keep this pass running forever.
+    remaining = [int(queue.qsize()) for queue in queues]
+    cursor = int(getattr(trainer, "_bees_poca_staging_cursor", 0)) % count
+    active = deque(
+        index for offset in range(count)
+        if remaining[index := (cursor + offset) % count] > 0
+    )
+    queried = False
+    while active and experiences + len(staged) < limit:
+        index = active.popleft()
+        cursor = (index + 1) % count
+        remaining[index] -= 1
+        try:
+            trajectory = queues[index].get_nowait()
+        except queue_empty:
+            continue
+        if remaining[index] > 0:
+            active.append(index)
+        queried = True
+        buffer = prepare_buffer(trajectory) if trajectory.step_count else None
+        staged.append((trajectory, buffer))
+        experiences += trajectory.step_count
+    trainer._bees_poca_staging_cursor = cursor
+    trainer._bees_poca_staged_experiences = experiences
+    return queried
+
+
 def configure_native_distributed_shuffle(seed: int) -> None:
     """Pin one independent global minibatch permutation for every GPU rank.
 
