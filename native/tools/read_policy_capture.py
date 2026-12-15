@@ -35,7 +35,7 @@ def _frame_layout(field, version):
     return field, ROW
 
 
-def capture_frames(path, journal_id):
+def capture_frames(path, journal_id, *, digest=None):
     """Yield (generation, rows), with generation None for terminal observations.
 
     Pass the paired reward journal's ID. Group-agent ID zero means absent.
@@ -77,16 +77,25 @@ def capture_frames(path, journal_id):
 
     footer = end - FRAME.size
     offset = 40
+    if digest is not None:
+        digest.update(memoryview(mapped)[:offset])
     while offset < footer:
+        frame_start = offset
         field, generation = FRAME.unpack_from(mapped, offset)
         offset += FRAME.size
         rows, dtype = _frame_layout(field, version)
         size = rows * dtype.itemsize
         if not 0 < rows <= 65536 or offset + size > footer:
             raise ValueError("policy capture changed while reading")
+        if digest is not None:
+            # Hash the same mapped frame bytes exposed to the learner. This
+            # avoids a separate full-file pass before decoding.
+            digest.update(memoryview(mapped)[frame_start:offset + size])
         yield (None if dtype == TERMINAL_ROW else generation,
                np.frombuffer(mapped, dtype=dtype, count=rows, offset=offset))
         offset += size
+    if digest is not None:
+        digest.update(memoryview(mapped)[footer:end])
 
 
 def applied_batches(path, journal_id):

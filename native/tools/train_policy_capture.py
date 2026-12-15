@@ -459,7 +459,8 @@ def split_rebound_policy_lifetimes(
     )
 
 
-def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha, learner_slot=None, stats=None):
+def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
+                       learner_slot=None, stats=None, capture_digest=None):
     models = {entry["slot"]: entry for entry in manifest["models"]}
     matching = {
         slot for slot, entry in models.items()
@@ -953,7 +954,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
             terminals.pop(key, None)
             all_terminals.pop(key, None)
 
-    for generation, rows in capture_frames(capture, journal_id):
+    for generation, rows in capture_frames(capture, journal_id, digest=capture_digest):
         # Retain full observations only for the selected learner. Row views
         # borrow the read-only completed capture mapping, so retained learner
         # rows do not copy their 7,743-float observations.
@@ -1974,7 +1975,14 @@ def _verified_capture_pair(files):
 
 
 def verified_training_inputs(inputs, pins, workers):
-    """Open and verify bounded pairs ahead of consumption, retaining their handles."""
+    """Open bounded pairs; hash captures as their frames are consumed."""
+    def confirm(capture, digests, identities, before):
+        if identities() != before:
+            raise ValueError("native rollout changed during learner ingestion")
+        path = Path(capture.name)
+        if path in pins and digests[0].hexdigest() != pins[path]:
+            raise ValueError(f"native rollout artifact differs from its pin: {path}")
+
     def open_pair(entry):
         capture, journal, manifest = entry
         stack = ExitStack()
@@ -1989,16 +1997,14 @@ def verified_training_inputs(inputs, pins, workers):
                              for stat in (os.fstat(stream.fileno()) for stream in streams))
 
             before = identities()
-            digests = []
-            for path, stream in zip((capture, journal), streams):
-                digest = stream_sha256(stream)
-                stream.seek(0)
-                if path in pins and digest != pins[path]:
-                    raise ValueError(f"native rollout artifact differs from its pin: {path}")
-                digests.append(digest)
+            journal_digest = stream_sha256(streams[1])
+            streams[1].seek(0)
+            if journal in pins and journal_digest != pins[journal]:
+                raise ValueError(f"native rollout artifact differs from its pin: {journal}")
             if identities() != before:
                 raise ValueError("native rollout changed during verification")
-            return stack, capture_stream, journal_stream, manifest, tuple(digests), identities, before
+            digests = (hashlib.sha256(), journal_digest)
+            return stack, capture_stream, journal_stream, manifest, digests, identities, before
         except BaseException:
             stack.close()
             raise
@@ -2008,8 +2014,7 @@ def verified_training_inputs(inputs, pins, workers):
             stack, capture, journal, manifest, digests, identities, before = open_pair(entry)
             with stack:
                 yield capture, journal, manifest, digests
-                if identities() != before:
-                    raise ValueError("native rollout changed during learner ingestion")
+                confirm(capture, digests, identities, before)
         return
 
     pending = deque()
@@ -2027,8 +2032,7 @@ def verified_training_inputs(inputs, pins, workers):
                     if entry is not None:
                         pending.append(pool.submit(open_pair, entry))
                     yield capture, journal, manifest, digests
-                    if identities() != before:
-                        raise ValueError("native rollout changed during learner ingestion")
+                    confirm(capture, digests, identities, before)
         finally:
             # A failed or interrupted ingestion must also close prefetched files.
             for future in pending:
@@ -2511,11 +2515,10 @@ def main(argv=None):
             for capture, journal, path, digests in verified_training_inputs(
                 inputs, input_pins, 4 if learner_workers == 1 else 1,
             ):
-                consumed_input_digests.append((*digests, manifests[path][1]))
                 manifest, manifest_sha = manifests[path]
                 source = completed_rollouts(
                     capture, journal, manifest, manifest_sha, input_sha, args.learner_slot,
-                    stats=reader_stats,
+                    stats=reader_stats, capture_digest=digests[0],
                 )
                 # The reader decodes at most one episode ahead. Learner state and
                 # trajectory assembly remain on this thread.
@@ -2558,6 +2561,9 @@ def main(argv=None):
                         # Pending trajectories retain the rows they need. Release the
                         # decoded episode before consuming the next prefetched one.
                         del rollout, trajectory
+                consumed_input_digests.append((
+                    digests[0].hexdigest(), digests[1], manifests[path][1],
+                ))
             ingest_started = time.perf_counter()
             ingest_cpu_started = time.thread_time()
             flush_pending_trajectories()
