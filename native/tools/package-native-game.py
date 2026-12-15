@@ -1458,6 +1458,7 @@ def verify_native_package(directory: Path) -> dict:
             "Training/bees_native_poca_optimizer.py",
             "Training/bees_native_poca_update.py",
             "Training/bees_poca_runtime_state.py",
+            "Training/bees_poca_group_cache.py",
             "Training/bees_learner_stall_diagnostics.py",
             "Training/bees_log_categories.py",
             "Training/requirements-continual.txt",

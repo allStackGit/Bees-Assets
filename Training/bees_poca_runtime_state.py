@@ -1,5 +1,7 @@
 """Shared POCA runtime state and tensor helpers for native and legacy callers."""
 
+import os
+import sys
 import threading
 import time
 
@@ -168,3 +170,149 @@ def configure_native_distributed_shuffle(seed: int) -> None:
 
 def native_distributed_shuffle_seed():
     return _NATIVE_DISTRIBUTED_SHUFFLE_SEED
+
+
+POCA_CACHE_MIN_RAM_RESERVE_BYTES = 6 * 1024 * 1024 * 1024
+
+
+def _poca_cgroup_memory_remaining_bytes():
+    """Return the current Linux memory-cgroup headroom when it is readable."""
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        memberships = []
+        with open("/proc/self/cgroup", encoding="ascii") as stream:
+            for line in stream:
+                hierarchy, controllers, path = line.rstrip("\n").split(":", 2)
+                if hierarchy == "0" and not controllers:
+                    memberships.append(("v2", path))
+                elif "memory" in controllers.split(","):
+                    memberships.append(("v1", path))
+        if not memberships:
+            return None
+
+        headrooms = []
+        for controller, membership in memberships:
+            root = (
+                "/sys/fs/cgroup" if controller == "v2"
+                else "/sys/fs/cgroup/memory"
+            )
+            target = os.path.normpath(
+                os.path.join(root, membership.lstrip("/")),
+            )
+            if os.path.commonpath((root, target)) != root:
+                continue
+            maximum_name = (
+                "memory.max" if controller == "v2"
+                else "memory.limit_in_bytes"
+            )
+            current_name = (
+                "memory.current" if controller == "v2"
+                else "memory.usage_in_bytes"
+            )
+            # A leaf can have an unlimited local setting while a parent
+            # limits the entire subtree. Apply the tightest visible limit
+            # for both cgroup layouts before selecting a full-update cache.
+            directories = [target]
+            parent = target
+            while parent != root:
+                parent = os.path.dirname(parent)
+                directories.append(parent)
+            remaining = None
+            for directory in directories:
+                try:
+                    with open(
+                        os.path.join(directory, maximum_name),
+                        encoding="ascii",
+                    ) as stream:
+                        maximum = stream.read().strip()
+                    if maximum == "max":
+                        continue
+                    with open(
+                        os.path.join(directory, current_name),
+                        encoding="ascii",
+                    ) as stream:
+                        current = int(stream.read().strip())
+                except OSError:
+                    continue
+                headroom = max(0, int(maximum) - current)
+                remaining = (
+                    headroom if remaining is None
+                    else min(remaining, headroom)
+                )
+            if remaining is not None:
+                headrooms.append(remaining)
+        return min(headrooms) if headrooms else None
+    except (OSError, ValueError):
+        return None
+
+def _poca_available_ram_bytes():
+    """Use the tightest host, cgroup, or Hub Job Object memory headroom."""
+
+    available = None
+    try:
+        import psutil
+
+        available = int(psutil.virtual_memory().available)
+    except (ImportError, AttributeError, OSError):
+        pass
+    cgroup_headroom = _poca_cgroup_memory_remaining_bytes()
+    if cgroup_headroom is not None:
+        available = (
+            cgroup_headroom if available is None
+            else min(available, cgroup_headroom)
+        )
+    job_object_name = os.environ.get("EXPERIMENT_HUB_JOB_OBJECT_NAME")
+    if not job_object_name:
+        job_id = os.environ.get("EXPERIMENT_HUB_JOB_ID")
+        if job_id:
+            job_object_name = (
+                "Local\\experiment-hub-" + job_id.replace("-", "")
+            )
+    if job_object_name:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class MemoryUsage(ctypes.Structure):
+                _fields_ = [("JobMemory", ctypes.c_ulonglong),
+                            ("PeakJobMemoryUsed", ctypes.c_ulonglong)]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenJobObjectW.argtypes = (
+                wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR,
+            )
+            kernel32.OpenJobObjectW.restype = wintypes.HANDLE
+            kernel32.QueryInformationJobObject.argtypes = (
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            )
+            kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenJobObjectW(
+                0x0004, False, job_object_name,
+            )
+            if not handle:
+                return 0
+            try:
+                usage = MemoryUsage()
+                if not kernel32.QueryInformationJobObject(
+                    handle, 28, ctypes.byref(usage),
+                    ctypes.sizeof(usage), None,
+                ):
+                    return 0
+                limit = int(os.environ["EXPERIMENT_HUB_JOB_MEMORY_LIMIT_BYTES"])
+                job_headroom = max(0, limit - int(usage.JobMemory))
+            finally:
+                kernel32.CloseHandle(handle)
+            available = (
+                job_headroom if available is None
+                else min(available, job_headroom)
+            )
+        except (ImportError, AttributeError, OSError, ValueError, KeyError):
+            # A managed child must choose the safe minibatch path if its
+            # aggregate Job Object budget cannot be read.
+            return 0
+    return available

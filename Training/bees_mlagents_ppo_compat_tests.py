@@ -1871,8 +1871,10 @@ class PocaTensorCacheTests(unittest.TestCase):
                 ),
                 4 * compat.BEES_OBSERVATION_SIZE * 4,
             )
+            import bees_poca_group_cache
+
             with mock.patch.object(
-                compat,
+                bees_poca_group_cache,
                 "POCA_PACKED_GROUP_CACHE_MAX_BYTES",
                 1,
             ):
