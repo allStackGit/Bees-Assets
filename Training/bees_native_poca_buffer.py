@@ -643,11 +643,12 @@ class NativePocaDenseField(NativePocaPreallocatedField):
 class NativePocaFieldView:
     """Read-only row window used while an optimizer consumes a minibatch."""
 
-    __slots__ = ("_field", "_start", "_stop", "_indices")
+    __slots__ = ("_field", "_start", "_stop", "_indices", "_selection_cache")
 
-    def __init__(self, field, start=0, stop=None, indices=None):
+    def __init__(self, field, start=0, stop=None, indices=None, selection_cache=None):
         self._field = field
         self._indices = indices
+        self._selection_cache = selection_cache
         if indices is None:
             self._start, self._stop, _ = slice(
                 start, len(field) if stop is None else stop,
@@ -655,10 +656,11 @@ class NativePocaFieldView:
         else:
             self._start, self._stop = 0, len(indices)
 
-    def reset_indexed(self, field, indices):
+    def reset_indexed(self, field, indices, selection_cache=None):
         """Rebind a reusable minibatch view after its previous update finishes."""
         self._field = field
         self._indices = indices
+        self._selection_cache = selection_cache
         self._start, self._stop = 0, len(indices)
 
     def __len__(self):
@@ -719,7 +721,7 @@ class NativePocaFieldView:
         else:
             take_rows = getattr(self._field, "_take_numeric_rows", None)
             if callable(take_rows):
-                rows = take_rows(self._indices, dtype)
+                rows = take_rows(self._indices, dtype, self._selection_cache)
                 if rows is not None:
                     if copy is False:
                         raise ValueError("native POCA indexed views require a copy")
@@ -971,7 +973,7 @@ class NativePocaSegmentedField:
         self._copy_numeric_range_to(rows, 0, start, stop - start)
         return rows
 
-    def _take_numeric_rows(self, indices, dtype=None):
+    def _take_numeric_rows(self, indices, dtype=None, selection_cache=None):
         import numpy as np
 
         schema = self._numeric_segment_schema()
@@ -981,14 +983,23 @@ class NativePocaSegmentedField:
         result_dtype = source_dtype if dtype is None else np.dtype(dtype)
         if result_dtype.kind not in "biuf":
             return None
-        source_indices = np.asarray(indices, dtype=np.intp)
+        # All views in a minibatch share this cache. Fields with identical
+        # segment boundaries can reuse the same row routing plan.
+        cache_key = tuple(self._ends) if selection_cache is not None else None
+        plan = selection_cache.get(cache_key) if selection_cache is not None else None
+        if plan is not None:
+            source_indices, groups = plan
+        else:
+            source_indices = np.asarray(indices, dtype=np.intp)
+            groups = None
         if source_indices.ndim != 1:
             raise ValueError("native POCA row indices must be one-dimensional")
-        if np.any(source_indices < 0):
-            source_indices = np.where(source_indices < 0,
-                source_indices + self._length, source_indices)
-        if np.any(source_indices < 0) or np.any(source_indices >= self._length):
-            raise IndexError("native POCA segmented field index out of range")
+        if plan is None:
+            if np.any(source_indices < 0):
+                source_indices = np.where(source_indices < 0,
+                    source_indices + self._length, source_indices)
+            if np.any(source_indices < 0) or np.any(source_indices >= self._length):
+                raise IndexError("native POCA segmented field index out of range")
         # Shuffling packs numeric fields into one array. Most subsequent
         # minibatches can index it directly without sorting indices or
         # building a segment-routing plan for every field.
@@ -998,21 +1009,24 @@ class NativePocaSegmentedField:
         if not len(source_indices):
             return rows
 
-        segment_ends = np.asarray(self._ends, dtype=np.intp)
-        segment_indices = np.searchsorted(
-            segment_ends, source_indices, side="right",
-        )
-        order = np.argsort(segment_indices, kind="stable")
-        ordered_segments = segment_indices[order]
-        boundaries = np.flatnonzero(np.diff(ordered_segments)) + 1
-        start = 0
-        for stop in (*boundaries, len(order)):
-            segment = int(ordered_segments[start])
-            positions = order[start:stop]
-            segment_start = int(segment_ends[segment - 1]) if segment else 0
-            local_indices = source_indices[positions] - segment_start
+        if groups is None:
+            segment_ends = np.asarray(self._ends, dtype=np.intp)
+            segment_indices = np.searchsorted(segment_ends, source_indices, side="right")
+            order = np.argsort(segment_indices, kind="stable")
+            ordered_segments = segment_indices[order]
+            boundaries = np.flatnonzero(np.diff(ordered_segments)) + 1
+            groups = []
+            start = 0
+            for stop in (*boundaries, len(order)):
+                segment = int(ordered_segments[start])
+                positions = order[start:stop]
+                segment_start = int(segment_ends[segment - 1]) if segment else 0
+                groups.append((segment, positions, source_indices[positions] - segment_start))
+                start = stop
+            if selection_cache is not None:
+                selection_cache[cache_key] = source_indices, groups
+        for segment, positions, local_indices in groups:
             rows[positions] = self._fields[segment][local_indices]
-            start = stop
         return rows
 
     def __array__(self, dtype=None, copy=None):
@@ -1347,20 +1361,24 @@ class NativePocaBuffer(MutableMapping):
 
     def make_indexed_mini_batch(self, indices):
         batch = NativePocaBuffer()
+        selection_cache = {}
         for key, field in self._fields.items():
-            batch[key] = NativePocaFieldView(field, indices=indices)
+            batch[key] = NativePocaFieldView(
+                field, indices=indices, selection_cache=selection_cache,
+            )
         return batch
 
     def fill_indexed_mini_batch(self, batch, indices):
         """Reuse row-view objects when repeatedly selecting this same buffer."""
         if not isinstance(batch, NativePocaBuffer):
             raise TypeError("native PPO indexed minibatch must be a NativePocaBuffer")
+        selection_cache = {}
         if batch._fields.keys() != self._fields.keys():
             batch._fields.clear()
             for key, field in self._fields.items():
                 batch._fields[key] = NativePocaFieldView(
                     field,
-                    indices=indices,
+                    indices=indices, selection_cache=selection_cache,
                 )
         else:
             for key, field in self._fields.items():
@@ -1368,10 +1386,10 @@ class NativePocaBuffer(MutableMapping):
                 if not isinstance(view, NativePocaFieldView):
                     batch._fields[key] = NativePocaFieldView(
                         field,
-                        indices=indices,
+                        indices=indices, selection_cache=selection_cache,
                     )
                 else:
-                    view.reset_indexed(field, indices)
+                    view.reset_indexed(field, indices, selection_cache)
         return batch
 
     def resequence_and_append(
