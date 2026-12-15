@@ -1159,6 +1159,8 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
     /// model-batched path: short windows use bounded disjoint partitions,
     /// while longer heterogeneous arenas use dynamically claimed worlds.
     /// A one-worker window still runs inline without scheduling overhead.
+    /// Returns an allocation error before mutating worlds if the persistent
+    /// multi-worker pool cannot be created.
     pub fn run_parallel_window<F>(
         &mut self,
         steps_per_world: NonZeroU32,
