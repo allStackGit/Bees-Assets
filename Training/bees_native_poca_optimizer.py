@@ -237,13 +237,23 @@ def native_poca_value_loss(
 
     losses = []
     denominator = None
+    active = loss_masks != 0
+    if sample_weights is not None and sample_weights.shape[0] == active.shape[0]:
+        active = active & (sample_weights.to(device=active.device) != 0)
     for name, head in values.items():
-        old_value = old_values[name]
+        mask = active.to(device=head.device)
+        for _ in range(1, head.ndim):
+            mask = mask.unsqueeze(-1)
+        # Padded rows must be removed before squaring. A zero weight after
+        # squaring cannot suppress an overflow or a NaN in those rows.
+        head = torch.where(mask, head, 0.0)
+        old_value = torch.where(mask, old_values[name], 0.0)
+        target = torch.where(mask, returns[name], 0.0)
         clipped = old_value + torch.clamp(
             head - old_value, -epsilon, epsilon,
         )
-        unclipped_error = (returns[name] - head) ** 2
-        clipped_error = (returns[name] - clipped) ** 2
+        unclipped_error = (target - head) ** 2
+        clipped_error = (target - clipped) ** 2
         loss, denominator = native_poca_weighted_mean(
             torch.max(unclipped_error, clipped_error),
             loss_masks,
