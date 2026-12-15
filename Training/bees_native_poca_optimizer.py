@@ -136,15 +136,20 @@ def native_poca_log_probs_from_buffer(buffer):
     return NativePocaActionLogProbs(continuous, discrete)
 
 
-def native_poca_tensor(values, *, device, dtype=None):
-    """Materialize a native numeric field without the trainer tensor adapter."""
+def native_poca_array(values, dtype=None):
+    """Borrow packed numeric rows when possible, preserving dtype conversion."""
     import numpy as np
-    import torch
 
     numeric_view = getattr(values, "_numeric_array_view", None)
     array = numeric_view() if callable(numeric_view) else None
-    if array is None:
-        array = np.asanyarray(values)
+    return np.asanyarray(values if array is None else array, dtype=dtype)
+
+
+def native_poca_tensor(values, *, device, dtype=None):
+    """Materialize a native numeric field without the trainer tensor adapter."""
+    import torch
+
+    array = native_poca_array(values)
     if dtype is None:
         dtype = torch.float32
     return torch.as_tensor(array, dtype=dtype, device=device)
@@ -614,7 +619,7 @@ def validate_native_poca_trajectory_rewards(buffer, trajectory_length):
             raise ValueError(f"native POCA {label} are missing")
         try:
             field = buffer[field_key]
-            rows = np.asarray(field, dtype=np.float32)
+            rows = native_poca_array(field, dtype=np.float32)
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             raise ValueError(
                 f"native POCA {label} are missing or not numeric"
@@ -838,10 +843,10 @@ def native_poca_complete_trajectory(
         global_advantages_field.set(global_advantages)
 
     trainer.collected_rewards["environment"][agent_id] += np.sum(
-        buffer[FieldKey.ENVIRONMENT_REWARDS], dtype=np.float64,
+        native_poca_array(buffer[FieldKey.ENVIRONMENT_REWARDS]), dtype=np.float64,
     )
     trainer.collected_group_rewards[agent_id] += np.sum(
-        buffer[FieldKey.GROUP_REWARD], dtype=np.float64,
+        native_poca_array(buffer[FieldKey.GROUP_REWARD]), dtype=np.float64,
     )
     for name, reward_total in computed_reward_totals.items():
         trainer.collected_rewards[name][agent_id] += reward_total
