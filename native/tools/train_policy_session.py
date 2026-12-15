@@ -2995,6 +2995,9 @@ def main():
                     ),
                     check_unfinished=hub_barrier,
                     delivery_event=receiver.delivery_event if receiver is not None else None,
+                    verified_delivery_digest=(
+                        receiver.verified_delivery_digest if receiver is not None else None
+                    ),
                 )
                 collector_barrier_wall_seconds = time.monotonic() - barrier_started
                 if receiver is not None:

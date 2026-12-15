@@ -550,6 +550,10 @@ class BundleReceiver:
         self.active_orders = None
         self.input_archives = {}
         self.inflight = set()
+        # Only live imports verified while writing may skip a second full
+        # artifact hash at the collection barrier. Restarted receivers must
+        # verify existing bundles from disk.
+        self.verified_deliveries = {}
         # A collector's partially transferred bytes have one immutable
         # SHA/length identity and one private temp file. Only the holder
         # of its existing active work order may append further bytes.
@@ -653,6 +657,7 @@ class BundleReceiver:
             staged = list(self.staged_uploads.values())
             self.staged_uploads.clear()
             self.active_orders = orders
+            self.verified_deliveries.clear()
             self.input_archives = dict(archives)
             self.input_bytes_served = 0
             self.upload_bytes_received = 0
@@ -674,6 +679,7 @@ class BundleReceiver:
             staged = list(self.staged_uploads.values())
             self.staged_uploads.clear()
             self.active_orders = None
+            self.verified_deliveries.clear()
             self.input_archives.clear()
         for state in staged:
             state["path"].unlink(missing_ok=True)
@@ -735,6 +741,19 @@ class BundleReceiver:
             self.inflight.discard(collector_id)
             self.idle.notify_all()
         self.delivery_event.set()
+
+    def record_verified_delivery(self, orders, collector_id, receipt_sha256):
+        with self.lock:
+            if self.active_orders is not orders or collector_id not in self.inflight:
+                raise LookupError("collector work order changed during import")
+            self.verified_deliveries[collector_id] = receipt_sha256
+        self.delivery_event.set()
+
+    def verified_delivery_digest(self, orders, collector_id):
+        with self.lock:
+            if self.active_orders is not orders:
+                return None
+            return self.verified_deliveries.get(collector_id)
 
     def _issued_stage_path(self, collector_id, digest, total):
         # The issued order already binds a job-specific collection digest.
@@ -1055,6 +1074,7 @@ def _receiver_handler(owner):
                     staged["path"], job, orders, owner.inbox,
                     archive_sha256=digest, archive_bytes=total,
                 )
+                owner.record_verified_delivery(orders, collector_id, imported["receipt_sha256"])
                 result = {
                     # Import verified the receipt and hashed every artifact
                     # while writing the private staging directory. The

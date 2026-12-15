@@ -850,7 +850,8 @@ def verify_bundle(path, job, orders):
 
 
 def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
-                         archive_inbox=None, check_unfinished=None, delivery_event=None):
+                         archive_inbox=None, check_unfinished=None, delivery_event=None,
+                         verified_delivery_digest=None):
     """Verify delivered bundles concurrently and return them in issued order."""
     from concurrent.futures import ThreadPoolExecutor
     from collections import deque
@@ -895,7 +896,16 @@ def wait_for_collections(inbox, orders, timeout_seconds, progress=None,
             if imported["receipt_sha256"] != verified["sha256"]:
                 raise ValueError("collector receipt changed during archive publication")
         else:
-            verify_bundle_files(receipt, expected_receipt_sha256=verified["sha256"])
+            digest = (
+                verified_delivery_digest(orders, job["id"])
+                if verified_delivery_digest is not None else None
+            )
+            if digest is None:
+                verify_bundle_files(receipt, expected_receipt_sha256=verified["sha256"])
+            elif digest != verified["sha256"]:
+                raise ValueError("collector receipt changed after verified upload")
+            # The live receiver hashed every artifact while writing it.
+            # The learner verifies the files again at its consumption boundary.
         return verified, imported, receipt
 
     started = time.monotonic()
