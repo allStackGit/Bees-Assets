@@ -927,6 +927,7 @@ def native_poca_complete_trajectory(
 
     from bees_native_poca_buffer import (
         NativePocaBuffer,
+        NativePocaPreallocatedField,
         NativePocaFieldKey as FieldKey,
         NativePocaRewardKeyPrefix as RewardPrefix,
     )
@@ -1019,7 +1020,10 @@ def native_poca_complete_trajectory(
             returns = prepared_signals[name][1]
             if returns.shape != (buffer.num_experiences,):
                 raise ValueError(f"native POCA prepared returns are invalid for {name!r}")
-            returns_field.set(returns)
+            if isinstance(returns_field, NativePocaPreallocatedField):
+                returns_field.adopt_numeric_rows(returns)
+            else:
+                returns_field.set(returns)
         elif values_view is None:
             # Materializing the list-backed rollout field already gives
             # returns an independent writable array; reuse that allocation.
@@ -1061,7 +1065,10 @@ def native_poca_complete_trajectory(
         advantage_field = buffer[(RewardPrefix.ADVANTAGE, name)]
         if prepared_signals is not None:
             advantage = prepared_signals[name][2]
-            advantage_field.set(advantage)
+            if isinstance(advantage_field, NativePocaPreallocatedField):
+                advantage_field.adopt_numeric_rows(advantage)
+            else:
+                advantage_field.set(advantage)
         else:
             set_difference = getattr(advantage_field, "set_difference", None)
             if callable(set_difference):
@@ -1093,7 +1100,10 @@ def native_poca_complete_trajectory(
             )
         advantage_count += 1
     if prepared_signals is not None:
-        global_advantages_field.set(prepared_advantages)
+        if isinstance(global_advantages_field, NativePocaPreallocatedField):
+            global_advantages_field.adopt_numeric_rows(prepared_advantages)
+        else:
+            global_advantages_field.set(prepared_advantages)
     else:
         np.divide(
             global_advantages,

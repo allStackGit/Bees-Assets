@@ -226,7 +226,7 @@ class NativePocaPreallocatedField:
 
     SMALL_NUMERIC_ROW_ELEMENTS = 32
 
-    __slots__ = ("_rows", "_capacity", "_length", "padding_value")
+    __slots__ = ("_rows", "_capacity", "_length", "_borrowed", "padding_value")
 
     def __init__(self, capacity, padding_value=0.0):
         import numpy as np
@@ -234,6 +234,7 @@ class NativePocaPreallocatedField:
         self._capacity = capacity
         self._rows = np.empty(capacity, dtype=object)
         self._length = 0
+        self._borrowed = False
         self.padding_value = padding_value
 
     @staticmethod
@@ -262,6 +263,7 @@ class NativePocaPreallocatedField:
         for index in range(self._length):
             rows[index] = self._rows[index]
         self._rows = rows
+        self._borrowed = False
 
     def _prepare_numeric_dtype(self, incoming):
         import numpy as np
@@ -273,6 +275,7 @@ class NativePocaPreallocatedField:
             rows = np.empty((self._capacity, *self._rows.shape[1:]), dtype=dtype)
             rows[:self._length] = self._rows[:self._length]
             self._rows = rows
+            self._borrowed = False
 
     def _prepare_value_storage(self, value):
         import numpy as np
@@ -329,6 +332,12 @@ class NativePocaPreallocatedField:
                 not rows.flags.writeable or len(rows) != self._capacity):
             raise ValueError("native POCA borrowed storage must match the empty field")
         self._rows = rows
+        self._borrowed = True
+
+    def adopt_numeric_rows(self, rows):
+        """Expose a completed batch slice until this field is reset."""
+        self.bind_empty_numeric_storage(rows)
+        self._length = len(rows)
 
     def __iter__(self):
         return iter(self._rows[:self._length])
@@ -580,6 +589,12 @@ class NativePocaPreallocatedField:
         self._length = selected
 
     def clear(self):
+        if self._borrowed:
+            import numpy as np
+
+            # A reset field may be reused independently of its former batch.
+            self._rows = np.empty(self._capacity, dtype=object)
+            self._borrowed = False
         if self._length and self._rows.dtype == object:
             self._rows[:self._length] = None
         self._length = 0
