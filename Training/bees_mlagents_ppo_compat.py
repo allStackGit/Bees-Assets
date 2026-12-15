@@ -8790,6 +8790,14 @@ def install_inactive_continuous_action_masking(
 
         native_buffer = isinstance(batch, NativePocaBuffer)
         if native_buffer:
+            from bees_native_poca_buffer import NativePocaFieldKey as FieldKey
+
+            action_mask_key = FieldKey.ACTION_MASK
+            memory_key = FieldKey.MEMORY
+            critic_memory_key = FieldKey.CRITIC_MEMORY
+            baseline_memory_key = FieldKey.BASELINE_MEMORY
+            loss_mask_key = FieldKey.MASKS
+            advantages_key = FieldKey.ADVANTAGES
             value_prefix = NativePocaRewardKeyPrefix.VALUE_ESTIMATES
             returns_prefix = NativePocaRewardKeyPrefix.RETURNS
             baselines_prefix = NativePocaRewardKeyPrefix.BASELINES
@@ -8797,6 +8805,13 @@ def install_inactive_continuous_action_masking(
             from mlagents.trainers.buffer import RewardSignalUtil
 
             from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
+
+            action_mask_key = BufferKey.ACTION_MASK
+            memory_key = BufferKey.MEMORY
+            critic_memory_key = BufferKey.CRITIC_MEMORY
+            baseline_memory_key = BufferKey.BASELINE_MEMORY
+            loss_mask_key = BufferKey.MASKS
+            advantages_key = BufferKey.ADVANTAGES
 
         cached = getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None)
         actor_update = bool(
@@ -8870,7 +8885,7 @@ def install_inactive_continuous_action_masking(
 
         started = time.perf_counter()
         act_masks = (
-            ModelUtils.list_to_tensor(batch[BufferKey.ACTION_MASK])
+            ModelUtils.list_to_tensor(batch[action_mask_key])
             if cached is None
             else cached["action_masks"]
         )
@@ -8911,28 +8926,28 @@ def install_inactive_continuous_action_masking(
         started = time.perf_counter()
         if cached is None:
             memories = [
-                ModelUtils.list_to_tensor(batch[BufferKey.MEMORY][i])
+                ModelUtils.list_to_tensor(batch[memory_key][i])
                 for i in range(
                     0,
-                    len(batch[BufferKey.MEMORY]),
+                    len(batch[memory_key]),
                     self.policy.sequence_length,
                 )
             ]
             if len(memories) > 0:
                 memories = torch.stack(memories).unsqueeze(0)
             value_memories = [
-                ModelUtils.list_to_tensor(batch[BufferKey.CRITIC_MEMORY][i])
+                ModelUtils.list_to_tensor(batch[critic_memory_key][i])
                 for i in range(
                     0,
-                    len(batch[BufferKey.CRITIC_MEMORY]),
+                    len(batch[critic_memory_key]),
                     self.policy.sequence_length,
                 )
             ]
             baseline_memories = [
-                ModelUtils.list_to_tensor(batch[BufferKey.BASELINE_MEMORY][i])
+                ModelUtils.list_to_tensor(batch[baseline_memory_key][i])
                 for i in range(
                     0,
-                    len(batch[BufferKey.BASELINE_MEMORY]),
+                    len(batch[baseline_memory_key]),
                     self.policy.sequence_length,
                 )
             ]
@@ -8960,11 +8975,11 @@ def install_inactive_continuous_action_masking(
 
                 old_log_probs = ActionLogProbs.from_buffer(batch).flatten()
             loss_masks = ModelUtils.list_to_tensor(
-                batch[BufferKey.MASKS],
+                batch[loss_mask_key],
                 dtype=torch.bool,
             )
             advantages = ModelUtils.list_to_tensor(
-                batch[BufferKey.ADVANTAGES]
+                batch[advantages_key]
             )
         else:
             old_log_probs = cached["old_log_probs"]
