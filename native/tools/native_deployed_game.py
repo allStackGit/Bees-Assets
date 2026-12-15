@@ -71,6 +71,11 @@ def verify_deployment(package, pointer):
     if hashlib.sha256(model_bytes).hexdigest() != verified["manifest_sha256"]:
         raise ValueError("native deployment manifest changed during verification")
     checkpoint = Path(verified["learner_checkpoint"])
+    # verify_package already hashed every referenced artifact. The manifest
+    # snapshot above is bound to that verification by manifest_sha256.
+    models = model["models"]
+    if len(models) != 1 or checkpoint != package / "policy" / models[0]["path"]:
+        raise ValueError("native deployment policy changed during verification")
     if (record["identity_sha256"] != digest or
             deployment_id != "native-" + digest[:24] or
             record["deployment_id"] != deployment_id or
@@ -83,7 +88,7 @@ def verify_deployment(package, pointer):
             identity["promotion_evidence"]["type"] not in (
                 "passing-evaluation", "generation-zero-bootstrap") or
             record["policy_manifest_sha256"] != verified["manifest_sha256"] or
-            file_sha256(checkpoint) != identity["checkpoint_sha256"]):
+            models[0]["sha256"] != identity["checkpoint_sha256"]):
         raise ValueError("native deployment package identity differs from its pointer")
     return record, verified
 
@@ -110,6 +115,7 @@ def install_deployment(source, target):
     packages = target / "packages"
     packages.mkdir(parents=True, exist_ok=True)
     package = packages / pointer["deployment_id"]
+    published = False
     if not package.exists():
         staging = Path(tempfile.mkdtemp(prefix=".install-native-", dir=packages))
         try:
@@ -137,13 +143,18 @@ def install_deployment(source, target):
             sync_directory(staging)
             try:
                 publish_new_directory(staging, package)
+                published = True
             except FileExistsError:
                 # Another installer won. The complete package is verified below.
                 pass
         finally:
             if staging.exists():
                 shutil.rmtree(staging)
-    verify_deployment(package, pointer)
+    # A successful directory rename preserves the exact verified staged
+    # files. A pre-existing or concurrently published package needs its own
+    # verification before the pointer can reference it.
+    if not published:
+        verify_deployment(package, pointer)
     if document_snapshot(pointer_path)[0] != pointer_bytes:
         raise ValueError("source deployment changed during installation")
     atomic_json(target / "current-native-deployment.json", pointer)
