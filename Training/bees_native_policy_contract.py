@@ -115,11 +115,11 @@ _NATIVE_DEVICE = None
 
 def configure_native_device(device, *, threads=None):
     """Set the learner's device before creating any modules or worker threads."""
-    import os
     import torch
 
     if threads is None:
-        threads = max(1, min((os.cpu_count() or 2) // 2, 4))
+        from bees_cpu_budget import default_native_torch_threads
+        threads = default_native_torch_threads()
     torch.set_num_threads(threads)
     global _NATIVE_DEVICE
     _NATIVE_DEVICE = torch.device(device)

@@ -2203,17 +2203,19 @@ def main(argv=None):
     if learner_runtime_sha256() != learner_source_sha:
         raise ValueError("native learner source changed; restart the resident learner")
     import torch
+    from bees_cpu_budget import default_native_torch_threads
+    effective_torch_threads = (
+        args.torch_threads if args.torch_threads is not None
+        else default_native_torch_threads(args.learner_gpus)
+    )
     global _TORCH_THREAD_COUNT, _TORCH_THREAD_CONFIGURATION_SET
     if not _TORCH_THREAD_CONFIGURATION_SET:
-        # Each torchrun rank receives its share of the Hub CPU lease.
-        # Bound both Torch's intra-op and inter-op pools before importing
-        # optimizer modules or launching any parallel learner work.
-        if args.torch_threads is not None:
-            torch.set_num_threads(args.torch_threads)
-            torch.set_num_interop_threads(args.torch_threads)
-        _TORCH_THREAD_COUNT = args.torch_threads
+        # Configure both pools before any parallel learner work begins.
+        torch.set_num_threads(effective_torch_threads)
+        torch.set_num_interop_threads(effective_torch_threads)
+        _TORCH_THREAD_COUNT = effective_torch_threads
         _TORCH_THREAD_CONFIGURATION_SET = True
-    elif _TORCH_THREAD_COUNT != args.torch_threads:
+    elif _TORCH_THREAD_COUNT != effective_torch_threads:
         raise ValueError("resident learner cannot change Torch thread counts")
     import yaml
     from bees_native_poca_update import native_poca_update_policy
@@ -2279,7 +2281,7 @@ def main(argv=None):
     elif int(os.environ.get("WORLD_SIZE", "1")) > 1:
         parser.error("distributed native learner must request the full torchrun world")
     from bees_native_policy_contract import configure_native_device
-    configure_native_device(device, threads=args.torch_threads)
+    configure_native_device(device, threads=effective_torch_threads)
     # Every native CUDA/ROCm PPO minibatch previously forced multiple
     # GPU-to-CPU scalar synchronizations for diagnostic losses and
     # centralized-critic normalization. Delay detached statistics until

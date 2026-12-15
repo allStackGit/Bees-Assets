@@ -3682,17 +3682,9 @@ class _PocaCpuMinibatchPreparer:
                 else None
             )
         )
-        # os.cpu_count() describes the machine, NOT the CPU quota
-        # granted to this learner. A Hub-controlled distributed update
-        # may launch several local GPU ranks under a small CPU lease.
-        # Respect Linux cpusets and the rank's explicit Torch thread
-        # allocation before spawning any background packing threads.
-        affinity = getattr(os, "sched_getaffinity", None)
-        cpu_count = (
-            len(affinity(0)) if affinity is not None
-            else (getattr(os, "process_cpu_count", os.cpu_count)() or 1)
-        )
-        self.effective_cpus = max(1, int(cpu_count))
+        # Respect the process affinity and any visible cgroup CPU quota.
+        from bees_cpu_budget import process_cpu_capacity
+        self.effective_cpus = process_cpu_capacity()
         self.torch_threads = max(1, int(torch.get_num_threads()))
         self.cpu_budget = min(self.effective_cpus, self.torch_threads)
         self.workers = max(
