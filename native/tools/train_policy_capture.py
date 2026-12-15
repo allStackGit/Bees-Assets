@@ -130,6 +130,8 @@ def _validate_finite_observations(rows):
 
 def _cached_action_masks(row, cache):
     """Reuse flattened masks with a fixed cap across long learner rounds."""
+    while len(cache) > ACTION_MASK_CACHE_MAX_ENTRIES:
+        del cache[next(iter(cache))]
     key = bytes(row["fire_allowed"]), bytes(row["special_allowed"])
     mask = cache.get(key)
     if mask is None:
