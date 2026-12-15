@@ -87,14 +87,18 @@ def bundle_token(token_file=None):
         # the coordinator. Only this machine-local operator-owned file is
         # opened by the worker after the resource lease starts.
         source = Path(token_file).absolute()
-        if source.is_symlink():
-            raise ValueError("native bundle token file cannot be a symlink")
-        source = source.resolve(strict=True)
-        stat = source.stat()
-        if not source.is_file() or stat.st_size > 512 or (
-                os.name == "posix" and stat.st_mode & 0o077):
-            raise ValueError("native bundle token file must be a private regular file")
-        token = source.read_text(encoding="ascii").strip()
+        # Inspect and read the same handle. A path replacement between a
+        # separate stat and read could expose a different file or block on
+        # a pipe. open_upload_stage rejects links and nonregular files.
+        stream, metadata = open_upload_stage(source)
+        with stream:
+            if metadata.st_size > 512 or (
+                    os.name == "posix" and metadata.st_mode & 0o077):
+                raise ValueError("native bundle token file must be a private regular file")
+            raw = stream.read(513)
+            if len(raw) > 512 or len(raw) != metadata.st_size:
+                raise ValueError("native bundle token file changed while reading")
+        token = raw.decode("ascii").strip()
     if not isinstance(token, str) or not 32 <= len(token) <= 256 or any(
             character.isspace() or ord(character) < 33 or ord(character) > 126
             for character in token):
