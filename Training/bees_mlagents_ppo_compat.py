@@ -2756,10 +2756,11 @@ def _build_poca_group_obs_cache(
         # The candidate maps retain Python dict entries, six-word byte keys,
         # and row ids while the final packed values are allocated. Reserve a
         # conservative pointer-size-scaled allowance for those transient
-        # indexes instead of counting only their NumPy arrays.
+        # indexes instead of counting only their NumPy arrays. Include the
+        # identity lookup for repeated captured arrays.
         dedup_index_bytes = (
-            size + actual_members
-        ) * 64 * np.dtype(np.intp).itemsize
+            (size + actual_members) * 64 + actual_members * 8
+        ) * np.dtype(np.intp).itemsize
         if lookup_bytes + source_bytes + dedup_index_bytes >= packed_limit:
             return _PocaRaggedGroupObs(fields)
         unique_sources = np.empty(actual_members, dtype=np.int64)
@@ -2787,6 +2788,7 @@ def _build_poca_group_obs_cache(
 
         unique_candidates = {}
         focal_to_unique = {}
+        group_identity = {}
         position_lookups = []
         input_rows = 0
 
@@ -2811,9 +2813,26 @@ def _build_poca_group_obs_cache(
             return unique_index
 
         def intern_group_row(row, source):
-            nonlocal unique_count
             nonlocal input_rows
             input_rows += 1
+            # Captured group rows often reference the same immutable array.
+            # Keep the array alive with the index so object IDs cannot be reused
+            # during this cache build. Other inputs still use bitwise equality.
+            cacheable = (
+                isinstance(row, np.ndarray) and row.dtype == np.float32
+                and row.ndim == 1 and row.flags.c_contiguous
+            )
+            if cacheable:
+                previous = group_identity.get(id(row))
+                if previous is not None and previous[0] is row:
+                    return previous[1]
+            unique_index = intern_distinct_group_row(row, source)
+            if cacheable:
+                group_identity[id(row)] = (row, unique_index)
+            return unique_index
+
+        def intern_distinct_group_row(row, source):
+            nonlocal unique_count
             row = np.asarray(row, dtype=np.float32)
             if not row.flags.c_contiguous:
                 row = np.ascontiguousarray(row)
@@ -2873,10 +2892,7 @@ def _build_poca_group_obs_cache(
                 continue
             lookup = np.full(size, -1, dtype=np.int32)
             for source_index in source_rows:
-                row = np.asarray(
-                    field[int(source_index)][position],
-                    dtype=np.float32,
-                )
+                row = field[int(source_index)][position]
                 lookup[int(source_index)] = intern_group_row(
                     row,
                     ("group", int(source_index), int(position)),
