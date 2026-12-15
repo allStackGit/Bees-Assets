@@ -1164,7 +1164,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         steps_per_world: NonZeroU32,
         worker_count: NonZeroUsize,
         decide: &F,
-    ) -> ParallelWindow<R::Error>
+    ) -> Result<ParallelWindow<R::Error>, &'static str>
     where
         S: Send,
         R: Sync,
@@ -1175,7 +1175,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         let mut result = ParallelWindow::default();
         if self.worlds.is_empty() {
             result.wall_elapsed = started.elapsed();
-            return result;
+            return Ok(result);
         }
 
         let workers = worker_count.get().min(self.worlds.len());
@@ -1184,8 +1184,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
         if workers > 1 {
             // Reserve workers before any World changes so allocation
             // failure never partially advances this collection window.
-            self.ensure_physics_pool(workers)
-                .expect("unable to allocate persistent native physics workers");
+            self.ensure_physics_pool(workers)?;
         }
         if self.window_action_buffers.len() < workers {
             self.window_action_buffers.resize_with(workers, Vec::new);
@@ -1206,7 +1205,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             ));
             self.measurements.merge(&part.measurements);
             part.wall_elapsed = started.elapsed();
-            return part;
+            return Ok(part);
         }
 
         // Dynamic claims balance heterogeneous multi-world workloads; the
@@ -1305,7 +1304,7 @@ impl<S, R: GameRules<S>> Simulation<S, R> {
             }
         }
         result.wall_elapsed = started.elapsed();
-        result
+        Ok(result)
     }
 }
 
@@ -1475,7 +1474,7 @@ mod tests {
             NonZeroU32::new(13).unwrap(),
             NonZeroUsize::new(4).unwrap(),
             &decide,
-        );
+        ).unwrap();
         assert!(report.failed_worlds.is_empty());
         assert_eq!(report.skipped_failed_worlds, 0);
         assert_eq!(report.measurements, serial.measurements());
@@ -1522,7 +1521,7 @@ mod tests {
             NonZeroU32::new(5).unwrap(),
             NonZeroUsize::new(3).unwrap(),
             &decide,
-        );
+        ).unwrap();
         assert_eq!(report.failed_worlds.len(), 1);
         assert_eq!(report.measurements.ticks, 12);
         assert_eq!(report.measurements.failed_steps, 1);
@@ -1535,7 +1534,7 @@ mod tests {
             NonZeroU32::new(1).unwrap(),
             NonZeroUsize::new(3).unwrap(),
             &decide,
-        );
+        ).unwrap();
         assert_eq!(next.skipped_failed_worlds, 1);
         assert!(next.failed_worlds.is_empty());
         assert_eq!(sim.world(1).unwrap().tick(), 2);

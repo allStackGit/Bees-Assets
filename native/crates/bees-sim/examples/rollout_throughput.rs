@@ -176,18 +176,22 @@ fn measure(
     let mut sim = build_worlds(opt, assets, projectiles);
     let no_policy_actions = |_: &World<CombatWorld>, _: &mut Vec<Decision>| {};
     // Same unmeasured warm-up in both configurations.
-    let warm = sim.run_parallel_window(
-        NonZeroU32::new(20).unwrap(),
-        NonZeroUsize::new(workers).unwrap(),
-        &no_policy_actions,
-    );
+    let warm = sim
+        .run_parallel_window(
+            NonZeroU32::new(20).unwrap(),
+            NonZeroUsize::new(workers).unwrap(),
+            &no_policy_actions,
+        )
+        .expect("unable to allocate persistent native physics workers");
     assert!(warm.failed_worlds.is_empty(), "benchmark warm-up failed");
 
-    let report = sim.run_parallel_window(
-        NonZeroU32::new(opt.steps).unwrap(),
-        NonZeroUsize::new(workers).unwrap(),
-        &no_policy_actions,
-    );
+    let report = sim
+        .run_parallel_window(
+            NonZeroU32::new(opt.steps).unwrap(),
+            NonZeroUsize::new(workers).unwrap(),
+            &no_policy_actions,
+        )
+        .expect("unable to allocate persistent native physics workers");
     assert!(report.failed_worlds.is_empty(), "native physics step failed");
     let m = report.measurements;
     println!(
