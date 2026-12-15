@@ -393,6 +393,123 @@ class GroupRewardSeries:
         return self.ticks, cumulative
 
 
+class GroupRewardStore:
+    """Bound resident journal reward payloads across interleaved episodes.
+
+    Completed chunks live in a disposable file. Each series links its own
+    chunks, so the index stays constant-sized even for a long-running world.
+    The capture reader materializes only the episode being handed to PPO.
+    """
+    _header = struct.Struct("<qQ")
+    _chunk_events = 4096
+    _resident_events = 524288
+
+    def __init__(self):
+        self._pending = OrderedDict()
+        self._count = 0
+        self._file = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self._file is not None:
+            self._file.close()
+        self._pending.clear()
+
+    def series(self):
+        return _StoredGroupRewards(self)
+
+    def added(self, series):
+        self._count += 1
+        self._pending[series] = None
+        self._pending.move_to_end(series)
+        if len(series.pending.ticks) >= self._chunk_events:
+            self.flush(series)
+        while self._count > self._resident_events:
+            self.flush(next(iter(self._pending)))
+
+    def remove_pending(self, series):
+        self._pending.pop(series, None)
+        self._count -= len(series.pending.ticks)
+
+    def flush(self, series):
+        pending = series.pending
+        if not pending.ticks:
+            return
+        if self._file is None:
+            self._file = tempfile.TemporaryFile()
+        self._file.seek(0, os.SEEK_END)
+        offset = self._file.tell()
+        self._file.write(self._header.pack(series.head, len(pending.ticks)))
+        self._file.write(memoryview(pending.ticks).cast("B"))
+        self._file.write(memoryview(pending.amounts).cast("B"))
+        series.head = offset
+        series.spilled += len(pending.ticks)
+        series.finite &= bool(np.isfinite(np.frombuffer(pending.amounts, dtype=np.float64)).all())
+        self.remove_pending(series)
+        series.pending = GroupRewardSeries()
+
+    def materialize(self, series):
+        result = GroupRewardSeries()
+        count = series.spilled + len(series.pending.ticks)
+        result.ticks = array("Q", [0]) * count
+        result.amounts = array("d", [0]) * count
+        ticks = memoryview(result.ticks).cast("B")
+        amounts = memoryview(result.amounts).cast("B")
+        end = series.spilled
+        tick_size, amount_size = result.ticks.itemsize, result.amounts.itemsize
+        ticks[end * tick_size:] = memoryview(series.pending.ticks).cast("B")
+        amounts[end * amount_size:] = memoryview(series.pending.amounts).cast("B")
+        offset = series.head
+        while offset != -1:
+            self._file.seek(offset)
+            header = self._file.read(self._header.size)
+            previous, rows = self._header.unpack(header)
+            start = end - rows
+            if start < 0:
+                raise ValueError("invalid native reward spool chunk")
+            for target, size in ((ticks, tick_size), (amounts, amount_size)):
+                destination = target[start * size:end * size]
+                if self._file.readinto(destination) != len(destination):
+                    raise ValueError("truncated native reward spool")
+            offset, end = previous, start
+        if end:
+            raise ValueError("incomplete native reward spool")
+        self.remove_pending(series)
+        series.pending = GroupRewardSeries()
+        return result
+
+
+class _StoredGroupRewards:
+    def __init__(self, store):
+        self.store = store
+        self.pending = GroupRewardSeries()
+        self.head = -1
+        self.spilled = 0
+        self.last_tick = None
+        self.finite = True
+
+    def add(self, tick, amount):
+        self.pending.add(tick, amount)
+        self.last_tick = tick
+        self.store.added(self)
+
+    def valid(self, final_tick):
+        return ((self.last_tick is None or self.last_tick <= final_tick) and self.finite and
+                np.isfinite(np.frombuffer(self.pending.amounts, dtype=np.float64)).all())
+
+    def __len__(self):
+        return self.spilled + len(self.pending.ticks)
+
+    def materialize(self):
+        return self.store.materialize(self)
+
+    def discard(self):
+        self.store.remove_pending(self)
+        self.pending = GroupRewardSeries()
+
+
 
 def split_rebound_policy_lifetimes(
     ticks, boundaries, terminal, retirements, admissions, rebindings, learning_agents,
@@ -540,6 +657,19 @@ def split_rebound_policy_lifetimes(
 def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                        learner_slot=None, stats=None, capture_digest=None,
                        journal_digest=None, prepare_barrier=False):
+    # The spool belongs to the reader. Each emitted rollout owns its reward
+    # arrays, so prefetching or closing the reader cannot invalidate them.
+    with GroupRewardStore() as reward_store:
+        yield from _completed_rollouts(
+            capture, journal, manifest, manifest_sha, checkpoint_sha,
+            learner_slot, stats, capture_digest, journal_digest, prepare_barrier,
+            reward_store,
+        )
+
+
+def _completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
+                        learner_slot, stats, capture_digest, journal_digest,
+                        prepare_barrier, reward_store):
     models = {entry["slot"]: entry for entry in manifest["models"]}
     matching = {
         slot for slot, entry in models.items()
@@ -555,7 +685,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         learner_slots = {learner_slot}
     terminals = {}
     all_terminals = {}
-    rewards = defaultdict(GroupRewardSeries)
+    rewards = defaultdict(reward_store.series)
     ended_teams = defaultdict(dict)
     retirements = defaultdict(dict)
     admissions = defaultdict(dict)
@@ -735,15 +865,10 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
         groups = final["evaluation_context"]["group_agents_by_team"]
         if str(team) not in groups:
             raise ValueError("group reward belongs to an unknown episode team")
-        if (events.ticks and events.ticks[-1] > final["tick"]) or not np.isfinite(
-            np.frombuffer(events.amounts, dtype=np.float64)
-        ).all():
+        if not events.valid(final["tick"]):
             raise ValueError("invalid or out-of-order group reward journal")
-        reward_events += len(events.ticks)
-        reward_payload_bytes += (
-            len(events.ticks) * events.ticks.itemsize +
-            len(events.amounts) * events.amounts.itemsize
-        )
+        reward_events += len(events)
+        reward_payload_bytes += len(events) * (array("Q").itemsize + array("d").itemsize)
     if stats is not None:
         stats["reward_journal_events"] = stats.get("reward_journal_events", 0) + reward_events
         # Logical numeric payload, not Python allocator or peak RSS usage.
@@ -755,6 +880,7 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
     # buffer, so release them before capture frames are decoded.
     for reward_key in tuple(rewards):
         if reward_key[0] not in terminals:
+            rewards[reward_key].discard()
             del rewards[reward_key]
     for episode_records in (
         ended_teams,
@@ -922,6 +1048,11 @@ def completed_rollouts(capture, journal, manifest, manifest_sha, checkpoint_sha,
                     retirements, rewards, learning_agents, journal_id, enrolled,
                     effective_periods,
                 )
+            # Outcome aggregation and the optimizer both consume ordinary
+            # reward arrays. Detach them from the reader's disposable spool
+            # before either consumer sees this rollout.
+            for team, events in rollout[5].items():
+                rollout[5][team] = events.materialize()
             # The durable source terminal proves whether a physical
             # objective was active. Verify the actual optimizer-bound
             # learner rows *before* they can enter PPO, including when a
