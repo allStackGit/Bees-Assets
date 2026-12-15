@@ -292,6 +292,7 @@ def native_poca_update_policy(self):
 
     num_epoch = self.hyperparameters.num_epoch
     batch_update_stats = defaultdict(list)
+    stats_reporter = getattr(self, "_stats_reporter", None)
     # One optimizer update per minibatch per epoch: actor and critic both
     # train in all configured epochs. Do not count minibatches based on
     # retired factorized-critic logic.
@@ -656,8 +657,12 @@ def native_poca_update_policy(self):
                         "minibatch_total",
                         time.perf_counter() - minibatch_started,
                     )
-                for stat_name, value in update_stats.items():
-                    batch_update_stats[stat_name].append(value)
+                if stats_reporter is not None:
+                    # Native rounds report execution metrics separately.
+                    # Without a reporter, retaining these device scalars
+                    # keeps one allocation per statistic and minibatch alive.
+                    for stat_name, value in update_stats.items():
+                        batch_update_stats[stat_name].append(value)
                 if operator_profiler is not None:
                     try:
                         operator_profiler.step()
@@ -920,7 +925,6 @@ def native_poca_update_policy(self):
     _POCA_TIMING_STATE.dedup_input_rows = 0
     _POCA_TIMING_STATE.dedup_unique_rows = 0
 
-    stats_reporter = getattr(self, "_stats_reporter", None)
     if stats_reporter is not None:
         for stat, stat_list in batch_update_stats.items():
             if stat_list and hasattr(stat_list[0], "detach"):
