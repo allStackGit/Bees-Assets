@@ -7,6 +7,7 @@ module so legacy trainer checkpoints retain the same update path.
 import time
 
 import bees_mlagents_ppo_compat as compat
+from bees_poca_runtime_state import native_distributed_shuffle_seed
 from bees_learner_stall_diagnostics import learner_stage
 from bees_mlagents_ppo_compat import (
     BEES_OBSERVATION_SIZE,
@@ -422,9 +423,10 @@ def native_poca_update_policy(self):
             hardware_profiler.start()
         operator_profiler = _start_poca_one_update_profile()
         _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
+        shuffle_seed = native_distributed_shuffle_seed() if native_workers > 1 else None
         for _epoch_index in range(num_epoch):
             if native_workers > 1:
-                if compat._NATIVE_DISTRIBUTED_SHUFFLE_SEED is None:
+                if shuffle_seed is None:
                     raise RuntimeError("native GPU learner lacks a pinned global permutation seed")
                 # Actor/critic work on different data shards may
                 # advance rank-local RNGs independently. Re-seed the
@@ -432,7 +434,7 @@ def native_poca_update_policy(self):
                 # guarantee a globally disjoint sample partition.
                 import random
                 epoch_seed = (
-                    compat._NATIVE_DISTRIBUTED_SHUFFLE_SEED + _epoch_index
+                    shuffle_seed + _epoch_index
                 ) & 0xffffffff
                 np.random.seed(epoch_seed)
                 random.seed(epoch_seed)

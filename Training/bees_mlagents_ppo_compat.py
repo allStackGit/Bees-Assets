@@ -17,6 +17,7 @@ from bees_native_poca_buffer import (
 from bees_poca_runtime_state import (
     POCA_ENCODER_CHUNK_ROWS, _POCA_TIMING_STATE, _POCA_GROUP_BATCH_STATE,
     _poca_cpu_tensor, _poca_bounded_observation_tensor,
+    POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES, configure_native_distributed_shuffle,
     _poca_record_timing, _poca_expand_dedup_encoding,
 )
 from bees_learner_stall_diagnostics import learner_stage
@@ -47,7 +48,6 @@ BEES_CAPABILITY_SPECIAL_PHASE_INDEX = BEES_CAPABILITY_START + 4
 BEES_BARGE_SHIP_TYPE_SCALAR = -1.0 / 23.0
 BEES_HEALING_SPECIAL_ACTION = 3
 ACTION_ENTROPY_EPSILON = 1e-7
-POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES = 2048
 POCA_TRAJECTORY_TIMING_REPORT_SECONDS = 30.0
 # A normal optimizer update is measured in seconds. A ten-minute incomplete update
 # means its mutable CUDA/optimizer state cannot safely be checkpointed or cancelled.
@@ -241,7 +241,6 @@ class PocaLearnerOptimizationOptions:
 
 
 _POCA_OPTIMIZATIONS = PocaLearnerOptimizationOptions()
-_NATIVE_DISTRIBUTED_SHUFFLE_SEED = None
 _NATIVE_POCA_OPTIMIZER_TYPE = None
 _TRAINER_HOOKS_INSTALLED = False
 
@@ -252,19 +251,6 @@ def native_poca_optimizer_type():
     if optimizer_type is None:
         raise RuntimeError("Bees MA-POCA optimizer has not been installed")
     return optimizer_type
-
-
-def configure_native_distributed_shuffle(seed: int) -> None:
-    """Pin one independent global minibatch permutation for every GPU rank.
-
-    Each rank trains different rows. Worker-local preprocessing may consume
-    different random numbers during an epoch, so never trust their ambient
-    NumPy state to stay aligned for the next global minibatch permutation.
-    """
-    global _NATIVE_DISTRIBUTED_SHUFFLE_SEED
-    if type(seed) is not int or not 0 <= seed < (1 << 32):
-        raise ValueError("native distributed MA-POCA shuffle seed must be uint32")
-    _NATIVE_DISTRIBUTED_SHUFFLE_SEED = seed
 
 
 def configure_poca_learner_optimizations(

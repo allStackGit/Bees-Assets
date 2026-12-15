@@ -147,3 +147,24 @@ def _poca_bounded_observation_tensor(field, observation_shape):
     # The contiguous NumPy allocation is retained by the CPU tensor. No
     # additional full-buffer conversion/copy is needed here.
     return _poca_cpu_tensor(observations, torch.float32)
+
+
+POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES = 2048
+_NATIVE_DISTRIBUTED_SHUFFLE_SEED = None
+
+
+def configure_native_distributed_shuffle(seed: int) -> None:
+    """Pin one independent global minibatch permutation for every GPU rank.
+
+    Each rank trains different rows. Worker-local preprocessing may consume
+    different random numbers during an epoch, so never trust their ambient
+    NumPy state to stay aligned for the next global minibatch permutation.
+    """
+    global _NATIVE_DISTRIBUTED_SHUFFLE_SEED
+    if type(seed) is not int or not 0 <= seed < (1 << 32):
+        raise ValueError("native distributed MA-POCA shuffle seed must be uint32")
+    _NATIVE_DISTRIBUTED_SHUFFLE_SEED = seed
+
+
+def native_distributed_shuffle_seed():
+    return _NATIVE_DISTRIBUTED_SHUFFLE_SEED

@@ -2148,7 +2148,7 @@ def main(argv=None):
     processing_started = time.perf_counter()
     processing_cpu_started = time.process_time()
     terminal_steps = 0
-    from bees_mlagents_ppo_compat import POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+    from bees_poca_runtime_state import POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
     from native_poca_trajectory import process_native_poca_trajectory_batch
     pending_trajectories = []
     pending_experiences = 0
@@ -2326,7 +2326,7 @@ def main(argv=None):
             raise ValueError("native GPU learner ranks ingested different gameplay experience")
         # The shared native MA-POCA trainer pins one global permutation
         # per epoch, independently of each rank's forward/backward RNG.
-        from bees_mlagents_ppo_compat import configure_native_distributed_shuffle
+        from bees_poca_runtime_state import configure_native_distributed_shuffle
         configure_native_distributed_shuffle(
             int(input_sha[:8], 16) ^ int(primary_manifest_sha[:8], 16)
         )
