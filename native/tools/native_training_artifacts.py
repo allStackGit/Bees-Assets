@@ -486,6 +486,7 @@ NATIVE_LEARNER_SOURCES = (
     "Training/bees_native_poca_update.py",
     "Training/bees_poca_group_cache.py",
     "Training/bees_poca_minibatch.py",
+    "Training/bees_poca_cuda.py",
     "Training/bees_poca_profiling.py",
     "Training/bees_poca_tensor_cache.py",
     "Training/bees_poca_runtime_state.py",

@@ -9,7 +9,7 @@ import time
 import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import (
     native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices, _POCA_TIMING_STATE,
-    _POCA_UPDATE_CACHE_STATE,
+    _POCA_UPDATE_CACHE_STATE, _POCA_GROUP_BATCH_STATE,
     _poca_communication_activity, _poca_record_timing, _POCA_ASYNC_UPDATE_STATE,
     poca_learner_optimization_options,
 )
@@ -21,14 +21,15 @@ from bees_native_poca_optimizer import (
 from bees_poca_group_cache import _PocaPackedGroupObs
 from bees_poca_minibatch import (
     _PocaMinibatchPrefetcher, _PocaCpuMinibatchPreparer, _poca_release_cached_update_buffer_fields,
-    _promote_poca_update_tensor_cache,
+    _promote_poca_update_tensor_cache, _select_poca_update_tensor_cache,
 )
-from bees_native_policy_contract import BEES_OBSERVATION_SIZE
+from bees_native_policy_contract import BEES_OBSERVATION_SIZE, _POLICY_DIMENSION_MASK_STATE
 from bees_poca_tensor_cache import (
     _bees_movement_activity,
     _build_poca_update_tensor_cache,
     _poca_groupmate_counts,
     _structured_training_slot_limits,
+    _poca_inverse_group_size_weights,
 )
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_profiling import (
@@ -44,21 +45,18 @@ from bees_poca_profiling import (
     _poca_nsight_claim_minibatch,
     _poca_nsight_end,
     _poca_record_variability_history,
-    _poca_timing_distribution,
+    _poca_timing_distribution, _poca_update_workload_profile,
     _record_poca_update_busy_seconds,
     _start_poca_one_update_profile,
 )
-from bees_mlagents_ppo_compat import (
-    _POCA_GROUP_BATCH_STATE,
-    _POLICY_DIMENSION_MASK_STATE,
-    _build_bees_policy_dimension_mask,
+from bees_poca_cuda import (
     _poca_cuda_graph_minibatch_eligible,
     _poca_full_cuda_graph_update,
-    _poca_inverse_group_size_weights,
     _poca_parallel_forward,
     _poca_release_full_cuda_graph,
-    _poca_update_workload_profile,
-    _select_poca_update_tensor_cache,
+)
+from bees_mlagents_ppo_compat import (
+    _build_bees_policy_dimension_mask,
 )
 
 

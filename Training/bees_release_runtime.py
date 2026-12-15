@@ -47,6 +47,7 @@ REQUIRED_RUNTIME_FILES = (
     "bees_native_poca_buffer.py",
     "bees_native_poca_optimizer.py",
     "bees_native_poca_update.py",
+    "bees_poca_cuda.py",
     "bees_poca_profiling.py",
     "bees_poca_tensor_cache.py",
     "bees_poca_runtime_state.py",

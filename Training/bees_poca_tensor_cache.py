@@ -872,3 +872,65 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
                 ),
             }
     return plan
+
+
+def _poca_inverse_group_size_weight_array(
+    policy,
+    batch,
+    batch_size,
+    groupmate_counts=None,
+    loss_masks=None,
+):
+    """Return exact 1/N active-group weights as a NumPy vector."""
+
+    import numpy as np
+    from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
+    if isinstance(batch, NativePocaBuffer):
+        from bees_native_poca_optimizer import native_poca_group_size_weights
+
+        counts = (
+            _poca_groupmate_counts(policy, batch, batch_size)
+            if groupmate_counts is None else groupmate_counts
+        )
+        masks = (
+            batch[NativePocaFieldKey.MASKS]
+            if loss_masks is None else loss_masks
+        )
+        return native_poca_group_size_weights(counts, batch_size, masks)
+
+    from mlagents.trainers.buffer import BufferKey
+    loss_mask_key = BufferKey.MASKS
+
+    counts = (
+        _poca_groupmate_counts(policy, batch, batch_size)
+        if groupmate_counts is None
+        else np.asarray(groupmate_counts, dtype=np.int32)
+    )
+    if counts is None or counts.ndim != 1 or counts.shape[0] != batch_size:
+        return None
+
+    weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
+    loss_masks = np.asarray(
+        batch[loss_mask_key] if loss_masks is None else loss_masks,
+        dtype=np.float32,
+    )
+    if loss_masks.shape[0] == batch_size:
+        weights *= (loss_masks > 0.0).astype(np.float32)
+    return weights
+
+
+def _poca_inverse_group_size_weights(
+    policy,
+    batch,
+    reference,
+    groupmate_counts=None,
+):
+    """Weight each sample so every active team-timestep contributes roughly unit weight."""
+
+    weights = _poca_inverse_group_size_weight_array(
+        policy,
+        batch,
+        int(reference.shape[0]),
+        groupmate_counts=groupmate_counts,
+    )
+    return None if weights is None else reference.new_tensor(weights)

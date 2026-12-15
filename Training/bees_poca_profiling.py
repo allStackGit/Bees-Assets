@@ -7,6 +7,9 @@ import subprocess
 import threading
 import time
 
+from bees_native_policy_contract import BEES_OBSERVATION_SIZE
+from bees_poca_group_cache import _PocaPackedGroupObs
+
 from bees_poca_runtime_state import (
     _POCA_TIMING_STATE, _poca_record_timing, poca_learner_optimization_options,
 )
@@ -722,3 +725,130 @@ def _record_poca_trajectory_batch_timing(
         f"avg_total={report['total'] / batches:.6f}",
         flush=True,
     )
+
+
+def _poca_structured_slot_profile(cache):
+    """Describe actual occupied structured prefixes without changing training tensors."""
+
+    import numpy as np
+    from bees_native_structure import (
+        ALLY_COUNT,
+        ALLY_SIZE,
+        ALLY_START,
+        COLLISION_COUNT,
+        COLLISION_SIZE,
+        COLLISION_START,
+        ENEMY_COUNT,
+        ENEMY_SIZE,
+        ENEMY_START,
+        FACTION_INDEX,
+        MAP_OBJECT_COUNT,
+        MAP_OBJECT_SIZE,
+        MAP_OBJECT_START,
+        MINING_COUNT,
+        MINING_SIZE,
+        MINING_START,
+    )
+
+    if cache is None:
+        return {}
+
+    families = {
+        "allies": (ALLY_START, ALLY_COUNT, ALLY_SIZE),
+        "enemies": (ENEMY_START, ENEMY_COUNT, ENEMY_SIZE),
+        "mining": (MINING_START, MINING_COUNT, MINING_SIZE),
+        "map_objects": (MAP_OBJECT_START, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE),
+        "collisions": (COLLISION_START, COLLISION_COUNT, COLLISION_SIZE),
+    }
+    indices = {
+        name: np.asarray(
+            [start + slot * size for slot in range(count)],
+            dtype=np.int64,
+        )
+        for name, (start, count, size) in families.items()
+    }
+    samples = {name: [] for name in families}
+    tensors = []
+    current = cache.get("current_obs") or []
+    if current and getattr(current[0], "device", None) is not None:
+        if current[0].device.type == "cpu":
+            tensors.append(current[0])
+
+    group_cache = cache.get("groupmate_obs")
+    if isinstance(group_cache, _PocaPackedGroupObs) and group_cache.fields:
+        for position in group_cache.fields[0]:
+            if (
+                position is not None
+                and position.values.device.type == "cpu"
+            ):
+                tensors.append(position.values)
+
+    for tensor in tensors:
+        values = tensor.detach().numpy()
+        if values.ndim != 2 or values.shape[1] != BEES_OBSERVATION_SIZE:
+            continue
+        for name, family_indices in indices.items():
+            presence = values[:, family_indices]
+            occupied = np.isfinite(presence) & (presence > 0.0)
+            slot_numbers = np.arange(
+                1,
+                family_indices.size + 1,
+                dtype=np.int16,
+            )
+            highest = np.max(
+                np.where(occupied, slot_numbers, 0),
+                axis=1,
+                initial=0,
+            )
+            samples[name].extend(highest.tolist())
+
+    result = {"slot_profile_rows": len(samples["allies"])}
+    for name, values in samples.items():
+        result[f"{name}_p50"] = _poca_percentile(values, 50)
+        result[f"{name}_p90"] = _poca_percentile(values, 90)
+        result[f"{name}_p99"] = _poca_percentile(values, 99)
+        result[f"{name}_max"] = max(values) if values else 0
+    return result
+
+
+def _poca_update_workload_profile(cache, device_cache):
+    import numpy as np
+
+    if cache is None:
+        return {}
+
+    counts = np.asarray(cache.get("groupmate_counts", ()), dtype=np.int32)
+    faction = np.asarray(cache.get("faction_values", ()), dtype=np.float32)
+    bee_weight = np.clip((faction + 1.0) * 0.5, 0.0, 1.0)
+    limits = cache.get("slot_limits") or {}
+    result = {
+        "experiences": int(cache.get("size", 0)),
+        "groupmates_mean": float(counts.mean()) if counts.size else 0.0,
+        "groupmates_p50": _poca_percentile(counts, 50),
+        "groupmates_p90": _poca_percentile(counts, 90),
+        "groupmates_p99": _poca_percentile(counts, 99),
+        "groupmates_max": int(counts.max()) if counts.size else 0,
+        "groupmate_rows": int(counts.astype(np.int64, copy=False).sum())
+        if counts.size
+        else 0,
+        "bee_rows": int(np.count_nonzero(bee_weight >= 1.0)),
+        "human_rows": int(np.count_nonzero(bee_weight <= 0.0)),
+        "mixed_rows": int(
+            np.count_nonzero((bee_weight > 0.0) & (bee_weight < 1.0))
+        ),
+        "cache_storage": str(device_cache.get("storage", "off")),
+        "cache_mib": float(device_cache.get("bytes", 0)) / (1024.0 * 1024.0),
+        "group_cache_storage": str(device_cache.get("group_storage", "off")),
+        "group_cache_mib": float(device_cache.get("group_bytes", 0))
+        / (1024.0 * 1024.0),
+        "group_cache_input_rows": int(
+            getattr(cache.get("groupmate_obs"), "input_rows", 0)
+        ),
+        "group_cache_unique_rows": int(
+            getattr(cache.get("groupmate_obs"), "unique_rows", 0)
+        ),
+    }
+    for name, value in limits.items():
+        result[f"limit_{name}"] = int(value)
+    result.update(_poca_structured_slot_profile(cache))
+    return result
