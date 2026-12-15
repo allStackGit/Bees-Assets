@@ -50,6 +50,16 @@ impl TextCursor {
         if control && window.is_key_pressed(Key::A, KeyRepeat::No) {
             self.anchor = Some(0);
             self.position = value.len();
+        } else if control && (window.is_key_pressed(Key::C, KeyRepeat::No) ||
+            window.is_key_pressed(Key::X, KeyRepeat::No))
+        {
+            let range = self.selection();
+            if !range.is_empty() && bees_clipboard::write_text(&value[range]) &&
+                window.is_key_pressed(Key::X, KeyRepeat::No)
+            {
+                self.replace_selection(value, "");
+                changed = true;
+            }
         } else {
             let pasted = if control && window.is_key_pressed(Key::V, KeyRepeat::No) {
                 bees_clipboard::read_text()

@@ -122,7 +122,7 @@ fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
         if invalid_folder {
             text::draw_centered(&mut pixels, WIDTH, 288, "Choose an existing folder", 1, TEXT);
         }
-        text::draw_centered(&mut pixels, WIDTH, 390, "Ctrl+A: select all   Ctrl+V: paste   Enter: open   Esc: cancel", 1, MUTED);
+        text::draw_centered(&mut pixels, WIDTH, 390, "Ctrl+A select   Ctrl+C/X/V copy, cut, paste   Enter open   Esc cancel", 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(None)

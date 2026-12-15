@@ -6,5 +6,7 @@ mod launch;
 mod private_file;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "client")]
+    bees_clipboard::initialize();
     launch::run()
 }
