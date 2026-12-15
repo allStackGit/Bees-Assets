@@ -79,6 +79,7 @@ dependencies = [
  "bees-sim",
  "bytemuck",
  "getrandom 0.2.17",
+ "libc",
  "lz4_flex",
  "minifb",
  "rodio",

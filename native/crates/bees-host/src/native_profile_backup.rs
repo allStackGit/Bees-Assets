@@ -259,15 +259,7 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
                 fs::File::open(staging.join(relative))?.sync_all()?;
             }
         }
-        // Recheck immediately before publish so a destination created while
-        // files were being restored is rejected rather than replaced.
-        match fs::symlink_metadata(destination) {
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists,
-                "native profile destination appeared during restore")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        fs::rename(&staging, destination)?;
+        publish_profile_directory(&staging, destination)?;
         #[cfg(unix)]
         fs::File::open(parent)?.sync_all()?;
         Ok(())
@@ -276,6 +268,39 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
         let _ = fs::remove_dir_all(&staging);
     }
     result.map(|()| total)
+}
+
+/// Publish a complete profile without replacing even an empty directory
+/// created by another process during restore.
+#[cfg(target_os = "linux")]
+fn publish_profile_directory(staging: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = |value: &Path| CString::new(value.as_os_str().as_bytes())
+        .map_err(|_| invalid("native profile path contains a NUL byte"));
+    let staging = path(staging)?;
+    let destination = path(destination)?;
+    // The kernel performs the existence check and rename atomically.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2, libc::AT_FDCWD, staging.as_ptr(),
+            libc::AT_FDCWD, destination.as_ptr(), libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+fn publish_profile_directory(staging: &Path, destination: &Path) -> io::Result<()> {
+    // Windows does not replace an existing directory during rename.
+    fs::rename(staging, destination)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn publish_profile_directory(_staging: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported,
+        "create-only native profile publication is unavailable on this platform"))
 }
 
 /// Multiplayer invites and saved server settings contain or point at bearer
