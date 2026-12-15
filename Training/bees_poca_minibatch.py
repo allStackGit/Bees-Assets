@@ -61,6 +61,7 @@ def _select_poca_update_tensor_cache(
     device_override=None,
     non_blocking: bool = False,
     pin_cpu_output: bool = False,
+    pinned_staging=None,
     groupmate_obs_override=None,
     current_obs_override=None,
 ):
@@ -101,11 +102,12 @@ def _select_poca_update_tensor_cache(
             # Gather directly into the pinned transfer buffer. The prior
             # index_select(...).pin_memory() path first copied the same
             # minibatch into pageable memory, then copied it again to pin it.
-            selected = torch.empty(
-                (len(indices), *tensor.shape[1:]),
-                dtype=tensor.dtype,
-                device=torch.device("cpu"),
-                pin_memory=True,
+            shape = (len(indices), *tensor.shape[1:])
+            selected = (
+                pinned_staging.allocate(shape, tensor.dtype)
+                if pinned_staging is not None else torch.empty(
+                    shape, dtype=tensor.dtype, device="cpu", pin_memory=True,
+                )
             )
             torch.index_select(tensor, 0, local_index, out=selected)
             if selected.device == device:
@@ -334,6 +336,33 @@ def _poca_move_selected_minibatch(cached, device):
     return _poca_transform_selected_minibatch(cached, move)
 
 
+class _PocaPinnedStaging:
+    """Reuse pinned gather storage after its previous device copy finishes."""
+
+    def __init__(self):
+        self.buffers = []
+        self.position = 0
+        self.copied = None
+
+    def begin(self):
+        if self.copied is not None:
+            self.copied.synchronize()
+        self.position = 0
+
+    def allocate(self, shape, dtype):
+        import torch
+
+        index = self.position
+        self.position += 1
+        if index == len(self.buffers):
+            self.buffers.append(None)
+        buffer = self.buffers[index]
+        if buffer is None or buffer.shape != shape or buffer.dtype != dtype:
+            buffer = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            self.buffers[index] = buffer
+        return buffer
+
+
 class _PocaMinibatchPrefetcher:
     """Prepare the next cached minibatch on a worker thread and CUDA copy stream."""
 
@@ -357,6 +386,8 @@ class _PocaMinibatchPrefetcher:
             thread_name_prefix="bees-poca-prefetch",
         ) if self.enabled else None
         self.stream = torch.cuda.Stream(device=self.device) if self.enabled else None
+        self.staging = [_PocaPinnedStaging() for _ in range(2)] if self.enabled else []
+        self.next_slot = 0
         if self.stream is not None:
             # Cache promotion may still be queued on the learner stream.
             self.stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -367,23 +398,31 @@ class _PocaMinibatchPrefetcher:
         import numpy as np
 
         copied = np.asarray(indices, dtype=np.int64).copy()
-        return self.executor.submit(self._prepare, copied)
+        slot = self.staging[self.next_slot]
+        self.next_slot = (self.next_slot + 1) % len(self.staging)
+        return self.executor.submit(self._prepare, copied, slot)
 
-    def _prepare(self, indices):
+    def _prepare(self, indices, slot):
         import torch
 
         with torch.cuda.stream(self.stream):
+            slot.begin()
             start = torch.cuda.Event(enable_timing=True) if self.timing_enabled else None
             end = torch.cuda.Event(enable_timing=self.timing_enabled)
             if start is not None:
                 start.record()
-            selected = _select_poca_update_tensor_cache(
-                self.cache,
-                indices,
-                device_override=self.device,
-                non_blocking=True,
-            )
-            end.record()
+            try:
+                selected = _select_poca_update_tensor_cache(
+                    self.cache,
+                    indices,
+                    device_override=self.device,
+                    non_blocking=True,
+                    pinned_staging=slot,
+                )
+            finally:
+                # Even a failed gather may have queued earlier copies.
+                end.record()
+                slot.copied = end
         # PyTorch's pinned-memory allocator tracks asynchronous copies. The
         # consumer stream waits on this event before using the selected tensors.
         return selected, ("prefetch", start, end)
@@ -418,3 +457,6 @@ class _PocaMinibatchPrefetcher:
         if self.executor is not None:
             self.executor.shutdown(wait=True)
             self.executor = None
+        for slot in self.staging:
+            slot.begin()
+        self.staging.clear()
