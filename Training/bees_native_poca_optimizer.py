@@ -406,10 +406,18 @@ def native_poca_normalize_buffer_advantages(
 
     if not isinstance(buffer, NativePocaBuffer):
         raise TypeError("native POCA normalization requires a NativePocaBuffer")
-    advantages = np.asarray(
-        buffer[FieldKey.ADVANTAGES] if cached_advantages is None else cached_advantages,
-        dtype=np.float32,
-    )
+    advantage_field = buffer[FieldKey.ADVANTAGES]
+    field_view = None
+    if cached_advantages is None:
+        numeric_view = getattr(advantage_field, "_numeric_array_view", None)
+        field_view = numeric_view() if callable(numeric_view) else None
+        if (field_view is not None and field_view.ndim == 1 and
+                field_view.dtype == np.float32):
+            advantages = field_view
+        else:
+            advantages = np.asarray(advantage_field, dtype=np.float32)
+    else:
+        advantages = np.asarray(cached_advantages, dtype=np.float32)
     if advantages.size == 0:
         return advantages
     count = int(advantages.shape[0])
@@ -421,8 +429,9 @@ def native_poca_normalize_buffer_advantages(
     weights = native_poca_group_size_weights(counts, count, masks)
     normalized = native_poca_normalize_advantages(advantages, weights)
     if cached_advantages is None:
-        buffer[FieldKey.ADVANTAGES].set(normalized)
-    else:
+        if field_view is not advantages or normalized is not field_view:
+            advantage_field.set(normalized)
+    elif normalized is not cached_advantages:
         cached_advantages[...] = normalized
     return normalized
 
