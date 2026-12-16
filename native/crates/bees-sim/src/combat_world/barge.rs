@@ -1048,6 +1048,7 @@ impl CombatWorld {
                     self.barge_charge_hits.contains(&(ship_id, target_id)) {
                     continue;
                 }
+                let target_side = self.ships[target_index].side;
                 self.policy_special_measurements.barge_contact_checks += 1;
                 if !self.physics.ship_hulls_overlap(
                     ship_index, target_index, collisions,
@@ -1064,7 +1065,9 @@ impl CombatWorld {
                 if barge_killed {
                     break;
                 }
-                if !enemy_killed {
+                // Unity Barge.HitShip also stops after a last-side kill in
+                // policy episodes, where elimination is the terminal rule.
+                if !enemy_killed || self.living_mobile_ships_on_side(target_side) == 0 {
                     self.finish_policy_barge_charge(ship_id, false)?;
                     break;
                 }
