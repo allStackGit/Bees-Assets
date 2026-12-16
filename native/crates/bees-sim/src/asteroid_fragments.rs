@@ -275,7 +275,7 @@ impl AsteroidPieceState {
         Self {
             entity_id, prototype, pose, velocity, angular_velocity_degrees,
             half_seconds: 0, active: true,
-            timer: ScaledTimer::new(0.5, true, true),
+            timer: ScaledTimer::new(0.5, true, false),
         }
     }
 
