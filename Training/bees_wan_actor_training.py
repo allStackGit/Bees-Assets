@@ -386,6 +386,7 @@ class WanActorBroker:
         self._upload_rejections = {
             "broker_queue": 0,
             "pending_experiences": 0,
+            "payload_bytes": 0,
             "body_budget": 0,
             "broker_closed": 0,
         }
@@ -407,6 +408,7 @@ class WanActorBroker:
             return {
                 "upload_rejected_queue_full_total": self._upload_rejections["broker_queue"],
                 "upload_rejected_pending_full_total": self._upload_rejections["pending_experiences"],
+                "upload_rejected_payload_bytes_total": self._upload_rejections["payload_bytes"],
                 "upload_rejected_body_budget_total": self._upload_rejections["body_budget"],
                 "upload_rejected_closed_total": self._upload_rejections["broker_closed"],
                 "upload_decoder_waits_total": self._upload_decoder_waits_total,

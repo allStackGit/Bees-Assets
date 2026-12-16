@@ -549,6 +549,12 @@ class ElasticWanBroker(base.WanActorBroker):
         ]
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._pending_experiences = 0
+        # Bound serialized trajectories in the remote queue independently of
+        # batch count and downstream on-policy experience reservations.
+        self._pending_trajectory_payload_bytes = 0
+        self._pending_trajectory_payload_byte_limit = (
+            base.MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES
+        )
         self._learning_team_id: Optional[int] = None
         self._learning_team_epoch = 0
         self._pipeline_snapshot: Dict[str, int] = {}
@@ -863,6 +869,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 **self._pipeline_snapshot,
                 "pending_remote_experiences": self._pending_experiences,
                 "pending_remote_experience_limit": self._pending_experience_limit,
+                "pending_trajectory_payload_bytes": self._pending_trajectory_payload_bytes,
+                "pending_trajectory_payload_limit_bytes": (
+                    self._pending_trajectory_payload_byte_limit
+                ),
                 "trajectory_queue_depth": self._trajectory_batches.qsize(),
                 "trajectory_queue_capacity": self.options.max_queued_batches,
                 "broker_backpressure_total": self.diagnostics._backpressure_total,
@@ -949,6 +959,35 @@ class ElasticWanBroker(base.WanActorBroker):
                 return False
             return True
 
+    def _release_pending_payload_bytes_locked(self, batch: Mapping[str, Any]) -> None:
+        byte_count = int(batch.get("_queued_payload_bytes", 0) or 0)
+        if byte_count == 0:
+            return
+        if byte_count < 0 or byte_count > self._pending_trajectory_payload_bytes:
+            raise RuntimeError(
+                f"WAN payload accounting mismatch: releasing {byte_count} "
+                f"from {self._pending_trajectory_payload_bytes}"
+            )
+        self._pending_trajectory_payload_bytes -= byte_count
+        if isinstance(batch, dict):
+            batch["_queued_payload_bytes"] = 0
+
+    def _release_queued_payload_bytes(self, batch: Mapping[str, Any]) -> None:
+        # Shared base cohort reads can consume elastic items too.
+        with self._condition:
+            self._release_pending_payload_bytes_locked(batch)
+
+    def upload_admission_snapshot(self) -> Dict[str, int]:
+        snapshot = super().upload_admission_snapshot()
+        with self._condition:
+            snapshot["pending_trajectory_payload_bytes"] = (
+                self._pending_trajectory_payload_bytes
+            )
+            snapshot["pending_trajectory_payload_limit_bytes"] = (
+                self._pending_trajectory_payload_byte_limit
+            )
+        return snapshot
+
     def _prune_policy_queue_locked(self) -> None:
         scan_count = self._trajectory_batches.qsize()
         retained: List[Mapping[str, Any]] = []
@@ -966,6 +1005,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 discarded_steps = int(batch.get("step_count", 0) or 0)
                 self._discarded_stale_steps += discarded_steps
                 self._release_pending_experiences_locked(discarded_steps)
+                self._release_pending_payload_bytes_locked(batch)
             else:
                 retained.append(batch)
         for batch in retained:
@@ -994,6 +1034,7 @@ class ElasticWanBroker(base.WanActorBroker):
             self._release_pending_experiences_locked(
                 int(batch.get("step_count", 0) or 0)
             )
+            self._release_pending_payload_bytes_locked(batch)
 
     def observe_learning_team(self, team_id: int) -> None:
         team = int(team_id)
@@ -1027,6 +1068,7 @@ class ElasticWanBroker(base.WanActorBroker):
             self._release_pending_experiences_locked(
                 int(batch.get("step_count", 0) or 0)
             )
+            self._release_pending_payload_bytes_locked(batch)
 
     def upload_admission_failure(self) -> Optional[str]:
         # Authoritative admission still occurs in submit_trajectory_batch.
@@ -1035,6 +1077,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 return "broker_closed"
             if self._trajectory_batches.full():
                 return "broker_queue"
+            if self._pending_trajectory_payload_bytes >= self._pending_trajectory_payload_byte_limit:
+                return "payload_bytes"
             if (
                 self.threaded_mode and self.max_policy_lag > 0
                 and self._pending_experiences >= self._pending_experience_limit
@@ -1117,12 +1161,22 @@ class ElasticWanBroker(base.WanActorBroker):
             team_id = behavior_id.partition("?team=")[2]
             team_steps[team_id if team_id in ("0", "1") else "other"] += len(steps)
 
+        queued_payload_bytes = (
+            len(serialized_payload)
+            if isinstance(serialized_payload, (bytes, bytearray))
+            else estimated_bytes
+        )
+        if queued_payload_bytes <= 0 or queued_payload_bytes > self._pending_trajectory_payload_byte_limit:
+            self.observe_upload_rejection("payload_bytes")
+            self.diagnostics.observe_backpressure()
+            raise queue.Full
         item = {
             "actor_id": actor_id,
             "policy_versions": dict(payload["policy_versions"]),
             "control_epoch": int(payload["control_epoch"]),
             "step_count": step_count,
             "estimated_bytes": estimated_bytes,
+            "_queued_payload_bytes": queued_payload_bytes,
             "policy_lag_at_submit": int(policy_lag),
             "ghost_steps": ghost_steps,
             "learning_team_epoch": supplied_team_epoch,
@@ -1137,6 +1191,7 @@ class ElasticWanBroker(base.WanActorBroker):
             item["trajectories"] = trajectories
         queue_started = time.perf_counter() if timings is not None else 0.0
         pending_experience_limited = False
+        payload_byte_limited = False
         try:
             # Coordinate queue admission with the learner's fair snapshot drain. This keeps
             # requeueing of unselected batches lossless while producers continue concurrently.
@@ -1148,7 +1203,12 @@ class ElasticWanBroker(base.WanActorBroker):
                         self._pending_experiences + step_count > self._pending_experience_limit):
                         pending_experience_limited = True
                         raise queue.Full
+                if (self._pending_trajectory_payload_bytes + queued_payload_bytes
+                    > self._pending_trajectory_payload_byte_limit):
+                    payload_byte_limited = True
+                    raise queue.Full
                 self._trajectory_batches.put_nowait(item)
+                self._pending_trajectory_payload_bytes += queued_payload_bytes
                 if self.threaded_mode and self.max_policy_lag > 0:
                     self._pending_experiences += step_count
                 for team_id, accepted_steps in team_steps.items():
@@ -1158,9 +1218,12 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._accepted_stale_batches += 1
                     self._accepted_stale_steps += step_count
         except queue.Full:
-            self.observe_upload_rejection(
-                "pending_experiences" if pending_experience_limited else "broker_queue"
+            rejection = (
+                "payload_bytes" if payload_byte_limited else
+                "pending_experiences" if pending_experience_limited else
+                "broker_queue"
             )
+            self.observe_upload_rejection(rejection)
             self.diagnostics.observe_backpressure()
             raise
         if timings is not None:
@@ -1288,6 +1351,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._release_pending_experiences_locked(
                         int(batch.get("step_count", 0) or 0)
                     )
+                    self._release_pending_payload_bytes_locked(batch)
 
             if not candidates:
                 return ()
@@ -1350,11 +1414,13 @@ class ElasticWanBroker(base.WanActorBroker):
             retained = []
             for batch in selected:
                 if self.record_consumed_batch(batch):
+                    self._release_pending_payload_bytes_locked(batch)
                     retained.append(batch)
                 else:
                     self._release_pending_experiences_locked(
                         int(batch.get("step_count", 0) or 0)
                     )
+                    self._release_pending_payload_bytes_locked(batch)
             return tuple(retained)
 
     def next_consumable_batch(self, timeout_seconds: float) -> Mapping[str, Any]:
@@ -1370,6 +1436,8 @@ class ElasticWanBroker(base.WanActorBroker):
             except queue.Empty:
                 raise
             if self._batch_is_current(batch) and self.record_consumed_batch(batch):
+                with self._condition:
+                    self._release_pending_payload_bytes_locked(batch)
                 return batch
             self.release_queued_batch(batch)
             if time.monotonic() >= deadline:
