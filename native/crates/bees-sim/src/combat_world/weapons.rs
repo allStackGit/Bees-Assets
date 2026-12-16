@@ -938,9 +938,16 @@ impl CombatWorld {
         // full (mostly unarmed) policy weapon-owner BTreeMap.
         if self.armed_weapon_ships.is_empty() { return Ok(()); }
         let mut weapons = std::mem::take(&mut self.ship_weapons);
-        let result = self.advance_mounted_weapon_controls(&mut weapons, dt, command, random, context);
+        let mut armed_weapon_ship_ids =
+            std::mem::take(&mut self.armed_weapon_ship_ids);
+        armed_weapon_ship_ids.clear();
+        armed_weapon_ship_ids.extend(self.armed_weapon_ships.iter().copied());
+        let result = self.advance_mounted_weapon_controls(
+            &mut weapons, &armed_weapon_ship_ids, dt, command, random, context,
+        );
         // Restore physical ownership even when an authored input fails.
         self.ship_weapons = weapons;
+        self.armed_weapon_ship_ids = armed_weapon_ship_ids;
         result?;
 
         // Every projectile uses the SAME catalog, entity allocator and
@@ -1043,15 +1050,17 @@ impl CombatWorld {
         Ok(())
     }
 
-    fn advance_mounted_weapon_controls(&mut self, weapons: &mut BTreeMap<i64, ShipWeapons>,
+    fn advance_mounted_weapon_controls(
+        &mut self,
+        weapons: &mut BTreeMap<i64, ShipWeapons>,
+        armed_weapon_ship_ids: &[i64],
         dt: f32, command: Option<&dyn Fn(i64) -> Option<i64>>, mut random: Option<&mut RandomStream>,
         context: Option<&dyn NativeAutomaticWeaponContext>,
     ) -> Result<(), CombatWorldError> {
         // The exact live mounted index is maintained at registration and
-        // death; it is not a second weapon state. Keep source ship-ID order
-        // while avoiding all empty policy weapon holders on every tick.
-        let armed_weapon_ships: Vec<_> = self.armed_weapon_ships.iter().copied().collect();
-        for ship_id in armed_weapon_ships {
+        // death; it is not a second weapon state. The caller snapshots this
+        // sorted index into retained scratch before mutating the world.
+        for &ship_id in armed_weapon_ship_ids {
             let runtime = weapons.get_mut(&ship_id)
                 .expect("armed weapon index has an installed owner");
             let policy_controlled = self.policy_ship_runtime.contains_key(&ship_id);

@@ -1404,6 +1404,9 @@ pub struct CombatWorld {
     // or RangeCollider sweeps. Ordered exactly like ship_weapons; rebuilt
     // from canonical mounts after checkpoint restore, never serialized.
     armed_weapon_ships: BTreeSet<i64>,
+    /// Snapshot scratch for mutating weapon owners while preserving the
+    /// stable armed-ship order without a per-step collection allocation.
+    armed_weapon_ship_ids: Vec<i64>,
     automatic_weapon_measurements: AutomaticWeaponMeasurements,
     automatic_rank_candidates: Vec<crate::targeting::NativeEnemyTargetStats>,
     automatic_distance_keys: HashMap<i64, f32>,
@@ -1713,6 +1716,7 @@ impl CombatWorld {
             policy_capability_owners: BTreeSet::new(),
             ship_weapons: BTreeMap::new(),
             armed_weapon_ships: BTreeSet::new(),
+            armed_weapon_ship_ids: Vec::new(),
             automatic_weapon_measurements: AutomaticWeaponMeasurements::default(),
             automatic_rank_candidates: Vec::new(), automatic_distance_keys: HashMap::new(),
             weapon_rank_history: weapon_rank_history::WeaponRankHistory::default(),
