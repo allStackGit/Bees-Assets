@@ -3,7 +3,9 @@
 //! CompleteElimination / CompleteTimeout / DetermineWinner.
 //!
 //! Optional RL/episode controller over the SAME CombatWorld as gameplay.
-//! Terminal rewards and group delivery are separate later integration.
+//! It owns terminal state and reward arithmetic; bees-gameplay combines the
+//! result with economic and tactical rewards, and the host delivers the final
+//! outcome to its training or game consumer.
 
 use std::collections::{HashMap, HashSet};
 

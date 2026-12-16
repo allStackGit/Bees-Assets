@@ -1,9 +1,10 @@
-//! Shared Bees simulation foundation.
+//! Shared Bees gameplay and simulation foundation.
 //!
-//! Graphical game, headless workers and evaluation must use the same rules.
-//! The current code ports selected *actual* movement and projectile contracts;
-//! it does not yet implement complete gameplay, physics, observations or RL.
-//! No alternate simplified training-only rule implementation is permitted.
+//! Graphical gameplay, headless workers and evaluation use the same combat,
+//! physics, movement, weapon, special-action, perception and episode rules.
+//! The Unity replacement is still incomplete, especially for full authored
+//! gameplay parity and production qualification. No alternate simplified
+//! training-only rule implementation is permitted.
 
 #![forbid(unsafe_code)]
 

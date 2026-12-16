@@ -9,8 +9,10 @@
 //! RlOneVsOneEpisodeCoordinator.RecordHitWithSource /
 //! RecordUnattributedTsvLoss / ApplyImmediateTsvReward.
 //!
-//! Terminal, economic, discovery, near-miss and timeout reward sources still
-//! need to be connected to the same side-wide shaping budget before training.
+//! Tactical damage, capability, projectile miss/near-miss and discovery
+//! emissions share this bounded episode budget. Terminal and economic rewards
+//! intentionally remain separate channels, combined by bees-gameplay when an
+//! episode completes.
 
 use crate::combat::HitEvent;
 use crate::combat_world::{CombatEvent, CombatWorld};
