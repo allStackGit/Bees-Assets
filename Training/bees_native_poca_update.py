@@ -435,10 +435,7 @@ def _run_native_poca_update_policy(self):
         raise ValueError(
             "native PPO cannot shuffle fields with unequal lengths"
         )
-    fallback_order = (
-        np.arange(buffer_length, dtype=np.int64)
-        if tensor_cache is None else None
-    )
+    epoch_order = np.arange(buffer_length, dtype=np.int64)
     indexed_minibatch = None
     if tensor_cache is None:
         from bees_native_poca_buffer import NativePocaBuffer
@@ -487,12 +484,7 @@ def _run_native_poca_update_policy(self):
             # and fallback paths. The same permutation drives minibatch
             # selection, avoiding a full-field Python-list reorder when
             # tensor caching is unavailable.
-            if tensor_cache is None:
-                np.random.shuffle(fallback_order)
-                epoch_order = fallback_order
-            else:
-                epoch_order = np.arange(buffer_length, dtype=np.int64)
-                np.random.shuffle(epoch_order)
+            np.random.shuffle(epoch_order)
 
             # Both learners use the same shuffled global row order and
             # disjoint contiguous slices of each global PPO minibatch.
