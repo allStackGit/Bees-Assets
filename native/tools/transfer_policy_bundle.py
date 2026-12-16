@@ -38,6 +38,15 @@ CHUNK = 1024 * 1024
 UPLOAD_RECEIPT = ".native-upload-receipt.json"
 
 
+class BoundedArchiveWriter(DigestWriter):
+    """Stop archive construction before writing past the transport cap."""
+
+    def write(self, data):
+        if len(data) > MAX_ARCHIVE_BYTES - self.bytes_written:
+            raise ValueError("native rollout archive exceeds transfer size limit")
+        return super().write(data)
+
+
 @contextmanager
 def stable_bundle_file(path):
     """Pin a regular bundle file for the entire streaming operation."""
@@ -194,7 +203,7 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
         with NamedTemporaryFile(mode="w+b", prefix=".native-bundle-", suffix=".partial",
                                 dir=archive_parent, delete=False) as sink:
             temporary = Path(sink.name)
-            archive_writer = DigestWriter(sink)
+            archive_writer = BoundedArchiveWriter(sink)
             with tarfile.open(fileobj=archive_writer, mode="w|", format=tarfile.PAX_FORMAT) as archive:
                 archive.addfile(archive_info("rollout-bundle.json", len(raw)), io.BytesIO(raw))
                 for name, expected in sorted(files.items()):
@@ -217,10 +226,6 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
                         if reader.bytes_read != size or reader.digest.hexdigest() != expected:
                             raise ValueError(f"collector artifact changed before export: {name}")
                     transferred += size
-                    if archive_writer.bytes_written > MAX_ARCHIVE_BYTES:
-                        raise ValueError("native rollout archive exceeds transfer size limit")
-            if archive_writer.bytes_written > MAX_ARCHIVE_BYTES:
-                raise ValueError("native rollout archive exceeds transfer size limit")
             sink.flush()
             os.fsync(sink.fileno())
         publish_new_file(temporary, archive_path)
