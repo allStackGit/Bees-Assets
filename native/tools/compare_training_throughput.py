@@ -114,17 +114,20 @@ def sustained_round_comparison(native, unity, native_seconds, unity_seconds):
 
 def compare(progress, progress_sha, native_identity, unity):
     if (native_identity.get("kind") != "native_training_measurement_identity" or
-            native_identity.get("schema_version") != 1 or
+            type(native_identity.get("schema_version")) is not int or
+            native_identity["schema_version"] != 1 or
             digest(native_identity.get("progress_sha256"), "native progress") != progress_sha):
         raise ValueError("native identity does not bind this progress snapshot")
     if (unity.get("kind") != "unity_training_throughput_measurement" or
-            unity.get("schema_version") != 1 or unity.get("scope") != SCOPE):
+            type(unity.get("schema_version")) is not int or
+            unity["schema_version"] != 1 or unity.get("scope") != SCOPE):
         raise ValueError("incompatible Unity measurement scope or schema")
     for key in IDENTITIES:
         if digest(native_identity.get(key), key) != digest(unity.get(key), key):
             raise ValueError(f"declared {key} differs")
     if (progress.get("kind") != "native_training_session_progress" or
-            progress.get("schema_version") != 1):
+            type(progress.get("schema_version")) is not int or
+            progress["schema_version"] != 1):
         raise ValueError("not a native training progress snapshot")
     metrics = progress.get("useful_training_throughput", {})
     if (not isinstance(metrics, dict) or metrics.get("scope") not in (
@@ -133,9 +136,13 @@ def compare(progress, progress_sha, native_identity, unity):
             metrics.get("excludes_holdout_and_setup") is not True):
         raise ValueError("native collection and optimizer timing is incomplete")
     native_rounds = round_contract(progress.get("rounds"))
-    if (progress.get("completed_rounds") != len(native_rounds) or
-            metrics.get("completed_rounds") != len(native_rounds) or
-            metrics.get("measured_collection_rounds") != len(native_rounds) or
+    round_count = len(native_rounds)
+    if (type(progress.get("completed_rounds")) is not int or
+            progress["completed_rounds"] != round_count or
+            type(metrics.get("completed_rounds")) is not int or
+            metrics["completed_rounds"] != round_count or
+            type(metrics.get("measured_collection_rounds")) is not int or
+            metrics["measured_collection_rounds"] != round_count or
             native_rounds != round_contract(unity.get("rounds"))):
         raise ValueError("completed workloads or measurement coverage differ")
     steps = positive_integer(metrics.get("successful_world_steps"), "native world steps")
