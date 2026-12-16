@@ -13,6 +13,7 @@ from bees_native_structure import (
     _is_bees_action_spec,
     _is_bees_observation_specs, Initialization, linear_layer,
 )
+from bees_native_policy_contract import flatten_native_log_prob_fields
 
 
 class NativeBeesActor(nn.Module):
@@ -137,14 +138,9 @@ class NativeBeesLogProbs(NamedTuple):
     all_discrete_list: list
 
     def flatten(self):
-        continuous_size = self.continuous_tensor.shape[-1]
-        flat = self.continuous_tensor.new_empty(
-            (*self.continuous_tensor.shape[:-1], continuous_size + len(self.discrete_list))
+        return flatten_native_log_prob_fields(
+            self.continuous_tensor, self.discrete_list,
         )
-        flat[..., :continuous_size].copy_(self.continuous_tensor)
-        for branch_index, branch in enumerate(self.discrete_list):
-            flat[..., continuous_size + branch_index].copy_(branch)
-        return flat
 
 
 class NativeGaussian:

@@ -15,6 +15,30 @@ BEES_HEALING_SPECIAL_ACTION = 3
 _POLICY_DIMENSION_MASK_STATE = threading.local()
 
 
+def flatten_native_log_prob_fields(continuous_tensor, discrete_list):
+    """Pack continuous and per-branch PPO log probabilities in ABI order."""
+    import torch
+
+    if continuous_tensor is not None:
+        reference = continuous_tensor
+        continuous_size = reference.shape[-1]
+        output_shape = reference.shape[:-1]
+    elif discrete_list:
+        reference = discrete_list[0]
+        continuous_size = 0
+        output_shape = reference.shape
+    else:
+        return torch.cat([], dim=1)
+
+    branch_count = len(discrete_list) if discrete_list is not None else 0
+    flat = reference.new_empty((*output_shape, continuous_size + branch_count))
+    if continuous_tensor is not None:
+        flat[..., :continuous_size].copy_(continuous_tensor)
+    for branch_index, branch in enumerate(discrete_list or ()):
+        flat[..., continuous_size + branch_index].copy_(branch)
+    return flat
+
+
 @dataclass(frozen=True)
 class NativeBeesActionSpec:
     continuous_size: int = BEES_CONTINUOUS_ACTIONS
