@@ -130,7 +130,14 @@ class NativeBeesLogProbs(NamedTuple):
     all_discrete_list: list
 
     def flatten(self):
-        return torch.cat([self.continuous_tensor, torch.stack(self.discrete_list, dim=1)], dim=1)
+        continuous_size = self.continuous_tensor.shape[-1]
+        flat = self.continuous_tensor.new_empty(
+            (*self.continuous_tensor.shape[:-1], continuous_size + len(self.discrete_list))
+        )
+        flat[..., :continuous_size].copy_(self.continuous_tensor)
+        for branch_index, branch in enumerate(self.discrete_list):
+            flat[..., continuous_size + branch_index].copy_(branch)
+        return flat
 
 
 class NativeGaussian:
