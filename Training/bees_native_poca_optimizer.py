@@ -1106,6 +1106,9 @@ def native_poca_complete_trajectory(
     if reward_signals is None:
         reward_signals = trainer.optimizer.reward_signals
     validate_native_poca_reward_signals(reward_signals)
+    # Native Bees settings support one extrinsic signal. In that path, the
+    # combined PPO column is also the only per-signal advantage the learner uses.
+    single_reward_signal = len(reward_signals) == 1
     # Prepared batches have already checked the complete critic arrays and
     # bootstrap rows. The caller slices those arrays in trajectory order.
     if prepared_returns is None:
@@ -1225,20 +1228,28 @@ def native_poca_complete_trajectory(
                 )
             if returns_view is None:
                 returns_field.set(returns)
-        advantage_field = buffer[(RewardPrefix.ADVANTAGE, name)]
+        advantage_field = (
+            None if single_reward_signal else
+            buffer[(RewardPrefix.ADVANTAGE, name)]
+        )
         if prepared_signals is not None:
             advantage = prepared_signals[name][2]
-            if isinstance(advantage_field, NativePocaPreallocatedField):
-                advantage_field.adopt_numeric_rows(advantage)
-            else:
-                advantage_field.set(advantage)
+            if not single_reward_signal:
+                if isinstance(advantage_field, NativePocaPreallocatedField):
+                    advantage_field.adopt_numeric_rows(advantage)
+                else:
+                    advantage_field.set(advantage)
         else:
-            set_difference = getattr(advantage_field, "set_difference", None)
+            difference_field = (
+                global_advantages_field if single_reward_signal else
+                advantage_field
+            )
+            set_difference = getattr(difference_field, "set_difference", None)
             if callable(set_difference):
                 advantage = set_difference(returns, baseline)
             else:
                 advantage = returns - baseline
-                advantage_field.set(advantage)
+                difference_field.set(advantage)
             if not np.isfinite(advantage).all():
                 raise ValueError(
                     f"native POCA advantages overflowed for {name!r}"
@@ -1247,13 +1258,17 @@ def native_poca_complete_trajectory(
         if prepared_signals is not None:
             continue
         if global_advantages is None:
-            global_advantages_field.set(advantage)
-            global_advantages = float32_field_view(global_advantages_field)
-            global_advantages_in_field = global_advantages is not None
-            if global_advantages is None:
-                global_advantages = np.array(
-                    advantage, dtype=np.float32, copy=True,
-                )
+            if single_reward_signal and difference_field is global_advantages_field:
+                global_advantages = advantage
+                global_advantages_in_field = callable(set_difference)
+            else:
+                global_advantages_field.set(advantage)
+                global_advantages = float32_field_view(global_advantages_field)
+                global_advantages_in_field = global_advantages is not None
+                if global_advantages is None:
+                    global_advantages = np.array(
+                        advantage, dtype=np.float32, copy=True,
+                    )
         else:
             np.add(
                 global_advantages,
