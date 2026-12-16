@@ -535,7 +535,9 @@ impl ImpactBehavior {
                 timeline: ExplosionTimeline::new(explosion_events),
             }),
             5 => Ok(Self::Rocket {
-                acceleration_timer: ScaledTimer::new(0.1, true, true),
+                // Rocket.Setup calls Reuse(0.1f, IncreaseSpeed, true),
+                // whose startImmediate argument defaults to false.
+                acceleration_timer: ScaledTimer::new(0.1, true, false),
                 max_speed: rocket_max_speed.ok_or(CombatWorldError::MissingRocketStats)?,
                 pending_rendered_accelerations: 0,
             }),
@@ -6015,7 +6017,7 @@ impl CombatWorld {
     }
 
     /// Rocket.Setup registers a repeating 0.1-second ScaledTimer with an
-    /// immediate first callback. Gameplay callbacks use the rendered clock;
+    /// ordinary delayed first callback. Gameplay callbacks use the rendered clock;
     /// headless Worlds retain fixed time. Due velocity changes are applied
     /// before physics and only touch active rocket bodies.
     fn update_rocket_timers(&mut self, dt: f32) {
