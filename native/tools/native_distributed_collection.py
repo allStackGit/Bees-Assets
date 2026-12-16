@@ -579,7 +579,9 @@ def verify_bundle(path, job, orders, *, _verified_source=None):
         leased = job["hub_gpu_count"]
         actual = receipt.get("leased_gpu_inference") is True
         if actual != (leased > 0) or (
-                actual and receipt.get("leased_gpu_count", 1) != leased):
+                actual and not same_json_value(
+                    receipt.get("leased_gpu_count"), leased,
+                )):
             raise ValueError(f"native collector did not use its pinned Hub GPU lease: {path}")
     if "source_run_contract_sha256" not in orders:
         source_matches = receipt.get("run_config_sha256") == orders["source_run_config_sha256"]
@@ -678,7 +680,7 @@ def verify_bundle(path, job, orders, *, _verified_source=None):
         if (type(count) is not int or count not in (1, 2) or
                 count > receipt["rollout_processes"]):
             raise ValueError(f"GPU collector declared an impossible leased-device count: {path}")
-    elif count is not None:
+    elif "leased_gpu_count" in receipt:
         raise ValueError(f"collector supplied a GPU device count without a verified lease: {path}")
     if receipt.get("gpu_allocation") is not None or receipt.get("leased_gpu_inference"):
         proof = metrics.get("gpu_inference")
