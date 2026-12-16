@@ -121,7 +121,13 @@ class NativeBeesAction(NamedTuple):
         continuous = self.continuous_tensor
         if clip:
             continuous = torch.clamp(continuous, -3, 3) / 3
-        return NativeActionTuple(continuous, torch.cat(self.discrete_list, dim=1))
+        first_branch = self.discrete_list[0]
+        discrete = first_branch.new_empty(
+            (*first_branch.shape[:-1], len(self.discrete_list))
+        )
+        for branch_index, branch in enumerate(self.discrete_list):
+            discrete[..., branch_index:branch_index + 1].copy_(branch)
+        return NativeActionTuple(continuous, discrete)
 
 
 class NativeBeesLogProbs(NamedTuple):
