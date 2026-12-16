@@ -358,7 +358,12 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     if (isinstance(update_buffer, NativePocaBuffer) and
                         trainer.should_still_train and not trainer.policy.use_recurrent and
                         trainer.get_step + merged_experiences <= trainer.get_max_steps):
-                        staged = update_buffer.stage_observations(buffers)
+                        from bees_native_policy_contract import default_device
+
+                        staged = update_buffer.stage_observations(
+                            buffers,
+                            pin_memory=default_device().type == "cuda",
+                        )
             if staged is None:
                 current_observations_cpu = _poca_bounded_observation_tensor(
                     observation_field,
