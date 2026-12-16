@@ -6947,15 +6947,15 @@ pub fn connect_remote_with_trust(
                 "CAMERA / DISPLAY",
                 if controls.wasd_camera() { "WASD / arrows / middle-drag: pan   Wheel or =/-: zoom" }
                 else { "Right: move / attack   Middle-drag or arrows: pan   Wheel or =/-: zoom" },
-                "F: fit   B: ranges   I: map   F6: art   Shift+F6: edge pan",
+                "Z: fit   Hold R: ranges   M: map   F6: art   Shift+F6: edge pan",
                 "Shift+wheel: horizontal pan   Ctrl+wheel: vertical pan",
                 "COMMANDS",
                 "C: hold   Shift+W: attack on sight   V: cease fire   E: chase",
-                "G: guard   P: patrol   M: mine   H: heal   R: retreat",
+                "G: guard   P: patrol   L: mine   H: heal   N: retreat",
                 if controls.wasd_camera() { "Alt+S: priority picker   Alt+A/S/D/W: native shortcuts" }
                 else { "S: priority picker   Shift+letter: direct source priorities 1-16" },
                 "K: beacon   Shift+I: detonate   Q: charge (queues during cooldown)",
-                "T: point fire   Hold J: fire   J+B: range+fire   X: stop",
+                "T: point fire   Hold F: fire   W: range+fire   X: stop",
                 "Shift+Q/W/E/R/T/Y/U/I/O/P: source tactical orders",
                 "NETWORK / AUDIO",
                 "F4: surrender   Shift+F4: claim forfeiture   F5: reconnect",
@@ -6976,10 +6976,10 @@ pub fn connect_remote_with_trust(
                     "CAMERA / DISPLAY",
                     "Click a visible ship: follow it  |  Pan: stop following",
                     "Click or drag minimap: reposition camera",
-                    if controls.wasd_camera() { "WASD / arrows: pan   Wheel or =/-: zoom   F: fit map" }
-                    else { "Arrows: pan   Wheel or =/-: zoom   F: fit map" },
+                    if controls.wasd_camera() { "WASD / arrows: pan   Wheel or =/-: zoom   Z: fit map" }
+                    else { "Arrows: pan   Wheel or =/-: zoom   Z: fit map" },
                     "Shift+wheel: horizontal pan   Ctrl+wheel: vertical pan",
-                    "Hold B: weapon ranges   F6: source art / fast view",
+                    "Hold R: weapon ranges   F6: source art / fast view",
                     "NETWORK / AUDIO",
                     "F5: reconnect   F8: network measurements",
                     "F7: mute   F10/F11: effects   Shift+F10/F11: music",

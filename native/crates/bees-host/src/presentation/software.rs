@@ -5857,17 +5857,17 @@ impl NativeSoftwareRenderer {
             "CAMERA / GAME",
             if wasd_camera { "WASD / arrows / middle-drag: pan   Wheel or =/-: zoom" }
             else { "Right: move / attack   Middle-drag or arrows: pan   Wheel or =/-: zoom" },
-            "F: fit map   I: minimap   Hold B: weapon ranges   F6: edge pan",
+            "Z: fit map   M: minimap   Hold R: weapon ranges   F6: edge pan",
             if squad_practice { "Space: pause   N: single step   F12: game speed   F4: leave practice" }
             else { "Space: pause   N: single step   F12: game speed 1x/1.5x/2x   F4: surrender" },
             "COMMANDS",
             "C: hold   Shift+W: attack on sight   V: cease fire   E: chase",
-            "G: guard   P: patrol   M: mine   H: heal   R: retreat",
+            "G: guard   P: patrol   L: mine   H: heal   N: retreat",
             if wasd_camera {
                 "Alt+S: shooting picker   Alt+A/S/D/W: conflicting native shortcuts"
             } else { "S: shooting priority   O: lock on   Y: match speed   U: free speed" },
             "K: beacon   Shift+I: detonate   Q: charge",
-            "T: point fire   Hold J: fire   J+B: range+fire   X: stop",
+            "T: point fire   Hold F: fire   W: range+fire   X: stop",
             "Backspace: cancel target   F9: change local commander",
             "AUDIO / PERFORMANCE",
             if squad_practice { "F7: mute   F10/F11: effect level" }
