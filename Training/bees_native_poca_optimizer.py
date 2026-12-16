@@ -1524,6 +1524,7 @@ class NativePocaOptimizer:
 
         # Loading can replace parameter groups. Rebuild distributed packing
         # and its parameter topology after the restored state is validated.
+        self.optimizer._bees_fused_cuda_ready = False
         self._bees_trainable_parameters = None
         self._bees_gradient_packing = None
         checks = {}

@@ -73,6 +73,8 @@ def configure_fused_cuda_adam(optimizer):
         return "not-adam"
     if poca_learner_optimization_options().cuda_graphs:
         return "cuda-graphs-enabled"
+    if getattr(adam, "_bees_fused_cuda_ready", False):
+        return "already-enabled"
     groups = adam.param_groups
     parameters = [param for group in groups for param in group["params"]]
     trainable = [param for param in parameters if param.requires_grad]
@@ -117,6 +119,7 @@ def configure_fused_cuda_adam(optimizer):
     adam.defaults["foreach"] = False
     adam.defaults["fused"] = True
     adam._step_supports_amp_scaling = True
+    adam._bees_fused_cuda_ready = True
     if already_enabled:
         return "already-enabled"
     print(
