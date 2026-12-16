@@ -16,6 +16,7 @@ use super::bombing::{
     NativeBombWeapon, assign_initial_charge_targets,
     retarget_selected_game_bomb, send_bomber_to_selected_target,
     release_superseded_bomb_targets, has_live_game_bomb_target,
+    has_selected_game_bomb_target,
 };
 use super::targeting::NativeAttackTarget;
 
@@ -116,8 +117,8 @@ impl NativeChargeRun {
                 return false;
             };
             !ship.vitals.is_dead() &&
-                world.game_barge_charge_completed(member.ship_id).is_none() &&
-                !has_live_game_bomb_target(world, member.ship_id)
+                world.game_barge_charge_completed(member.ship_id) != Some(true) &&
+                !has_selected_game_bomb_target(world, member.ship_id)
         })
     }
 
@@ -145,14 +146,16 @@ impl NativeChargeRun {
             };
             if ship.vitals.is_dead() { continue }
             live_count += 1;
-            match world.game_barge_charge_completed(member.ship_id) {
-                Some(true) => { completed_count += 1; continue }
-                Some(false) => continue,
-                None => {}
+            let charge_state = world.game_barge_charge_completed(member.ship_id);
+            if charge_state == Some(true) {
+                completed_count += 1;
+                continue;
             }
+            let had_selected_target =
+                has_selected_game_bomb_target(world, member.ship_id);
             let prior_target_live =
                 has_live_game_bomb_target(world, member.ship_id);
-            if !retarget_selected_game_bomb(
+            if !had_selected_target && !retarget_selected_game_bomb(
                 world, roster, random, member.ship_id,
                 snapshot.enemy_owner, selection,
                 &snapshot.retarget_weapons, &snapshot.retarget_enemies,
@@ -160,6 +163,10 @@ impl NativeChargeRun {
             )? {
                 return Ok(Some(CommandFinishCause::NoEnemyTargets));
             }
+            // Charge.Timer can assign a new Bomb target while the Barge's
+            // physical wind-up/rush/cooldown remains in progress. Movement
+            // and a second charge wait for that physical lifecycle to finish.
+            if charge_state.is_some() { continue }
             // Source Charge.Timer picks a replacement target during this
             // callback, but first movement toward it waits until the next
             // callback. Eligibility also belongs to the old target.

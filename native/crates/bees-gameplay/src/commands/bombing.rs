@@ -210,6 +210,16 @@ pub(super) fn has_live_game_bomb_target(
         .is_some_and(|target| !target.vitals.is_dead())
 }
 
+/// Source Weapon.HasTargetShip checks whether its reference is null; it does
+/// not clear that reference when the selected ship dies. Charge.Timer uses
+/// this distinction, while BombingRun's Strikers and Yellow Jackets retarget
+/// based on a live follow target.
+pub(super) fn has_selected_game_bomb_target(
+    world: &CombatWorld, ship_id: i64,
+) -> bool {
+    world.game_bomb_current_target(ship_id).is_some()
+}
+
 /// Reuse the existing Bomb.SetTargetShip strategy and world lease.
 /// Healthy, still-selected targets do not consume RNG or metadata work.
 pub(super) fn retarget_selected_game_bomb(
