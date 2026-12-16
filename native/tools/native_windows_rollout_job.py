@@ -307,16 +307,29 @@ def run_owned_native_process(command, *, cooperative=False, **kwargs):
     model protocol ownership; this only manages OS process lifetimes.
     """
     if os.name != "nt":
+        owned_command = command
         if cooperative and sys.platform == "linux":
-            # The Python child installs a parent-death signal and unwinds
-            # its own separately owned stage groups if this supervisor dies.
-            environment = dict(kwargs.get("env") or os.environ)
+            # Install the parent-death signal in a launcher before exec. The
+            # requested child may be a Python supervisor that does not know
+            # about this environment variable; passing it through alone does
+            # not establish process ownership.
+            inherited_environment = kwargs.get("env")
+            environment = dict(
+                os.environ if inherited_environment is None
+                else inherited_environment
+            )
             environment["BEES_NATIVE_SESSION_PARENT_PID"] = str(os.getpid())
             kwargs["env"] = environment
+            owned_command = [
+                sys.executable, os.path.abspath(__file__),
+                "--exec-owned", *command,
+            ]
         # A separate POSIX session gives the supervisor one owned process
         # group, rather than relying on the parent Rust PID alone.
         with owned_process_signals():
-            process = subprocess.Popen(command, start_new_session=True, **kwargs)
+            process = subprocess.Popen(
+                owned_command, start_new_session=True, **kwargs,
+            )
             try:
                 # Keep the leader unreaped until its group is retired.
                 os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
