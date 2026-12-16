@@ -76,15 +76,19 @@ class NativePocaAction:
     def to_flat(self, discrete_branches):
         import torch
 
-        if self.discrete_list:
-            one_hot = [
-                torch.nn.functional.one_hot(actions, size).float()
-                for actions, size in zip(self.discrete_list, discrete_branches)
-            ]
-            discrete = torch.cat(one_hot, dim=1)
-        else:
-            discrete = torch.empty(0)
-        return torch.cat([self.continuous_tensor, discrete], dim=-1)
+        continuous_size = self.continuous_tensor.shape[-1]
+        discrete_size = sum(discrete_branches)
+        flat = self.continuous_tensor.new_empty(
+            (*self.continuous_tensor.shape[:-1], continuous_size + discrete_size)
+        )
+        flat[..., :continuous_size].copy_(self.continuous_tensor)
+        offset = continuous_size
+        for actions, branch_size in zip(self.discrete_list, discrete_branches):
+            branch = flat[..., offset:offset + branch_size]
+            branch.zero_()
+            branch.scatter_(-1, actions.long().unsqueeze(-1), 1.0)
+            offset += branch_size
+        return flat
 
 
 class NativePocaActionLogProbs:
