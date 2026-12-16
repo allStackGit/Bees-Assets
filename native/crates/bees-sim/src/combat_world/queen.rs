@@ -101,10 +101,12 @@ pub struct QueenSpawnInitialState {
 }
 
 impl QueenSpawnInitialState {
-    pub fn fresh(_spec: &QueenSpawnSpec) -> Self {
+    pub fn fresh(spec: &QueenSpawnSpec) -> Self {
         Self {
-            until_next_wave_seconds: 0.0,
-            start_immediate: true,
+            // Unity calls Reuse(..., isRecurring: true) with the default
+            // startImmediate: false, so the first wave waits one full interval.
+            until_next_wave_seconds: spec.spawn_frequency_seconds,
+            start_immediate: false,
             next_sequence: 0,
             waves: Vec::new(),
             minions_spawned: 0,
