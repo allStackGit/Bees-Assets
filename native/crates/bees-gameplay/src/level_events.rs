@@ -67,6 +67,7 @@ pub enum NativeLevelEventError {
     InvalidTargetingSelection,
     InconsistentCombatAttribution,
     OutputBackpressure { pending: usize, new_events: usize },
+    SessionRetirementBackpressure { pending: usize, new_retirements: usize },
     FailedLevel,
 }
 
@@ -219,6 +220,9 @@ fn policy_retirement(event: &CombatEvent) -> Option<NativeLevelNotificationKind>
 /// At 1M sparse events this is far beyond a normal rollout window, but
 /// still fails the episode before any events are silently dropped.
 const MAX_PENDING_NOTIFICATIONS: usize = 1_048_576;
+/// A disconnected or stalled HiveMind transport must not retain an
+/// unbounded number of completed squad lifetimes in a long rollout window.
+const MAX_PENDING_SESSION_RETIREMENTS: usize = 1_048_576;
 
 /// Preserve only events with a real Level-side capability consequence.
 /// Projectile/impact/ship events are already consumed by the appropriate
@@ -326,9 +330,10 @@ impl NativeLevelDeliveryCheckpoint {
             tick > completed_ticks
         ) || self.last_reinforcement_tick.is_some_and(|tick|
             tick > completed_ticks
-        ) || self.pending_session_retirements.iter().any(|owner|
-            !owner.valid()
-        ) {
+        ) || self.pending_session_retirements.len() > MAX_PENDING_SESSION_RETIREMENTS ||
+            self.pending_session_retirements.iter().any(|owner|
+                !owner.valid()
+            ) {
             return Err(Error::InvalidLifecycle);
         }
         if self.fire_barge_killers.iter().any(|(&id, owner)|
@@ -765,6 +770,13 @@ impl NativeLevelEventProcessor {
             return Ok(0);
         }
         let active = self.commands.unsettled_command_count();
+        let retirement_count = self.roster.active_lifetimes().filter(|owner|
+            !self.pending_session_retirements.contains(owner)
+        ).count();
+        Self::reserve_session_retirements(
+            &mut self.pending_session_retirements, &mut self.failed,
+            retirement_count,
+        )?;
         // An abort must be visible even when no HiveMind command exists:
         // otherwise an empty outbox could be mistaken for a valid rollout.
         Self::reserve_output_records(
@@ -773,7 +785,9 @@ impl NativeLevelEventProcessor {
         )?;
         let first_new = self.pending_notifications.len();
         for owner in self.roster.active_lifetimes() {
-            self.pending_session_retirements.push(owner);
+            if !self.pending_session_retirements.contains(&owner) {
+                self.pending_session_retirements.push(owner);
+            }
         }
         for (owner, selection) in self.commands.take_failed_commands() {
             self.pending_notifications.push(NativeLevelNotification {
@@ -1178,12 +1192,18 @@ impl NativeLevelEventProcessor {
         }
         let next_sequence = self.next_local_command_sequence.checked_add(1)
             .ok_or(NativeLevelEventError::Commands(GameCommandError::LocalCommandIdExhausted))?;
+        let queue_retirement = !self.pending_session_retirements.contains(&squad.owner);
+        if queue_retirement {
+            Self::reserve_session_retirements(
+                &mut self.pending_session_retirements, &mut self.failed, 1,
+            )?;
+        }
         self.next_local_command_sequence = next_sequence;
         // MakeUserCommand finalizes first, including when the chosen target
         // has vanished and Execute cannot install a replacement. Unlike AI
         // strategy admission this must not retain the previous command.
         self.finalize_local_command(tick, world, squad.owner)?;
-        if !self.pending_session_retirements.contains(&squad.owner) {
+        if queue_retirement {
             self.pending_session_retirements.push(squad.owner);
         }
         let bombing_input = bombing.map(|input| NativeBombingActivation {
@@ -1706,6 +1726,27 @@ impl NativeLevelEventProcessor {
             *failed = true;
             return Err(NativeLevelEventError::OutputBackpressure {
                 pending: pending.len(), new_events: count,
+            });
+        }
+        pending.reserve(count);
+        Ok(())
+    }
+
+    fn reserve_session_retirements(
+        pending: &mut Vec<SquadLifetime>,
+        failed: &mut bool,
+        count: usize,
+    ) -> Result<(), NativeLevelEventError> {
+        let Some(total) = pending.len().checked_add(count) else {
+            *failed = true;
+            return Err(NativeLevelEventError::SessionRetirementBackpressure {
+                pending: pending.len(), new_retirements: count,
+            });
+        };
+        if total > MAX_PENDING_SESSION_RETIREMENTS {
+            *failed = true;
+            return Err(NativeLevelEventError::SessionRetirementBackpressure {
+                pending: pending.len(), new_retirements: count,
             });
         }
         pending.reserve(count);
@@ -2492,9 +2533,24 @@ impl NativeLevelEventProcessor {
         // windows. The shared WebSocket connection may not run until
         // after an entire world window completes. Late replies are
         // rejected by the connection's live-owner validation meanwhile.
+        let retired_count = self.changes.iter()
+            .filter_map(|change| match change {
+                SquadRosterChange::SquadRetired { squad } => Some(squad),
+                _ => None,
+            })
+            .filter(|owner|
+                !self.pending_session_retirements.contains(owner)
+            )
+            .count();
+        Self::reserve_session_retirements(
+            &mut self.pending_session_retirements, &mut self.failed,
+            retired_count,
+        )?;
         for &change in &self.changes {
             if let SquadRosterChange::SquadRetired { squad } = change {
-                self.pending_session_retirements.push(squad);
+                if !self.pending_session_retirements.contains(&squad) {
+                    self.pending_session_retirements.push(squad);
+                }
             }
         }
         let reward = match self.episode.consume_combat_tick(
@@ -2529,8 +2585,17 @@ impl NativeLevelEventProcessor {
             // leave real outcomes in the ordered notification outbox and
             // retire every remaining session lifetime before episode reset.
             // Never synthesize a physical SquadRetired or ship death.
+            let retirement_count = self.roster.active_lifetimes().filter(|owner|
+                !self.pending_session_retirements.contains(owner)
+            ).count();
+            Self::reserve_session_retirements(
+                &mut self.pending_session_retirements, &mut self.failed,
+                retirement_count,
+            )?;
             for owner in self.roster.active_lifetimes() {
-                self.pending_session_retirements.push(owner);
+                if !self.pending_session_retirements.contains(&owner) {
+                    self.pending_session_retirements.push(owner);
+                }
                 match self.commands.retire_squad(world, owner) {
                     Ok(Some(mut command)) => {
                         command.cause = CommandFinishCause::LevelEnded;
