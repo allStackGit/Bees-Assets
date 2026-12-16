@@ -477,6 +477,24 @@ class NativePocaPreallocatedField:
             self._rows[self._length:end] = source
             self._length = end
 
+    def fill_scalar(self, value, count):
+        """Append repeated numeric scalar rows without a staging array."""
+        import numpy as np
+
+        if type(count) is not int or count < 0:
+            raise ValueError("native POCA scalar fill count must be nonnegative")
+        end = self._length + count
+        if end > self._capacity:
+            raise OverflowError("native POCA preallocated field capacity exceeded")
+        if count == 0:
+            return
+        if (self._scalar_numeric_dtype(value) is None or
+                not self._prepare_value_storage(value) or
+                self._rows.ndim != 1 or self._rows.dtype.kind not in "biuf"):
+            raise ValueError("native POCA scalar fill requires numeric scalar storage")
+        self._rows[self._length:end] = value
+        self._length = end
+
     def extend_extrinsic_rewards(
         self, individual_rewards, groupmate_rewards, group_rewards, strength,
     ):
