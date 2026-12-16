@@ -2970,6 +2970,10 @@ def main(argv=None):
     )
     pending_trajectories = []
     pending_experiences = 0
+    trajectory_batch_experience_limit = max(
+        POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES,
+        native_settings.time_horizon,
+    )
     queued_trajectory_batch = None
     trajectory_batch_count = 0
     trajectory_batch_trajectories = 0
@@ -3121,13 +3125,13 @@ def main(argv=None):
                         elif (
                             pending_trajectories
                             and pending_experiences + trajectory_experiences
-                            > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+                            > trajectory_batch_experience_limit
                         ):
                             flush_pending_trajectories()
                         if trajectory_experiences:
                             pending_trajectories.append(trajectory)
                             pending_experiences += trajectory_experiences
-                            if pending_experiences >= POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES:
+                            if pending_experiences >= trajectory_batch_experience_limit:
                                 flush_pending_trajectories()
                     trajectory_ingest_wall_seconds += time.perf_counter() - ingest_started
                     trajectory_ingest_cpu_seconds += time.thread_time() - ingest_cpu_started
