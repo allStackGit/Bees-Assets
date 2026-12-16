@@ -474,15 +474,14 @@ def _run_native_poca_update_policy(self):
     sequences_per_batch = batch_size // sequence_length
     shard_sequences_per_batch = shard_batch_size // sequence_length
     epoch_order = np.arange(buffer_length // sequence_length, dtype=np.int64)
-    indexed_minibatch = None
-    if tensor_cache is None:
-        from bees_native_poca_buffer import (
-            NativePocaBuffer, _native_poca_sequence_indices,
-        )
+    from bees_native_poca_buffer import (
+        NativePocaBuffer, _native_poca_sequence_indices,
+    )
 
+    native_update_buffer = isinstance(update_buffer, NativePocaBuffer)
+    indexed_minibatch = None
+    if tensor_cache is None and native_update_buffer:
         indexed_minibatch = NativePocaBuffer()
-    else:
-        from bees_native_poca_buffer import _native_poca_sequence_indices
 
     epoch_num_batches = len(epoch_order) // sequences_per_batch
     # Offsets index whole shuffled sequences. Expand each selected sequence
@@ -524,9 +523,13 @@ def _run_native_poca_update_policy(self):
                 np.random.seed(epoch_seed)
                 random.seed(epoch_seed)
             current_n_sequences = shard_sequences_per_batch
-            # Shuffle sequence IDs, matching AgentBuffer.shuffle() while
-            # keeping the source buffer in place for both cache paths.
-            np.random.shuffle(epoch_order)
+            # Preserve Unity's sequence-wise shuffle. The AgentBuffer fallback
+            # shuffles in place; cached and native buffers select the same
+            # shuffled sequence IDs without reordering their source storage.
+            if tensor_cache is None and not native_update_buffer:
+                update_buffer.shuffle(sequence_length)
+            else:
+                np.random.shuffle(epoch_order)
 
             # Each rank receives disjoint whole sequences from the same
             # shuffled global minibatches. No sample is trained twice.
@@ -564,10 +567,17 @@ def _run_native_poca_update_policy(self):
                     time.perf_counter() if diagnostics_enabled else None
                 )
                 if tensor_cache is None:
-                    minibatch = update_buffer.fill_indexed_mini_batch(
-                        indexed_minibatch,
-                        minibatch_row_indices(i),
-                    )
+                    if native_update_buffer:
+                        minibatch = update_buffer.fill_indexed_mini_batch(
+                            indexed_minibatch,
+                            minibatch_row_indices(i),
+                        )
+                    else:
+                        row_start = i * sequence_length
+                        minibatch = update_buffer.make_mini_batch(
+                            row_start,
+                            row_start + shard_batch_size,
+                        )
                     _POCA_UPDATE_CACHE_STATE.indices = None
                 else:
                     indices = minibatch_row_indices(i)
