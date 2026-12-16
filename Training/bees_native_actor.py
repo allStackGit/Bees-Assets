@@ -120,7 +120,8 @@ class NativeBeesAction(NamedTuple):
     def to_action_tuple(self, clip=False):
         continuous = self.continuous_tensor
         if clip:
-            continuous = torch.clamp(continuous, -3, 3) / 3
+            continuous = torch.clamp(continuous, -3, 3)
+            continuous.div_(3)
         first_branch = self.discrete_list[0]
         discrete = first_branch.new_empty(
             (*first_branch.shape[:-1], len(self.discrete_list))
