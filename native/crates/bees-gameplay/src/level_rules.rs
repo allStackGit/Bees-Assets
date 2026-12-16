@@ -2135,9 +2135,13 @@ where
         state.metadata.prepare_player_match_speeds(
             &mut state.combat, state.events.roster(),
         );
+        let events = &state.events;
+        state.combat.refresh_game_fire_barge_command_attribution(
+            &|ship_id| events.roster().owning_squad(ship_id)
+                .and_then(|owner| events.commands().current_server_outcome(owner)),
+        );
         // No independent policy/physics rules in gameplay or training:
         // both adapters invoke CombatWorld's one canonical transaction.
-        let events = &state.events;
         let mut counts = state.combat.step_combat_with_weapon_targeting(
             decisions, dt_seconds, &self.collision_matrix,
             &mut world.random, &|ship_id| events.roster().owning_squad(ship_id)

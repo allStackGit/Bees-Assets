@@ -1581,6 +1581,10 @@ pub struct CombatWorld {
     /// Authoritative per-ship Bomb.Power, also for non-policy Fire Barges.
     /// Consumed once at Kill; no second explosion can be spawned.
     fire_barge_bomb_powers: HashMap<i64, i32>,
+    /// Current Level command attribution for game Fire Barges, refreshed at
+    /// the fixed-step boundary so synchronous death explosions snapshot the
+    /// same active HiveMind outcome as Unity Projectile.Setup.
+    game_fire_barge_command_outcomes: HashMap<i64, i64>,
     /// Actual authored Bomb.Weapon.Id per game-controlled bomber. Power
     /// and target damage remain live authoritative data, not cached copies.
     /// This identity is retained solely for death-time lease release.
@@ -1812,6 +1816,7 @@ impl CombatWorld {
             expired_asteroid_ids: Vec::new(),
             fleet_id_by_ship: HashMap::new(),
             fire_barge_bomb_powers: HashMap::new(),
+            game_fire_barge_command_outcomes: HashMap::new(),
             game_bomb_weapon_by_ship: HashMap::new(),
             pending_game_fire_barges: Vec::new(),
             projectile_by_id: HashMap::new(),
@@ -2022,7 +2027,9 @@ impl CombatWorld {
         // Explicit self-detonations consume their bomb first, so this is
         // strictly once even when both paths reach this retirement.
         if !end_kill && self.ships[index].ship_type == 10 {
-            self.spawn_fire_barge_explosion(index, false, 0)?;
+            let command_outcome_id = self.game_fire_barge_command_outcomes
+                .remove(&self.ships[index].entity_id).unwrap_or(0);
+            self.spawn_fire_barge_explosion(index, false, command_outcome_id)?;
         }
         let victim_id = self.ships[index].entity_id;
         self.game_pursuits.retain(|&ship_id, pursuit|
@@ -2041,6 +2048,7 @@ impl CombatWorld {
         // the complete authored power. The ship's now-dead configuration
         // must not accumulate through successive reinforcement waves.
         self.fire_barge_bomb_powers.remove(&victim_id);
+        self.game_fire_barge_command_outcomes.remove(&victim_id);
         self.game_barge_charges.remove(&victim_id);
         self.game_barge_player_config.remove(&victim_id);
         // Bomb.ReleaseTargetReservation is part of every authored bomber
@@ -3281,6 +3289,8 @@ impl CombatWorld {
         self.pending_game_warps = special.pending_warps;
         self.game_bomb_weapon_by_ship = special.bomb_weapon_by_ship;
         self.fire_barge_bomb_powers = special.fire_barge_powers;
+        // This is a transient fixed-step snapshot, not durable combat state.
+        self.game_fire_barge_command_outcomes.clear();
         // Old valid checkpoints may include a Fire Barge's historical
         // damage configuration. Its explosion was already instantiated
         // at the original death boundary; only live ship power is needed.

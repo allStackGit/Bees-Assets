@@ -6,6 +6,22 @@
 use super::*;
 
 impl CombatWorld {
+    /// Snapshot the owning Level's live HiveMind outcomes at the fixed-step
+    /// boundary. FireBarge.Kill creates Projectile.Setup synchronously, so
+    /// its explosion must inherit the barge's current command at death.
+    pub fn refresh_game_fire_barge_command_attribution(
+        &mut self, command: &dyn Fn(i64) -> Option<i64>,
+    ) {
+        self.game_fire_barge_command_outcomes.clear();
+        for &ship_id in self.fire_barge_bomb_powers.keys() {
+            if !self.policy_ship_runtime.contains_key(&ship_id) {
+                if let Some(outcome_id) = command(ship_id).filter(|&id| id > 0) {
+                    self.game_fire_barge_command_outcomes.insert(ship_id, outcome_id);
+                }
+            }
+        }
+    }
+
     /// Bind the real authored Bomb.Power for gameplay AND training. A
     /// graphical Fire Barge needs this even when it has no policy controller.
     /// Call after assigning its stable FleetShip identity.
