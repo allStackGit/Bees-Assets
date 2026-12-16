@@ -157,6 +157,19 @@ def native_poca_update_policy(self):
         _POCA_UPDATE_CACHE_STATE.cache = None
         _POCA_UPDATE_CACHE_STATE.indices = None
         _POCA_UPDATE_CACHE_STATE.minibatch = None
+        # Failures during update preparation can happen before
+        # masked_poca_update enters its cleanup finally block. These
+        # thread-local group caches may hold device tensors from that
+        # partially prepared update, so release them before the resident
+        # learner thread loads a replacement trainer.
+        _POCA_GROUP_BATCH_STATE.valid_rows = None
+        _POCA_GROUP_BATCH_STATE.encoded_cache = None
+        _POCA_GROUP_BATCH_STATE.dedup_plan = None
+        _POCA_GROUP_BATCH_STATE.graph_plan = None
+        _POCA_GROUP_BATCH_STATE.freeze_max_agents = False
+        _POLICY_DIMENSION_MASK_STATE.mask = None
+        _POLICY_DIMENSION_MASK_STATE.sample_weights = None
+        _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
         _POCA_TIMING_STATE.cuda_events = None
         _POCA_TIMING_STATE.parallel_streams = ()
         _POCA_TIMING_STATE.timing_totals = None
