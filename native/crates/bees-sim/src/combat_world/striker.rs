@@ -112,7 +112,7 @@ impl CombatWorld {
         } else {
             self.game_strikers.insert(striker_id, GameStrikerRuntime {
                 carrier, ready: true,
-                reload_timer: ScaledTimer::new(1.0, true, true),
+                reload_timer: ScaledTimer::new(1.0, true, false),
                 pending_reload_check: false,
             });
         }
@@ -301,7 +301,7 @@ impl CombatWorld {
             last_carrier_position,
             bomb_power,
             ready: true, // Striker.ClearData: IsBombReady = true
-            reload_timer: ScaledTimer::new(1.0, true, true),
+            reload_timer: ScaledTimer::new(1.0, true, false),
             pending_reload_check: false,
         }));
         Ok(())
