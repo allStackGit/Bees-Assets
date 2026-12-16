@@ -483,10 +483,10 @@ class _PocaMinibatchPrefetcher:
             return None
         import numpy as np
 
-        copied = np.asarray(indices, dtype=np.int64).copy()
+        indices = np.asarray(indices, dtype=np.int64)
         slot = self.staging[self.next_slot]
         self.next_slot = (self.next_slot + 1) % len(self.staging)
-        return self.executor.submit(self._prepare, copied, slot)
+        return self.executor.submit(self._prepare, indices, slot)
 
     def _prepare(self, indices, slot):
         import torch
@@ -884,8 +884,8 @@ class _PocaCpuMinibatchPreparer:
             return None
         import numpy as np
 
-        copied = np.asarray(indices, dtype=np.int64).copy()
-        prepared = self.executor.submit(self._prepare, copied)
+        indices = np.asarray(indices, dtype=np.int64)
+        prepared = self.executor.submit(self._prepare, indices)
         return self.transfer_executor.submit(self._enqueue_transfer, prepared)
 
     def _prepare(self, indices):
