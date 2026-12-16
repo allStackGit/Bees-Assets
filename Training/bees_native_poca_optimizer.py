@@ -344,7 +344,7 @@ def native_poca_policy_loss(
 
     dimension_masked = (dimension_mask is not None and
                         tuple(dimension_mask.shape) == tuple(log_probs.shape))
-    active = loss_masks.to(device=log_probs.device) != 0
+    active = loss_masks.to(device=log_probs.device, dtype=torch.bool)
     if sample_weights is not None and sample_weights.shape[0] == active.shape[0]:
         active = active & (sample_weights.to(device=log_probs.device) != 0)
     active = active.unsqueeze(-1)
@@ -363,7 +363,7 @@ def native_poca_policy_loss(
         advantage = advantages.unsqueeze(-1)
         unclipped = ratio * advantage
         clipped = torch.clamp(ratio, 1.0 - epsilon, 1.0 + epsilon) * advantage
-        valid_steps = loss_masks.to(unclipped.dtype).unsqueeze(-1)
+        valid_steps = active.to(unclipped.dtype)
         weights = valid_steps * dimension_mask.to(unclipped.dtype)
         if (sample_weights is not None and
                 sample_weights.shape[0] == weights.shape[0]):
