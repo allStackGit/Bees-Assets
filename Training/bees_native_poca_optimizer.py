@@ -245,13 +245,14 @@ def native_poca_tensor(values, *, device, dtype=None):
     # zero-copy CPU view first, then let CUDA consume that storage
     # asynchronously. The NativePocaBuffer owns the backing array until the
     # minibatch update finishes, so the source remains alive for the transfer.
-    if getattr(array, "flags", None) is not None:
+    if (device is not None and torch.device(device).type == "cuda" and
+            getattr(array, "flags", None) is not None):
         try:
             host = torch.from_numpy(array)
         except (TypeError, ValueError):
             pass
         else:
-            if host.is_pinned() and torch.device(device).type == "cuda":
+            if host.is_pinned():
                 return host.to(device=device, dtype=dtype, non_blocking=True)
     return torch.as_tensor(array, dtype=dtype, device=device)
 
