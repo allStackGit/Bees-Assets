@@ -12,13 +12,21 @@ admissions and physical-controller rebinding as separate PPO trajectory
 lifetimes in `native/tools/train_policy_capture.py`. This supersedes the
 2026-11-10 note below that listed those cohorts as unsupported.
 
-The largest open training gap remains replacing the ML-Agents buffer and
-trainer dependencies with native-owned bounded experience storage and a
-persistent PPO/MA-POCA learner. The 5x end-to-end throughput target and
-equivalent-workload learning quality are not yet measured. The latest learner
-and inference allocation changes are committed on `rewrite/unified-native`;
-they have not been qualified with the Rust or training runtime in this
-environment.
+The offline capture learner now owns its training boundary: native capture
+trajectories feed `NativePocaBuffer`, `NativePocaRound` owns collection and
+episode bookkeeping, `NativeBeesActor` and `NativePocaValueNetwork` own the
+policy/value modules, and `NativePocaOptimizer` owns PPO/MA-POCA updates and
+checkpoint state. The old note about replacing `POCATrainer` and `AgentBuffer`
+is superseded. The native capture entrypoint does not construct an ML-Agents
+trainer or import its trainer runtime; it retains the established v26 Bees
+checkpoint and configuration contracts for interoperability. The separate
+`bees_mlagents_ppo_compat.py` path remains for legacy framework workflows.
+
+The 5x end-to-end throughput target and equivalent-workload learning quality
+are not yet measured. Authored Unity gameplay parity, Windows/Linux execution,
+distributed live collection, extended memory stability, and production runtime
+qualification also remain incomplete or unverified. Do not infer these from
+the native learner's current source ownership or earlier synthetic fixtures.
 
 ## 2026-11-10 asteroid fallback in gameplay
 
@@ -469,12 +477,11 @@ Those paths still need qualification against authentic Unity exports and live
 services; existing synthetic receipts do not prove production parity. Check the
 specific path before reopening that work.
 
-The largest unfinished architecture item is the purpose-built learner. Capture
-and optimization still depend on ML-Agents trainer settings, AgentBuffer, POCA
-trajectory handling, and `Training/bees_mlagents_ppo_compat.py`. Replace that
-dependency incrementally while preserving action/observation contracts,
-checkpoint state and MA-POCA learning mathematics. Then measure complete matched
-training sessions against the optimized Unity baseline. Windows/Linux execution,
-sustained 5x throughput, bounded long-run memory, finished audio/presentation,
-and production deployment remain unverified or incomplete. Keep one authoritative
-gameplay implementation across the client, headless simulation, policies and evaluation.
+Do not restart a wholesale learner rewrite: the native offline training path
+already owns trajectory storage, training-round orchestration, policy/value
+modules, optimizer updates, and checkpoint state. The highest-value remaining
+work is matched end-to-end throughput and learning-quality qualification, plus
+authored Unity parity, Windows/Linux execution, bounded long-run memory, and
+production deployment. Finished audio/presentation also remains unverified.
+Keep one authoritative gameplay implementation across the client, headless
+simulation, policies and evaluation.
