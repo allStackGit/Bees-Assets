@@ -9,6 +9,8 @@ BEES_DISCRETE_BRANCHES = (2, 2, 2, 2, 2, 5)
 BEES_WEAPON_SLOTS = 5
 BEES_MOVEMENT_CONTINUOUS_ACTIONS = 2
 BEES_WEAPON_AIM_ACTIONS_PER_SLOT = 2
+BEES_COMMUNICATION_CONTINUOUS_ACTIONS = 4
+BEES_HEALING_SPECIAL_ACTION = 3
 
 _POLICY_DIMENSION_MASK_STATE = threading.local()
 
@@ -108,6 +110,77 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
         BEES_WEAPON_AIM_ACTIONS_PER_SLOT,
     ).reshape(activity.shape[0], -1)
     return activity
+
+
+def _build_bees_policy_dimension_mask(
+    action_spec,
+    action_masks,
+    movement_activity=None,
+    discrete_actions=None,
+    communication_activity=None,
+):
+    """Build PPO loss weights for action dimensions that affect gameplay."""
+    import torch
+
+    if action_masks is None or not _is_bees_action_spec(action_spec):
+        return None
+    continuous_reference = torch.ones(
+        (action_masks.shape[0], action_spec.continuous_size),
+        dtype=action_masks.dtype,
+        device=action_masks.device,
+    )
+    continuous_activity = _build_bees_continuous_activity_mask(
+        action_spec, action_masks, continuous_reference,
+    )
+    if continuous_activity is None:
+        return None
+    if (movement_activity is not None and
+            movement_activity.shape[0] == continuous_activity.shape[0]):
+        continuous_activity[:, :BEES_MOVEMENT_CONTINUOUS_ACTIONS] = (
+            movement_activity.to(
+                dtype=continuous_activity.dtype,
+                device=continuous_activity.device,
+            ).unsqueeze(1)
+        )
+    if (communication_activity is not None and
+            communication_activity.shape[0] == continuous_activity.shape[0]):
+        start = BEES_MOVEMENT_CONTINUOUS_ACTIONS + (
+            BEES_WEAPON_SLOTS * BEES_WEAPON_AIM_ACTIONS_PER_SLOT
+        )
+        continuous_activity[
+            :, start:start + BEES_COMMUNICATION_CONTINUOUS_ACTIONS
+        ] = communication_activity.to(
+            dtype=continuous_activity.dtype,
+            device=continuous_activity.device,
+        ).unsqueeze(1)
+
+    discrete_activity = torch.ones(
+        (action_masks.shape[0], action_spec.discrete_size),
+        dtype=continuous_activity.dtype,
+        device=continuous_activity.device,
+    )
+    fire_effective = None
+    if (discrete_actions is not None and discrete_actions.ndim == 2 and
+            discrete_actions.shape[0] == action_masks.shape[0] and
+            discrete_actions.shape[1] >= len(BEES_DISCRETE_BRANCHES)):
+        fire_effective = (
+            discrete_actions[:, BEES_WEAPON_SLOTS]
+            != BEES_HEALING_SPECIAL_ACTION
+        ).to(discrete_activity.dtype)
+    fire_mask_end = BEES_WEAPON_SLOTS * 2
+    slot_activity = (
+        action_masks[:, 1:fire_mask_end:2] > 0.5
+    ).to(discrete_activity.dtype)
+    if fire_effective is not None:
+        slot_activity = slot_activity * fire_effective.unsqueeze(1)
+    discrete_activity[:, :BEES_WEAPON_SLOTS] = slot_activity
+
+    special_start = sum(BEES_DISCRETE_BRANCHES[:-1])
+    special_end = special_start + BEES_DISCRETE_BRANCHES[-1]
+    discrete_activity[:, BEES_WEAPON_SLOTS] = (
+        torch.sum(action_masks[:, special_start + 1:special_end], dim=1) > 0.5
+    ).to(discrete_activity.dtype)
+    return torch.cat((continuous_activity, discrete_activity), dim=1)
 
 
 _NATIVE_DEVICE = None

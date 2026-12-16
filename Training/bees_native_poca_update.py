@@ -6,7 +6,6 @@ The shared update orchestration also supplies the legacy trainer path.
 
 import time
 
-import bees_mlagents_ppo_compat as compat
 from bees_poca_runtime_state import (
     native_distributed_shuffle_seed, _poca_groupmate_valid_row_indices, _POCA_TIMING_STATE,
     _POCA_UPDATE_CACHE_STATE, _POCA_GROUP_BATCH_STATE,
@@ -23,7 +22,11 @@ from bees_poca_minibatch import (
     _PocaMinibatchPrefetcher, _PocaCpuMinibatchPreparer, _poca_release_cached_update_buffer_fields,
     _promote_poca_update_tensor_cache, _select_poca_update_tensor_cache,
 )
-from bees_native_policy_contract import BEES_OBSERVATION_SIZE, _POLICY_DIMENSION_MASK_STATE
+from bees_native_policy_contract import (
+    BEES_OBSERVATION_SIZE,
+    _POLICY_DIMENSION_MASK_STATE,
+    _build_bees_policy_dimension_mask,
+)
 from bees_poca_tensor_cache import (
     _bees_movement_activity,
     _build_poca_update_tensor_cache,
@@ -55,11 +58,6 @@ from bees_poca_cuda import (
     _poca_parallel_forward,
     _poca_release_full_cuda_graph,
 )
-from bees_mlagents_ppo_compat import (
-    _build_bees_policy_dimension_mask,
-)
-
-
 def configure_fused_cuda_adam(optimizer):
     """Enable PyTorch 2.1 CUDA fused Adam on the existing optimizer state.
 
@@ -136,6 +134,8 @@ def _normalize_update_advantages(policy, buffer, **options):
 
     if isinstance(buffer, NativePocaBuffer):
         return native_poca_normalize_buffer_advantages(buffer, **options)
+    import bees_mlagents_ppo_compat as compat
+
     return compat._normalize_poca_advantages(policy, buffer, **options)
 
 
