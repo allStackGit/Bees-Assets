@@ -170,6 +170,28 @@ def native_poca_update_policy(self):
         _POLICY_DIMENSION_MASK_STATE.mask = None
         _POLICY_DIMENSION_MASK_STATE.sample_weights = None
         _POLICY_DIMENSION_MASK_STATE.last_loss_denominator = None
+        # ContextVars are installed immediately before the minibatch
+        # cleanup scope. If setup fails in that window, do not let a
+        # replacement trainer inherit stale row limits or packed plans.
+        try:
+            from bees_native_structure import (
+                set_training_faction_graph_plan,
+                set_training_faction_rows,
+                set_training_packed_entity_plan,
+                set_training_packed_entity_scope,
+                set_training_slot_limits,
+            )
+
+            set_training_slot_limits(None)
+            set_training_faction_rows(None)
+            set_training_faction_graph_plan(None)
+            set_training_packed_entity_plan(None)
+            set_training_packed_entity_scope("full")
+        except BaseException:
+            # Cleanup must not replace the update failure that retired this
+            # trainer; a failed module import means there is no context to
+            # reset from that module.
+            pass
         _POCA_TIMING_STATE.cuda_events = None
         _POCA_TIMING_STATE.parallel_streams = ()
         _POCA_TIMING_STATE.timing_totals = None
