@@ -305,10 +305,10 @@ impl MountedTurret {
             state: TurretState::new(
                 spec.initial_rotation_degrees, spec.rotation_rate,
             ),
-            // Turret.Setup adds TargetingSequence with startImmediate=true;
-            // the first callback is due on the first Level update, before
-            // a full RateOfFire/3 interval has elapsed.
-            timer: ScaledTimer::new(spec.rate_of_fire / 3.0, true, true),
+            // Turret.Setup passes the recurring flag to Reuse and leaves its
+            // separate startImmediate argument at the default false. The
+            // first TargetingSequence callback waits a full interval.
+            timer: ScaledTimer::new(spec.rate_of_fire / 3.0, true, false),
             pending_game_targeting_passes: 0,
             pending_game_animation_shots: 0,
             charge_elapsed_seconds: None,
