@@ -339,60 +339,73 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
         expected = None
         received = set()
         transferred = 0
-        with stable_bundle_file(archive_path) as (archive_stream, archive_metadata), \
-                tarfile.open(fileobj=archive_stream, mode="r|") as archive:
+        with stable_bundle_file(archive_path) as (archive_stream, archive_metadata):
             if not 0 < archive_metadata.st_size <= MAX_ARCHIVE_BYTES:
                 raise ValueError("native rollout archive exceeds transfer size limit")
-            for item in archive:
-                if not item.isfile():
-                    raise ValueError("transfer archive contains a non-file member")
-                if expected is None:
-                    if item.name != "rollout-bundle.json" or not 0 < item.size <= MAX_RECEIPT_BYTES:
-                        raise ValueError("transfer archive must start with a bounded rollout receipt")
+            if archive_sha256 is not None and archive_metadata.st_size != archive_bytes:
+                raise ValueError("native rollout archive size changed before import")
+            archive_reader = DigestReader(archive_stream) if archive_sha256 is not None else archive_stream
+            with tarfile.open(fileobj=archive_reader, mode="r|") as archive:
+                for item in archive:
+                    if not item.isfile():
+                        raise ValueError("transfer archive contains a non-file member")
+                    if expected is None:
+                        if item.name != "rollout-bundle.json" or not 0 < item.size <= MAX_RECEIPT_BYTES:
+                            raise ValueError("transfer archive must start with a bounded rollout receipt")
+                        source = archive.extractfile(item)
+                        if source is None:
+                            raise ValueError("missing archived rollout receipt")
+                        raw = source.read(MAX_RECEIPT_BYTES + 1)
+                        if len(raw) != item.size:
+                            raise ValueError("truncated archived rollout receipt")
+                        receipt = stage / "rollout-bundle.json"
+                        with receipt.open("xb") as sink:
+                            sink.write(raw)
+                            sink.flush()
+                            os.fsync(sink.fileno())
+                        verified_receipt = verify_bundle(
+                            receipt, job, orders, _verified_source=_verified_source,
+                        )
+                        expected = artifact_paths(load_unique_json(raw))
+                        continue
+                    name = item.name
+                    if name not in expected or name in received:
+                        raise ValueError(f"transfer archive contains unexpected or duplicate artifact: {name}")
+                    if item.size > MAX_ARCHIVE_BYTES - transferred:
+                        raise ValueError("native rollout archive exceeds expanded transfer size limit")
+                    target = stage.joinpath(*PurePosixPath(name).parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
                     source = archive.extractfile(item)
                     if source is None:
-                        raise ValueError("missing archived rollout receipt")
-                    raw = source.read(MAX_RECEIPT_BYTES + 1)
-                    if len(raw) != item.size:
-                        raise ValueError("truncated archived rollout receipt")
-                    receipt = stage / "rollout-bundle.json"
-                    with receipt.open("xb") as sink:
-                        sink.write(raw)
+                        raise ValueError(f"missing archived artifact: {name}")
+                    digest = hashlib.sha256()
+                    total = 0
+                    with target.open("xb") as sink:
+                        while True:
+                            block = source.read(CHUNK)
+                            if not block:
+                                break
+                            sink.write(block)
+                            digest.update(block)
+                            total += len(block)
                         sink.flush()
                         os.fsync(sink.fileno())
-                    verified_receipt = verify_bundle(
-                        receipt, job, orders, _verified_source=_verified_source,
-                    )
-                    expected = artifact_paths(load_unique_json(raw))
-                    continue
-                name = item.name
-                if name not in expected or name in received:
-                    raise ValueError(f"transfer archive contains unexpected or duplicate artifact: {name}")
-                if item.size > MAX_ARCHIVE_BYTES - transferred:
-                    raise ValueError("native rollout archive exceeds expanded transfer size limit")
-                target = stage.joinpath(*PurePosixPath(name).parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                source = archive.extractfile(item)
-                if source is None:
-                    raise ValueError(f"missing archived artifact: {name}")
-                digest = hashlib.sha256()
-                total = 0
-                with target.open("xb") as sink:
-                    while True:
-                        block = source.read(CHUNK)
-                        if not block:
-                            break
-                        sink.write(block)
-                        digest.update(block)
-                        total += len(block)
-                    sink.flush()
-                    os.fsync(sink.fileno())
-                if total != item.size or digest.hexdigest() != expected[name]:
-                    raise ValueError(f"captured artifact digest mismatch: {name}")
-                if target.parent != stage:
-                    sync_directory(target.parent)
-                received.add(name)
-                transferred += total
+                    if total != item.size or digest.hexdigest() != expected[name]:
+                        raise ValueError(f"captured artifact digest mismatch: {name}")
+                    if target.parent != stage:
+                        sync_directory(target.parent)
+                    received.add(name)
+                    transferred += total
+                if archive_sha256 is not None:
+                    # The archive path was independently hashed by the HTTP
+                    # receiver before import. Hash the same pinned handle as
+                    # tar extraction so a replaced staging file cannot bind
+                    # that acknowledgement to different captured data.
+                    while archive_reader.read(CHUNK):
+                        pass
+                    if (archive_reader.bytes_read != archive_bytes or
+                            archive_reader.digest.hexdigest() != archive_sha256):
+                        raise ValueError("native rollout archive changed during import")
         if expected is None or received != set(expected):
             raise ValueError("transfer archive is missing required capture files")
         if archive_sha256 is not None:
