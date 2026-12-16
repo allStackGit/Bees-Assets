@@ -243,7 +243,9 @@ def native_poca_tensor(values, *, device, dtype=None):
     return torch.as_tensor(array, dtype=dtype, device=device)
 
 
-def native_poca_weighted_mean(tensor, masks, sample_weights=None):
+def native_poca_weighted_mean(
+    tensor, masks, sample_weights=None, normalization_denominator=None,
+):
     """Return the Bees PPO masked mean and its unreduced denominator."""
     import torch
 
@@ -253,13 +255,19 @@ def native_poca_weighted_mean(tensor, masks, sample_weights=None):
     masks = masks.to(tensor.device)
     if tensor.ndim == 0:
         weighted = tensor * masks
-        denominator = (torch.ones_like(tensor) * masks).float().sum()
+        if normalization_denominator is None:
+            denominator = (torch.ones_like(tensor) * masks).float().sum()
+        else:
+            denominator = normalization_denominator
     else:
         reverse_dims = tuple(range(tensor.ndim - 1, -1, -1))
         permuted = tensor.permute(*reverse_dims)
         weighted = permuted * masks
-        denominator = torch.broadcast_to(masks, weighted.shape)
-        denominator = denominator.to(weighted.dtype).float().sum()
+        if normalization_denominator is None:
+            denominator = torch.broadcast_to(masks, weighted.shape)
+            denominator = denominator.to(weighted.dtype).float().sum()
+        else:
+            denominator = normalization_denominator
     return weighted.sum() / torch.clamp(denominator, min=1.0), denominator.detach()
 
 
@@ -271,10 +279,13 @@ def native_poca_value_loss(
 
     losses = []
     denominator = None
+    denominators_by_layout = {}
     active = loss_masks != 0
     if sample_weights is not None and sample_weights.shape[0] == active.shape[0]:
         active = active & (sample_weights.to(device=active.device) != 0)
     for name, head in values.items():
+        layout = (tuple(head.shape), head.dtype, head.device)
+        cached_denominator = denominators_by_layout.get(layout)
         mask = active.to(device=head.device)
         for _ in range(1, head.ndim):
             mask = mask.unsqueeze(-1)
@@ -292,7 +303,9 @@ def native_poca_value_loss(
             torch.max(unclipped_error, clipped_error),
             loss_masks,
             sample_weights,
+            cached_denominator,
         )
+        denominators_by_layout[layout] = denominator
         losses.append(loss)
     return torch.mean(torch.stack(losses)), denominator
 
