@@ -33,6 +33,7 @@ from native_training_artifacts import (
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 BUNDLE_NAME = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
 MAX_RECEIPT_BYTES = MAX_BUNDLE_RECEIPT_BYTES
+MAX_ARCHIVE_BYTES = 8 * 1024 ** 3
 CHUNK = 1024 * 1024
 UPLOAD_RECEIPT = ".native-upload-receipt.json"
 
@@ -216,6 +217,10 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
                         if reader.bytes_read != size or reader.digest.hexdigest() != expected:
                             raise ValueError(f"collector artifact changed before export: {name}")
                     transferred += size
+                    if archive_writer.bytes_written > MAX_ARCHIVE_BYTES:
+                        raise ValueError("native rollout archive exceeds transfer size limit")
+            if archive_writer.bytes_written > MAX_ARCHIVE_BYTES:
+                raise ValueError("native rollout archive exceeds transfer size limit")
             sink.flush()
             os.fsync(sink.fileno())
         publish_new_file(temporary, archive_path)
@@ -253,6 +258,8 @@ def verified_existing_bundle_archive(receipt_path, job, orders, archive_path):
     seen = set()
     capture_bytes = 0
     with stable_bundle_file(archive) as (archive_stream, archive_metadata):
+        if not 0 < archive_metadata.st_size <= MAX_ARCHIVE_BYTES:
+            raise ValueError("existing native archive exceeds transfer size limit")
         with tarfile.open(fileobj=archive_stream, mode="r|") as stream:
             for index, member in enumerate(stream):
                 if not member.isfile():
@@ -327,8 +334,10 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
         expected = None
         received = set()
         transferred = 0
-        with stable_bundle_file(archive_path) as (archive_stream, _), \
+        with stable_bundle_file(archive_path) as (archive_stream, archive_metadata), \
                 tarfile.open(fileobj=archive_stream, mode="r|") as archive:
+            if not 0 < archive_metadata.st_size <= MAX_ARCHIVE_BYTES:
+                raise ValueError("native rollout archive exceeds transfer size limit")
             for item in archive:
                 if not item.isfile():
                     raise ValueError("transfer archive contains a non-file member")
@@ -354,6 +363,8 @@ def import_bundle_archive(archive_path, job, orders, inbox, *,
                 name = item.name
                 if name not in expected or name in received:
                     raise ValueError(f"transfer archive contains unexpected or duplicate artifact: {name}")
+                if item.size > MAX_ARCHIVE_BYTES - transferred:
+                    raise ValueError("native rollout archive exceeds expanded transfer size limit")
                 target = stage.joinpath(*PurePosixPath(name).parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source = archive.extractfile(item)

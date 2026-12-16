@@ -30,11 +30,11 @@ from urllib.parse import urlsplit
 from native_training_artifacts import sync_directory, publish_new_file, read_json_snapshot
 from transfer_policy_bundle import (
     import_bundle_archive, completed_uploaded_bundle, BUNDLE_NAME, UPLOAD_RECEIPT,
+    MAX_ARCHIVE_BYTES,
 )
 from native_distributed_collection import verify_bundle
 
 CHUNK = 1024 * 1024
-MAX_ARCHIVE_BYTES = 8 * 1024 ** 3
 # The Hub can issue sixteen collectors in one round. Leave room for
 # acknowledgement GETs alongside their streaming uploads/downloads.
 MAX_CLIENTS = 20
