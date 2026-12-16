@@ -136,22 +136,25 @@ impl StrikerBombFuse {
     pub fn advance_rendered(&mut self, target_alive: bool)
         -> (Option<BombAction>, Option<BombAction>)
     {
-        let mut deltas = std::mem::take(&mut self.pending_rendered_deltas);
+        // Keep the bomb's rendered-frame scratch allocation across fixed
+        // updates. The queue is only appended by the frame adapter between
+        // calls, so processing its initial length preserves frame order.
+        let pending_count = self.pending_rendered_deltas.len();
         let mut first = None;
         let mut second = None;
-        if deltas.is_empty() {
+        if pending_count == 0 {
             let action = self.advance(0.0, target_alive);
             if action != BombAction::None { first = Some(action); }
         } else {
-            for dt in deltas.iter().copied() {
+            for index in 0..pending_count {
+                let dt = self.pending_rendered_deltas[index];
                 let action = self.advance(dt, target_alive);
                 if action == BombAction::None { continue; }
                 if first.is_none() { first = Some(action); }
                 else { second = Some(action); }
             }
         }
-        deltas.clear();
-        self.pending_rendered_deltas = deltas;
+        self.pending_rendered_deltas.clear();
         (first, second)
     }
 
