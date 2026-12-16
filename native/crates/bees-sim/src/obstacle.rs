@@ -1,9 +1,9 @@
 //! Source-grounded obstacle identity and projectile-damage accounting.
 //!
 //! ConfigData.ObstacleTypes values are preserved explicitly. All collision
-//! geometry lives in the same KinematicPhysics world as ships/projectiles.
-//! Asteroid fragmentation, obstacle ownership and pathfinder invalidation
-//! are exposed as lifecycle events until their gameplay consumers are ported.
+//! geometry and live obstacle ownership share the KinematicPhysics world.
+//! CombatWorld owns asteroid fragmentation and pathfinder invalidation;
+//! lifecycle events expose those transitions to gameplay and presentation.
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
