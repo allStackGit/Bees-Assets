@@ -59,19 +59,6 @@ class NativePocaHyperparameters:
 
 
 @dataclass(frozen=True, slots=True)
-class NativePocaNetworkSettings:
-    """Structural network settings shared by the native Bees actor and critic."""
-
-    normalize: bool
-    hidden_units: int
-    num_layers: int
-    vis_encode_type: str
-    memory: None
-    goal_conditioning_type: str
-    deterministic: bool
-
-
-@dataclass(frozen=True, slots=True)
 class NativePocaRewardSignalSettings:
     """Native-owned settings for the production extrinsic Bees stream."""
 
@@ -145,7 +132,9 @@ class NativePocaSettings:
             goal_conditioning_type not in ("hyper", "none") or
             type(deterministic) is not bool):
             raise ValueError("native v26 network settings are invalid")
-        network_settings = NativePocaNetworkSettings(
+        from bees_native_policy_contract import NativeBeesNetworkSettings
+
+        network_settings = NativeBeesNetworkSettings(
             normalize=True,
             hidden_units=128,
             num_layers=3,

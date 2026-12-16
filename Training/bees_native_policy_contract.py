@@ -46,6 +46,7 @@ class NativeBeesNetworkSettings:
     num_layers: int = 3
     vis_encode_type: str = "simple"
     memory: None = None
+    goal_conditioning_type: str = "hyper"
     deterministic: bool = False
 
 
