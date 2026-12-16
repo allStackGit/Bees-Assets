@@ -77,7 +77,9 @@ def _is_bees_action_spec(action_spec):
     )
 
 
-def _build_bees_continuous_activity_mask(action_spec, masks, reference):
+def _build_bees_continuous_activity_mask(
+    action_spec, masks, reference, *, output=None,
+):
     """Return 1 for continuous actions that physically exist for each agent sample.
 
     The first two continuous actions are movement. Each of the five weapon slots
@@ -95,7 +97,9 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
     if masks.shape[1] < sum(BEES_DISCRETE_BRANCHES):
         return None
 
-    activity = reference.new_ones(reference.shape)
+    activity = reference.new_ones(reference.shape) if output is None else output
+    if output is not None:
+        activity.fill_(1)
     fire_mask_end = BEES_WEAPON_SLOTS * 2
     weapon_activity = (
         masks[:, 1:fire_mask_end:2] > 0.5
@@ -125,13 +129,14 @@ def _build_bees_policy_dimension_mask(
 
     if action_masks is None or not _is_bees_action_spec(action_spec):
         return None
-    continuous_reference = torch.ones(
+    continuous_activity = torch.empty(
         (action_masks.shape[0], action_spec.continuous_size),
         dtype=action_masks.dtype,
         device=action_masks.device,
     )
     continuous_activity = _build_bees_continuous_activity_mask(
-        action_spec, action_masks, continuous_reference,
+        action_spec, action_masks, continuous_activity,
+        output=continuous_activity,
     )
     if continuous_activity is None:
         return None
@@ -155,7 +160,7 @@ def _build_bees_policy_dimension_mask(
             device=continuous_activity.device,
         ).unsqueeze(1)
 
-    discrete_activity = torch.ones(
+    discrete_activity = torch.empty(
         (action_masks.shape[0], action_spec.discrete_size),
         dtype=continuous_activity.dtype,
         device=continuous_activity.device,
@@ -181,7 +186,14 @@ def _build_bees_policy_dimension_mask(
     discrete_activity[:, BEES_WEAPON_SLOTS] = (
         torch.sum(action_masks[:, special_start + 1:special_end], dim=1) > 0.5
     ).to(discrete_activity.dtype)
-    return torch.cat((continuous_activity, discrete_activity), dim=1)
+    dimension_mask = torch.empty(
+        (action_masks.shape[0], action_spec.continuous_size + action_spec.discrete_size),
+        dtype=continuous_activity.dtype,
+        device=continuous_activity.device,
+    )
+    dimension_mask[:, :action_spec.continuous_size].copy_(continuous_activity)
+    dimension_mask[:, action_spec.continuous_size:].copy_(discrete_activity)
+    return dimension_mask
 
 
 _NATIVE_DEVICE = None
