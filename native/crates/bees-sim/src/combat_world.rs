@@ -1,10 +1,10 @@
 //! World-local impact resolution atop the single native physics core.
 //!
 //! This is the shared game implementation, not a separate training simulator.
-//! The core resolves contacts and health only where Unity rules are ported.
-//! Command/squad storage, episode rewards, terminal-state decisions, and the
-//! remaining weapon specials must be wired into this same world before the
-//! world becomes usable for training or user-visible gameplay.
+//! This world owns authoritative contacts, health, ship specials, projectile
+//! weapons, and the fixed-step events consumed by gameplay and training.
+//! Level command/squad state and episode reward policy remain in the gameplay
+//! layer, which applies their effects through this same world.
 //!
 //! Unity's OnTriggerEnter2D enqueues contact; Projectile.FixedUpdate consumes
 //! one ship contact per ordinary projectile per tick, while RocketExplosion
