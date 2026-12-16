@@ -465,15 +465,17 @@ impl CombatWorld {
             }
             let mut runtime = self.game_queens.remove(&queen_id)
                 .expect("recorded Queen exists");
-            let rendered_deltas = std::mem::take(&mut runtime.pending_rendered_deltas);
-            let fixed_delta = [dt];
-            let deltas = if self.rendered_game_clock {
-                rendered_deltas.as_slice()
+            if self.rendered_game_clock {
+                // Read only the deltas present at this fixed boundary, then
+                // clear the retained vector without dropping its capacity.
+                let pending_count = runtime.pending_rendered_deltas.len();
+                for index in 0..pending_count {
+                    let frame_dt = runtime.pending_rendered_deltas[index];
+                    advance_queen_frame(self, queen_id, &mut runtime, frame_dt)?;
+                }
+                runtime.pending_rendered_deltas.clear();
             } else {
-                &fixed_delta
-            };
-            for &frame_dt in deltas {
-                advance_queen_frame(self, queen_id, &mut runtime, frame_dt)?;
+                advance_queen_frame(self, queen_id, &mut runtime, dt)?;
             }
             runtime.waves.retain(|wave|
                 wave.next_index < runtime.spec.minions_per_wave);
