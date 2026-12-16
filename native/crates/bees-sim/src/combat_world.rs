@@ -6866,7 +6866,7 @@ impl CombatWorld {
                     (!motion.is_policy_controlled || motion.user_controlled) {
                     self.newly_nearby_asteroid_ships.push(contact.ship_id);
                     self.asteroid_navigation_refresh.entry(contact.ship_id)
-                        .or_insert_with(|| ScaledTimer::new(1.0, true, true));
+                        .or_insert_with(|| ScaledTimer::new(1.0, true, false));
                 }
             }
         }
@@ -6883,7 +6883,7 @@ impl CombatWorld {
                         (!motion.is_policy_controlled || motion.user_controlled) {
                         self.newly_nearby_asteroid_ships.push(ship_id);
                         self.asteroid_navigation_refresh.entry(ship_id)
-                            .or_insert_with(|| ScaledTimer::new(1.0, true, true));
+                            .or_insert_with(|| ScaledTimer::new(1.0, true, false));
                     }
                 }
                 continue;
