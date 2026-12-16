@@ -471,21 +471,37 @@ def _run_native_poca_update_policy(self):
         raise ValueError(
             "native PPO cannot shuffle fields with unequal lengths"
         )
-    epoch_order = np.arange(buffer_length, dtype=np.int64)
+    sequence_length = self.policy.sequence_length
+    sequences_per_batch = batch_size // sequence_length
+    shard_sequences_per_batch = shard_batch_size // sequence_length
+    epoch_order = np.arange(buffer_length // sequence_length, dtype=np.int64)
     indexed_minibatch = None
     if tensor_cache is None:
-        from bees_native_poca_buffer import NativePocaBuffer
+        from bees_native_poca_buffer import (
+            NativePocaBuffer, _native_poca_sequence_indices,
+        )
 
         indexed_minibatch = NativePocaBuffer()
-    epoch_num_batches = buffer_length // batch_size
-    # This immutable offset schedule is identical for every epoch. A
-    # range supports the length and indexed lookups used by prefetch
-    # without allocating a Python integer list on each pass.
+    else:
+        from bees_native_poca_buffer import _native_poca_sequence_indices
+
+    epoch_num_batches = len(epoch_order) // sequences_per_batch
+    # Offsets index whole shuffled sequences. Expand each selected sequence
+    # to its contiguous rows only when preparing a minibatch.
     offsets = range(
-        native_rank * shard_batch_size,
-        epoch_num_batches * batch_size,
-        batch_size,
+        native_rank * shard_sequences_per_batch,
+        epoch_num_batches * sequences_per_batch,
+        sequences_per_batch,
     )
+
+    def minibatch_row_indices(sequence_offset):
+        selected_sequences = epoch_order[
+            sequence_offset : sequence_offset + shard_sequences_per_batch
+        ]
+        return _native_poca_sequence_indices(
+            selected_sequences, sequence_length,
+        )
+
     try:
         if diagnostics_enabled:
             hardware_started = time.perf_counter()
@@ -508,23 +524,13 @@ def _run_native_poca_update_policy(self):
                 ) & 0xffffffff
                 np.random.seed(epoch_seed)
                 random.seed(epoch_seed)
-            current_batch_size = shard_batch_size
-            current_n_sequences = max(
-                int(
-                    current_batch_size
-                    / self.policy.sequence_length
-                ),
-                1,
-            )
-            # Keep the source buffer in place in both the tensor-cache
-            # and fallback paths. The same permutation drives minibatch
-            # selection, avoiding a full-field Python-list reorder when
-            # tensor caching is unavailable.
+            current_n_sequences = shard_sequences_per_batch
+            # Shuffle sequence IDs, matching AgentBuffer.shuffle() while
+            # keeping the source buffer in place for both cache paths.
             np.random.shuffle(epoch_order)
 
-            # Both learners use the same shuffled global row order and
-            # disjoint contiguous slices of each global PPO minibatch.
-            # No sample is trained twice within an epoch.
+            # Each rank receives disjoint whole sequences from the same
+            # shuffled global minibatches. No sample is trained twice.
             pending_cpu = {}
             if (
                 tensor_cache is not None
@@ -537,10 +543,7 @@ def _run_native_poca_update_policy(self):
                 ):
                     prepare_offset = offsets[prepare_index]
                     pending_cpu[prepare_index] = cpu_preparer.submit(
-                        epoch_order[
-                            prepare_offset :
-                            prepare_offset + current_batch_size
-                        ]
+                        minibatch_row_indices(prepare_offset)
                     )
 
             pending_prefetch = None
@@ -553,9 +556,7 @@ def _run_native_poca_update_policy(self):
             ):
                 first = offsets[0]
                 pending_prefetch = prefetcher.submit(
-                    epoch_order[
-                        first : first + current_batch_size
-                    ]
+                    minibatch_row_indices(first)
                 )
 
             for offset_index, i in enumerate(offsets):
@@ -566,13 +567,11 @@ def _run_native_poca_update_policy(self):
                 if tensor_cache is None:
                     minibatch = update_buffer.fill_indexed_mini_batch(
                         indexed_minibatch,
-                        epoch_order[i : i + current_batch_size],
+                        minibatch_row_indices(i),
                     )
                     _POCA_UPDATE_CACHE_STATE.indices = None
                 else:
-                    indices = epoch_order[
-                        i : i + current_batch_size
-                    ]
+                    indices = minibatch_row_indices(i)
                     if (
                         cpu_preparer is not None
                         and cpu_preparer.enabled
@@ -621,10 +620,7 @@ def _run_native_poca_update_policy(self):
                             prepare_offset = offsets[next_prepare_index]
                             pending_cpu[next_prepare_index] = (
                                 cpu_preparer.submit(
-                                    epoch_order[
-                                        prepare_offset :
-                                        prepare_offset + current_batch_size
-                                    ]
+                                    minibatch_row_indices(prepare_offset)
                                 )
                             )
                     elif (
@@ -638,11 +634,9 @@ def _run_native_poca_update_policy(self):
                         next_offset_index = offset_index + 1
                         pending_prefetch = (
                             prefetcher.submit(
-                                epoch_order[
-                                    offsets[next_offset_index] :
+                                minibatch_row_indices(
                                     offsets[next_offset_index]
-                                    + current_batch_size
-                                ]
+                                )
                             )
                             if next_offset_index < len(offsets)
                             else None
