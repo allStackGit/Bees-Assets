@@ -459,11 +459,15 @@ def native_poca_group_size_weights(
     counts = np.asarray(groupmate_counts, dtype=np.int32)
     if counts.ndim != 1 or counts.shape[0] != batch_size:
         return None
-    weights = 1.0 / np.maximum(counts.astype(np.float32) + 1.0, 1.0)
+    weights = np.empty(batch_size, dtype=np.float32)
+    np.copyto(weights, counts, casting="unsafe")
+    np.add(weights, np.float32(1.0), out=weights)
+    np.maximum(weights, np.float32(1.0), out=weights)
+    np.reciprocal(weights, out=weights)
     if loss_masks is not None:
         masks = np.asarray(loss_masks, dtype=np.float32)
         if masks.ndim > 0 and masks.shape[0] == batch_size:
-            weights *= (masks > 0.0).astype(np.float32)
+            np.multiply(weights, masks > 0.0, out=weights, casting="unsafe")
     return weights
 
 
