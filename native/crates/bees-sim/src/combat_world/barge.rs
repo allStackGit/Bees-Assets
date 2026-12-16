@@ -68,6 +68,32 @@ pub struct GameBargeChargeInitialState {
 }
 
 impl CombatWorld {
+    /// Clear one attacker's contact ledger while retaining its victim-set
+    /// allocation for the next charge by the same ship. The flat set remains
+    /// the sole lookup path during per-tick contact checks.
+    fn clear_barge_charge_hits_for(&mut self, ship_id: i64) {
+        if let Some(victims) = self.barge_charge_hit_victims_by_ship.get_mut(&ship_id) {
+            for &victim in victims.iter() {
+                self.barge_charge_hits.remove(&(ship_id, victim));
+            }
+            victims.clear();
+        }
+    }
+
+    /// Remove all remembered contacts where this ship was either the
+    /// charging Barge or a victim. Victim cleanup runs only at retirement.
+    pub(super) fn retire_barge_charge_contacts(&mut self, ship_id: i64) {
+        self.clear_barge_charge_hits_for(ship_id);
+        for (&attacker, victims) in &mut self.barge_charge_hit_victims_by_ship {
+            if let Some(index) = victims.iter().position(|&victim| victim == ship_id) {
+                victims.swap_remove(index);
+                self.barge_charge_hits.remove(&(attacker, ship_id));
+            }
+        }
+        self.barge_charge_hit_victims_by_ship
+            .retain(|_, victims| !victims.is_empty());
+    }
+
     /// Initiate a real scripted Barge.ChargeForward only after the owning
     /// Level's HasTargetsWithinChargingRange verified heading, obstacles
     /// and current Charge.ShipsWithinRange membership. This world checks
@@ -192,9 +218,12 @@ impl CombatWorld {
             waiting_for_new_charge: initial.queued_charge,
             pending_rendered_transitions: 0,
         });
-        self.barge_charge_hits.extend(
-            initial.hit_ship_ids.into_iter().map(|target_id| (ship_id, target_id))
-        );
+        self.clear_barge_charge_hits_for(ship_id);
+        for target_id in initial.hit_ship_ids {
+            self.barge_charge_hits.insert((ship_id, target_id));
+            self.barge_charge_hit_victims_by_ship.entry(ship_id)
+                .or_default().push(target_id);
+        }
         self.physics.ships_mut()[index].motion.cannot_change_movement_orders = true;
         Ok(())
     }
@@ -252,9 +281,12 @@ impl CombatWorld {
             waiting_for_new_charge: initial.queued_charge,
             pending_rendered_transitions: 0,
         });
-        self.barge_charge_hits.extend(
-            initial.hit_ship_ids.into_iter().map(|target_id| (ship_id, target_id))
-        );
+        self.clear_barge_charge_hits_for(ship_id);
+        for target_id in initial.hit_ship_ids {
+            self.barge_charge_hits.insert((ship_id, target_id));
+            self.barge_charge_hit_victims_by_ship.entry(ship_id)
+                .or_default().push(target_id);
+        }
         if initial.phase != 4 {
             self.physics.ships_mut()[index].motion.cannot_change_movement_orders = true;
         }
@@ -371,7 +403,7 @@ impl CombatWorld {
         self.stop_ship_game_movement(ship_id)?;
         self.physics.ships_mut()[ship_index].motion
             .cannot_change_movement_orders = true;
-        self.barge_charge_hits.retain(|&(attacker, _)| attacker != ship_id);
+        self.clear_barge_charge_hits_for(ship_id);
         self.game_barge_charges.insert(ship_id, GameBargeCharge {
             phase: 1, elapsed: 0.0, target_id,
             map_bounds, can_override_bounds, power, command_outcome_id,
@@ -417,9 +449,7 @@ impl CombatWorld {
         let Some(charge) = self.game_barge_charges.remove(&ship_id) else {
             return;
         };
-        self.barge_charge_hits.retain(|&(attacker, _)|
-            attacker != ship_id,
-        );
+        self.clear_barge_charge_hits_for(ship_id);
         let Some(&index) = self.ship_by_id.get(&ship_id) else {
             return;
         };
@@ -647,9 +677,7 @@ impl CombatWorld {
         // The separate WaitingTargetCoordinates must survive.
         steering.stop(motion);
         motion.cannot_change_movement_orders = true;
-        self.barge_charge_hits.retain(|&(attacker, _)|
-            attacker != ship_id,
-        );
+        self.clear_barge_charge_hits_for(ship_id);
         self.game_barge_measurements.stops += 1;
         self.events.push(CombatEvent::BargeChargeStopped { ship_id });
         if let Some(delta) = self.ships[index].vitals
@@ -746,7 +774,10 @@ impl CombatWorld {
                 if !self.physics.ship_hulls_overlap(
                     index, target_index, collisions,
                 ) { continue }
-                self.barge_charge_hits.insert((ship_id, target_id));
+                if self.barge_charge_hits.insert((ship_id, target_id)) {
+                    self.barge_charge_hit_victims_by_ship.entry(ship_id)
+                        .or_default().push(target_id);
+                }
                 self.game_barge_measurements.hits += 1;
                 let (enemy_killed, barge_killed) =
                     self.apply_barge_charge_hit(
@@ -809,7 +840,7 @@ impl CombatWorld {
         let motion = &mut self.physics.ships_mut()[index].motion;
         motion.stop_moving();
         motion.cannot_change_movement_orders = true;
-        self.barge_charge_hits.retain(|&(attacker, _)| attacker != ship_id);
+        self.clear_barge_charge_hits_for(ship_id);
         self.events.push(CombatEvent::BargeChargeStarted { ship_id });
         self.policy_special_measurements.barge_charges_started += 1;
         Ok(true)
@@ -944,7 +975,7 @@ impl CombatWorld {
         motion.current_speed = 0.0;
         motion.stop_moving();
         motion.cannot_change_movement_orders = true;
-        self.barge_charge_hits.retain(|&(attacker, _)| attacker != ship_id);
+        self.clear_barge_charge_hits_for(ship_id);
         self.events.push(CombatEvent::BargeChargeStopped { ship_id });
         self.policy_special_measurements.barge_charges_stopped += 1;
         if let Some(delta) = self.ships[index].vitals
@@ -1017,7 +1048,10 @@ impl CombatWorld {
                 if !self.physics.ship_hulls_overlap(
                     ship_index, target_index, collisions,
                 ) { continue; }
-                self.barge_charge_hits.insert((ship_id, target_id));
+                if self.barge_charge_hits.insert((ship_id, target_id)) {
+                    self.barge_charge_hit_victims_by_ship.entry(ship_id)
+                        .or_default().push(target_id);
+                }
                 self.policy_special_measurements.barge_contact_hits += 1;
                 let (enemy_killed, barge_killed) =
                     self.apply_barge_charge_hit(

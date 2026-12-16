@@ -1490,6 +1490,8 @@ pub struct CombatWorld {
     /// One hit per victim for each active charge; cleared when the
     /// owning Barge starts another charge or is removed from the world.
     barge_charge_hits: HashSet<(i64, i64)>,
+    /// Derived cleanup index; contact checks continue to use the flat set.
+    barge_charge_hit_victims_by_ship: HashMap<i64, Vec<i64>>,
     /// Reused current-grid candidate buffer. No per-charge per-tick Vec
     /// allocation even in battles with many active Barges.
     barge_contact_candidates: Vec<usize>,
@@ -1747,6 +1749,7 @@ impl CombatWorld {
             game_barge_measurements: GameBargeMeasurements::default(),
             tracked_order_measurements: TrackedOrderMeasurements::default(),
             barge_charge_hits: HashSet::new(),
+            barge_charge_hit_victims_by_ship: HashMap::new(),
             barge_contact_candidates: Vec::new(),
             game_barge_transitions: Vec::new(),
             policy_barge_transitions: Vec::new(),
@@ -2103,8 +2106,7 @@ impl CombatWorld {
         if self.ships[index].ship_type == 2 {
             self.release_beehive_healing_slots_for_hive(victim_id);
         }
-        self.barge_charge_hits.retain(|&(attacker, victim)|
-            attacker != victim_id && victim != victim_id);
+        self.retire_barge_charge_contacts(victim_id);
         self.navigation_requests.retire_ship(victim_id);
         self.game_ship_steering.remove(&victim_id);
         self.ship_bounds_overrides.remove(&victim_id);
@@ -3244,6 +3246,11 @@ impl CombatWorld {
         self.game_barge_player_config = special.barge_config;
         self.pending_player_barge_charges = special.pending_player_barge_charges;
         self.barge_charge_hits = special.barge_charge_hits;
+        self.barge_charge_hit_victims_by_ship.clear();
+        for &(attacker, victim) in &self.barge_charge_hits {
+            self.barge_charge_hit_victims_by_ship.entry(attacker)
+                .or_default().push(victim);
+        }
         self.healing_hive_by_ship = special.healers;
         self.healing_slots_used_by_hive = special.healing_slots;
         self.game_healing_cascade_kills = special.healing_cascade_kills;
