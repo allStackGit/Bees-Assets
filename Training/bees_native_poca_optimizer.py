@@ -474,7 +474,10 @@ def native_poca_group_size_weights(
     np.maximum(weights, np.float32(1.0), out=weights)
     np.reciprocal(weights, out=weights)
     if loss_masks is not None:
-        masks = np.asarray(loss_masks, dtype=np.float32)
+        numeric_view = getattr(loss_masks, "_numeric_array_view", None)
+        masks = numeric_view() if callable(numeric_view) else None
+        if masks is None:
+            masks = np.asarray(loss_masks)
         if masks.ndim > 0 and masks.shape[0] == batch_size:
             np.multiply(weights, masks > 0.0, out=weights, casting="unsafe")
     return weights
