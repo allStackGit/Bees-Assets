@@ -412,8 +412,8 @@ class WanActorBroker:
                 "upload_decoder_waits_total": self._upload_decoder_waits_total,
                 "upload_buffered_body_bytes": self._upload_buffered_body_bytes,
                 "upload_buffered_body_limit_bytes": MAX_BUFFERED_UPLOAD_BODY_BYTES,
-                "queued_trajectory_payload_bytes": self._queued_trajectory_payload_bytes,
-                "queued_trajectory_payload_limit_bytes": MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES,
+                "pending_trajectory_payload_bytes": self._queued_trajectory_payload_bytes,
+                "pending_trajectory_payload_limit_bytes": MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES,
             }
 
     def reserve_upload_body(self, length: int) -> bool:
@@ -1004,16 +1004,19 @@ class WanActorBroker:
             if not isinstance(steps, list) or not steps:
                 raise ValueError("trajectory must contain at least one experience step")
 
-        retained_bytes = len(serialized_payload) if isinstance(
+        queued_payload = bytes(serialized_payload) if isinstance(
             serialized_payload, (bytes, bytearray)
-        ) else len(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+        ) else pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+        retained_bytes = len(queued_payload)
         if retained_bytes <= 0 or retained_bytes > MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES:
             raise queue.Full
+        # Keep the compact serialized batch in the queue. Retaining decoded
+        # ML-Agents objects here can use several times their serialized size.
         item = {
             "actor_id": actor_id,
             "policy_versions": dict(payload["policy_versions"]),
             "control_epoch": int(payload["control_epoch"]),
-            "trajectories": trajectories,
+            "_serialized_payload": queued_payload,
             "_queued_payload_bytes": retained_bytes,
         }
         queue_started = time.perf_counter() if timings is not None else 0.0
@@ -1053,6 +1056,18 @@ class WanActorBroker:
             and batch.get("policy_versions") == self.policy_versions
         )
 
+    @staticmethod
+    def _materialize_trajectory_batch(batch: Mapping[str, Any]) -> Mapping[str, Any]:
+        payload = pickle.loads(batch["_serialized_payload"])
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("trajectories"), list):
+            raise RuntimeError("queued WAN actor trajectory payload is malformed")
+        return {
+            "actor_id": batch["actor_id"],
+            "policy_versions": batch["policy_versions"],
+            "control_epoch": batch["control_epoch"],
+            "trajectories": payload["trajectories"],
+        }
+
     def wait_for_change(self, timeout_seconds: float) -> None:
         """Block in the broker's process without exposing its thread Condition."""
         with self._condition:
@@ -1078,9 +1093,13 @@ class WanActorBroker:
         try:
             while True:
                 batch = self._trajectory_batches.get(timeout=timeout_seconds)
-                self._release_queued_payload_bytes(batch)
-                if self._batch_is_current(batch):
-                    return batch
+                if not self._batch_is_current(batch):
+                    self._release_queued_payload_bytes(batch)
+                    continue
+                try:
+                    return self._materialize_trajectory_batch(batch)
+                finally:
+                    self._release_queued_payload_bytes(batch)
         except queue.Empty as exc:
             raise TimeoutError(
                 f"No WAN actor trajectories arrived within {timeout_seconds:g} seconds."
@@ -1101,38 +1120,50 @@ class WanActorBroker:
         if required <= 0:
             raise RuntimeError("WAN actor cohort requested before any actor registered")
 
-        selected: List[Mapping[str, Any]] = []
-        actors = set()
-        while len(actors) < required:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                with self._condition:
-                    self._cohort_blocked_actors.clear()
-                raise TimeoutError(
-                    f"WAN actor cohort timed out with {len(actors)}/{required} distinct actors."
-                )
+        while True:
+            selected: List[Mapping[str, Any]] = []
+            actors = set()
             try:
-                batch = self._trajectory_batches.get(timeout=remaining)
-                self._release_queued_payload_bytes(batch)
-            except queue.Empty as exc:
-                with self._condition:
-                    self._cohort_blocked_actors.clear()
-                raise TimeoutError(
-                    f"WAN actor cohort timed out with {len(actors)}/{required} distinct actors."
-                ) from exc
-            if not self._batch_is_current(batch):
-                continue
-            actor_id = int(batch["actor_id"])
-            if actor_id in actors:
-                # This should be uncommon because selected actors are backpressured. If a second
-                # request raced the block, include it only after the distinct-actor requirement has
-                # been satisfied by a later batch rather than silently replacing another machine.
-                continue
-            selected.append(batch)
-            actors.add(actor_id)
-            with self._condition:
-                self._cohort_blocked_actors.add(actor_id)
-        return tuple(selected)
+                while len(actors) < required:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        with self._condition:
+                            self._cohort_blocked_actors.clear()
+                        raise TimeoutError(
+                            f"WAN actor cohort timed out with {len(actors)}/{required} distinct actors."
+                        )
+                    try:
+                        batch = self._trajectory_batches.get(timeout=remaining)
+                    except queue.Empty as exc:
+                        with self._condition:
+                            self._cohort_blocked_actors.clear()
+                        raise TimeoutError(
+                            f"WAN actor cohort timed out with {len(actors)}/{required} distinct actors."
+                        ) from exc
+                    if not self._batch_is_current(batch):
+                        self._release_queued_payload_bytes(batch)
+                        continue
+                    actor_id = int(batch["actor_id"])
+                    if actor_id in actors:
+                        # Keep only one contribution per machine in each on-policy cohort.
+                        self._release_queued_payload_bytes(batch)
+                        continue
+                    selected.append(batch)
+                    actors.add(actor_id)
+                    with self._condition:
+                        self._cohort_blocked_actors.add(actor_id)
+
+                # A policy update can race cohort assembly. Release these stale
+                # batches and restart against the same bounded deadline.
+                if any(not self._batch_is_current(batch) for batch in selected):
+                    with self._condition:
+                        self._cohort_blocked_actors.clear()
+                    continue
+                return tuple(self._materialize_trajectory_batch(batch) for batch in selected)
+            finally:
+                for batch in selected:
+                    self._release_queued_payload_bytes(batch)
+
 
 
 class StaleActorStateError(RuntimeError):
