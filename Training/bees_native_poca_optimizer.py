@@ -479,7 +479,12 @@ def native_poca_group_size_weights(
         if masks is None:
             masks = np.asarray(loss_masks)
         if masks.ndim > 0 and masks.shape[0] == batch_size:
-            np.multiply(weights, masks > 0.0, out=weights, casting="unsafe")
+            if masks.dtype.kind == "b":
+                np.multiply(weights, masks, out=weights)
+            else:
+                np.multiply(
+                    weights, masks > 0.0, out=weights, casting="unsafe",
+                )
     return weights
 
 

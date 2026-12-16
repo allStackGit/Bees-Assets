@@ -518,8 +518,6 @@ class NativePocaTrajectory:
 
     def to_poca_buffer(self, *, include_bootstrap_fields=True):
         """Write the native learner's POCA row contract into its buffer."""
-        import numpy as np
-
         from bees_native_poca_buffer import (
             NativePocaBuffer,
             NativePocaFieldKey as FieldKey,
@@ -595,7 +593,7 @@ class NativePocaTrajectory:
             next_observation_field.extend([
                 *(step.obs for step in self.steps[1:]), self.next_obs,
             ])
-        masks_field.fill_scalar(np.float32(1.0), self.step_count)
+        masks_field.fill_scalar(True, self.step_count)
         if has_memory:
             memory_field.extend([step.memory for step in self.steps])
         if include_bootstrap_fields:
