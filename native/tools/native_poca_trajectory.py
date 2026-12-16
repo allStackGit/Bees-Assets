@@ -10,6 +10,39 @@ _DEFAULT_ZERO_ACTIONS = {}
 _EPISODE_IDENTITY = Struct(">QQ")
 
 
+class _MappedSequence:
+    """Indexed projection over trajectory rows without a temporary column list."""
+
+    __slots__ = ("_source", "_project", "_start", "_stop", "_tail")
+
+    def __init__(self, source, project, *, start=0, stop=None, tail=()):
+        self._source = source
+        self._project = project
+        self._start = start
+        self._stop = len(source) if stop is None else stop
+        self._tail = tail
+
+    def __len__(self):
+        return self._stop - self._start + len(self._tail)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[position] for position in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError("native trajectory column index out of range")
+        source_count = self._stop - self._start
+        if index < source_count:
+            return self._project(self._source[self._start + index])
+        return self._tail[index - source_count]
+
+    def __iter__(self):
+        for index in range(self._start, self._stop):
+            yield self._project(self._source[index])
+        yield from self._tail
+
+
 class NativeEpisodeIdentityIndex:
     """Detect duplicate rollout identities with bounded resident storage."""
 
@@ -588,11 +621,11 @@ class NativePocaTrajectory:
         # Keep large immutable capture observations as row references until
         # the update buffer stages them. Batch insertion avoids repeating
         # field type and capacity checks for every decision.
-        observation_field.extend([step.obs for step in self.steps])
+        observation_field.extend(_MappedSequence(self.steps, lambda step: step.obs))
         if next_observation_field is not None:
-            next_observation_field.extend([
-                *(step.obs for step in self.steps[1:]), self.next_obs,
-            ])
+            next_observation_field.extend(_MappedSequence(
+                self.steps, lambda step: step.obs, start=1, tail=(self.next_obs,),
+            ))
         masks_field.fill_scalar(True, self.step_count)
         if has_memory:
             memory_field.extend([step.memory for step in self.steps])
