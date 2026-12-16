@@ -3063,10 +3063,6 @@ impl NativeSquadCommandDirector {
                     true
                 }
             }
-            _ => {
-                self.measurements.unsupported += 1;
-                return Ok(Activation::Unsupported(selection));
-            },
         };
 
         // Native world action above has succeeded. Only now can this
