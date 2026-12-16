@@ -258,7 +258,8 @@ def native_poca_weighted_mean(tensor, masks, sample_weights=None):
         reverse_dims = tuple(range(tensor.ndim - 1, -1, -1))
         permuted = tensor.permute(*reverse_dims)
         weighted = permuted * masks
-        denominator = (torch.ones_like(permuted) * masks).float().sum()
+        denominator = torch.broadcast_to(masks, weighted.shape)
+        denominator = denominator.to(weighted.dtype).float().sum()
     return weighted.sum() / torch.clamp(denominator, min=1.0), denominator.detach()
 
 
