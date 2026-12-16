@@ -1058,15 +1058,21 @@ class WanActorBroker:
 
     @staticmethod
     def _materialize_trajectory_batch(batch: Mapping[str, Any]) -> Mapping[str, Any]:
-        payload = pickle.loads(batch["_serialized_payload"])
+        serialized = batch.get("_serialized_payload", batch.get("serialized_payload"))
+        if serialized is None:
+            return {
+                key: value for key, value in batch.items()
+                if key != "_queued_payload_bytes"
+            }
+        payload = pickle.loads(serialized)
         if not isinstance(payload, Mapping) or not isinstance(payload.get("trajectories"), list):
             raise RuntimeError("queued WAN actor trajectory payload is malformed")
-        return {
-            "actor_id": batch["actor_id"],
-            "policy_versions": batch["policy_versions"],
-            "control_epoch": batch["control_epoch"],
-            "trajectories": payload["trajectories"],
+        materialized = {
+            key: value for key, value in batch.items()
+            if key not in ("_serialized_payload", "serialized_payload", "_queued_payload_bytes")
         }
+        materialized["trajectories"] = payload["trajectories"]
+        return materialized
 
     def wait_for_change(self, timeout_seconds: float) -> None:
         """Block in the broker's process without exposing its thread Condition."""
