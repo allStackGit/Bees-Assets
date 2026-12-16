@@ -66,8 +66,6 @@ from bees_poca_cuda import (
     _poca_shard_faction_rows,
 )
 from bees_poca_tensor_cache import (
-    _poca_inverse_group_size_weight_array,
-    _poca_inverse_group_size_weights,
     _poca_current_obs_slot_limits, _poca_build_packed_entity_plan,
     _bees_movement_activity,
     _build_poca_update_tensor_cache,
@@ -563,10 +561,8 @@ def _normalize_poca_advantages(
     batch,
     *,
     cached_advantages=None,
-    groupmate_counts=None,
-    loss_masks=None,
 ):
-    """Standardize advantages with the same 1/N team-timestep weighting as the loss."""
+    """Match ML-Agents' unweighted NumPy advantage standardization."""
 
     import numpy as np
     from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
@@ -584,46 +580,14 @@ def _normalize_poca_advantages(
     if advantages.size == 0:
         return advantages
 
-    weights = _poca_inverse_group_size_weight_array(
-        policy,
-        batch,
-        int(advantages.shape[0]),
-        groupmate_counts=groupmate_counts,
-        loss_masks=loss_masks,
-    )
-    if weights is None:
-        weights = np.ones(advantages.shape[0], dtype=np.float32)
+    from bees_native_poca_optimizer import native_poca_normalize_advantages
 
-    if isinstance(batch, NativePocaBuffer):
-        from bees_native_poca_optimizer import native_poca_normalize_advantages
-
-        normalized = native_poca_normalize_advantages(advantages, weights)
-        if cached_advantages is None:
-            batch[advantages_key].set(normalized)
-        else:
-            advantages[...] = normalized
-        return normalized
-
-    weight_sum = float(weights.sum())
-    if weight_sum <= 0.0:
-        normalized = np.zeros_like(advantages, dtype=np.float32)
-    else:
-        scratch = np.empty_like(advantages, dtype=np.float32)
-        np.multiply(weights, advantages, out=scratch)
-        mean = float(np.sum(scratch) / weight_sum)
-        np.subtract(advantages, mean, out=advantages)
-        # Preserve NumPy's left-to-right float32 products while reusing one
-        # scratch row set instead of allocating both variance intermediates.
-        np.multiply(weights, advantages, out=scratch)
-        np.multiply(scratch, advantages, out=scratch)
-        variance = float(np.sum(scratch) / weight_sum)
-        advantages /= math.sqrt(max(0.0, variance)) + 1e-10
-        normalized = advantages
+    normalized = native_poca_normalize_advantages(advantages)
 
     if cached_advantages is None:
         batch[advantages_key].set(normalized)
     else:
-        advantages[...] = normalized
+        cached_advantages[...] = normalized
     return normalized
 
 

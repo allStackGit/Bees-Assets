@@ -381,8 +381,8 @@ def native_poca_policy_loss(
     return -loss, denominator
 
 
-def native_poca_normalize_advantages(advantages, weights=None):
-    """Standardize native POCA advantages under per-timestep sample weights."""
+def native_poca_normalize_advantages(advantages):
+    """Match ML-Agents' NumPy mean and population standard deviation."""
     import math
 
     import numpy as np
@@ -390,25 +390,11 @@ def native_poca_normalize_advantages(advantages, weights=None):
     advantages = np.asarray(advantages, dtype=np.float32)
     if advantages.size == 0:
         return advantages
-    if weights is None:
-        weights = np.ones(advantages.shape[0], dtype=np.float32)
-    else:
-        weights = np.asarray(weights, dtype=np.float32)
-        if weights.shape != (advantages.shape[0],):
-            raise ValueError("native POCA advantage weights do not match rows")
-
-    weight_sum = float(weights.sum())
-    if weight_sum <= 0.0:
-        return np.zeros_like(advantages, dtype=np.float32)
-
     scratch = np.empty_like(advantages, dtype=np.float32)
-    np.multiply(weights, advantages, out=scratch)
-    mean = float(np.sum(scratch) / weight_sum)
+    mean = float(np.mean(advantages, dtype=np.float32))
     np.subtract(advantages, mean, out=advantages)
-    # Preserve NumPy's left-to-right float32 products with one reusable scratch.
-    np.multiply(weights, advantages, out=scratch)
-    np.multiply(scratch, advantages, out=scratch)
-    variance = float(np.sum(scratch) / weight_sum)
+    np.multiply(advantages, advantages, out=scratch)
+    variance = float(np.sum(scratch, dtype=np.float32)) / advantages.size
     advantages /= math.sqrt(max(0.0, variance)) + 1e-10
     return advantages
 
@@ -416,8 +402,7 @@ def native_poca_normalize_advantages(advantages, weights=None):
 def native_poca_normalize_buffer_advantages(
     buffer, *, cached_advantages=None,
 ):
-    """Match ML-Agents POCA's unweighted, sample-standardized advantages."""
-    import math
+    """Match ML-Agents POCA's unweighted, population-standardized advantages."""
     import numpy as np
 
     from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey as FieldKey
@@ -438,19 +423,7 @@ def native_poca_normalize_buffer_advantages(
         advantages = np.asarray(cached_advantages, dtype=np.float32)
     if advantages.size == 0:
         return advantages
-    count = int(advantages.shape[0])
-    mean = float(np.mean(advantages, dtype=np.float32))
-    np.subtract(advantages, mean, out=advantages)
-    if count == 1:
-        # torch.std() in ML-Agents uses the default unbiased correction and
-        # therefore returns NaN for a single sample.
-        advantages.fill(np.nan)
-    else:
-        scratch = np.empty_like(advantages)
-        np.multiply(advantages, advantages, out=scratch)
-        variance = float(np.sum(scratch, dtype=np.float32)) / (count - 1)
-        advantages /= math.sqrt(max(0.0, variance)) + 1e-10
-    normalized = advantages
+    normalized = native_poca_normalize_advantages(advantages)
     if cached_advantages is None:
         if field_view is not advantages or normalized is not field_view:
             advantage_field.set(normalized)
@@ -478,37 +451,6 @@ def native_poca_groupmate_counts(buffer, batch_size):
         )
     except TypeError:
         return None
-
-
-def native_poca_group_size_weights(
-    groupmate_counts, batch_size, loss_masks=None,
-):
-    """Compute the native learner's inverse team-size weight per row."""
-    import numpy as np
-
-    if groupmate_counts is None:
-        return None
-    counts = np.asarray(groupmate_counts, dtype=np.int32)
-    if counts.ndim != 1 or counts.shape[0] != batch_size:
-        return None
-    weights = np.empty(batch_size, dtype=np.float32)
-    np.copyto(weights, counts, casting="unsafe")
-    np.add(weights, np.float32(1.0), out=weights)
-    np.maximum(weights, np.float32(1.0), out=weights)
-    np.reciprocal(weights, out=weights)
-    if loss_masks is not None:
-        numeric_view = getattr(loss_masks, "_numeric_array_view", None)
-        masks = numeric_view() if callable(numeric_view) else None
-        if masks is None:
-            masks = np.asarray(loss_masks)
-        if masks.ndim > 0 and masks.shape[0] == batch_size:
-            if masks.dtype.kind == "b":
-                np.multiply(weights, masks, out=weights)
-            else:
-                np.multiply(
-                    weights, masks > 0.0, out=weights, casting="unsafe",
-                )
-    return weights
 
 
 def native_poca_distributed_context():

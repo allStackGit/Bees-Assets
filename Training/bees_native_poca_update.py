@@ -32,7 +32,6 @@ from bees_poca_tensor_cache import (
     _build_poca_update_tensor_cache,
     _poca_groupmate_counts,
     _structured_training_slot_limits,
-    _poca_inverse_group_size_weights,
 )
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_profiling import (
@@ -1605,14 +1604,7 @@ def masked_poca_update(self, batch, num_sequences, *, collect_stats=True):
         )
         _POLICY_DIMENSION_MASK_STATE.mask = dimension_mask
 
-        _POLICY_DIMENSION_MASK_STATE.sample_weights = (
-            None if native_buffer else _poca_inverse_group_size_weights(
-                self.policy,
-                batch,
-                action_masks,
-                groupmate_counts=groupmate_counts,
-            )
-        )
+        _POLICY_DIMENSION_MASK_STATE.sample_weights = None
         slot_limits = cached["slot_limits"]
     else:
         from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey
@@ -1637,15 +1629,7 @@ def masked_poca_update(self, batch, num_sequences, *, collect_stats=True):
             batch,
             communication_activity=communication_activity,
         )
-        _POLICY_DIMENSION_MASK_STATE.sample_weights = (
-            None if isinstance(batch, NativePocaBuffer)
-            else _poca_inverse_group_size_weights(
-                self.policy,
-                batch,
-                action_masks,
-                groupmate_counts=groupmate_counts,
-            )
-        )
+        _POLICY_DIMENSION_MASK_STATE.sample_weights = None
         slot_limits = _structured_training_slot_limits(
             self.policy,
             batch,
