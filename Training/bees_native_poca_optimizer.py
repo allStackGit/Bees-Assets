@@ -252,8 +252,11 @@ def native_poca_tensor(values, *, device, dtype=None):
         except (TypeError, ValueError):
             pass
         else:
-            if host.is_pinned():
-                return host.to(device=device, dtype=dtype, non_blocking=True)
+            return host.to(
+                device=device,
+                dtype=dtype,
+                non_blocking=host.is_pinned(),
+            )
     return torch.as_tensor(array, dtype=dtype, device=device)
 
 
