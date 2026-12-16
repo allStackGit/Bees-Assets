@@ -1485,6 +1485,9 @@ pub struct CombatWorld {
     /// Manual ChargeForward starts inside fixed_step, never in the UI
     /// between event-reset and roster/reward reconciliation.
     pending_player_barge_charges: Vec<i64>,
+    /// Retained output buffer for player charges deferred by an active
+    /// movement lock; swapped with the input queue each fixed step.
+    deferred_player_barge_charges: Vec<i64>,
     game_barge_measurements: GameBargeMeasurements,
     tracked_order_measurements: TrackedOrderMeasurements,
     /// One hit per victim for each active charge; cleared when the
@@ -1746,6 +1749,7 @@ impl CombatWorld {
             game_barge_charges: BTreeMap::new(),
             game_barge_player_config: HashMap::new(),
             pending_player_barge_charges: Vec::new(),
+            deferred_player_barge_charges: Vec::new(),
             game_barge_measurements: GameBargeMeasurements::default(),
             tracked_order_measurements: TrackedOrderMeasurements::default(),
             barge_charge_hits: HashSet::new(),

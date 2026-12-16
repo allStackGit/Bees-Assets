@@ -351,7 +351,7 @@ impl CombatWorld {
         // that interval; it must not be silently superseded by a queued
         // local ChargeForward. Keep the accepted input in the same bounded
         // one-click queue until ordinary game movement can resume.
-        let mut deferred = Vec::new();
+        self.deferred_player_barge_charges.clear();
         for index in 0..self.pending_player_barge_charges.len() {
             let ship_id = self.pending_player_barge_charges[index];
             let Some(&(power, can_override_bounds)) =
@@ -368,7 +368,7 @@ impl CombatWorld {
                 if charge.phase == 4 {
                     // The command director still owns the completion
                     // receipt. Recheck only after finalization releases it.
-                    deferred.push(ship_id);
+                    self.deferred_player_barge_charges.push(ship_id);
                 } else {
                     // A charge started after input admission. Its source
                     // WaitingForNewCharge latch owns this click now.
@@ -377,7 +377,7 @@ impl CombatWorld {
                 continue;
             }
             if body.motion.cannot_change_movement_orders {
-                deferred.push(ship_id);
+                self.deferred_player_barge_charges.push(ship_id);
                 continue;
             }
             let map_bounds = self.level_geometry.as_ref()
@@ -387,7 +387,11 @@ impl CombatWorld {
             self.begin_game_barge_charge(ship_index, None, map_bounds,
                 can_override_bounds, power, None)?;
         }
-        self.pending_player_barge_charges = deferred;
+        std::mem::swap(
+            &mut self.pending_player_barge_charges,
+            &mut self.deferred_player_barge_charges,
+        );
+        self.deferred_player_barge_charges.clear();
         Ok(())
     }
 
