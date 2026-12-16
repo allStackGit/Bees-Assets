@@ -288,8 +288,6 @@ def _run_native_poca_update_policy(self):
                 self.policy,
                 update_buffer,
                 cached_advantages=tensor_cache["advantages"].numpy(),
-                groupmate_counts=tensor_cache["groupmate_counts"],
-                loss_masks=tensor_cache["loss_masks"].numpy(),
             )
     normalization_finished = time.perf_counter()
     _poca_record_timing(
@@ -1613,15 +1611,13 @@ def masked_poca_update(self, batch, num_sequences, *, collect_stats=True):
         )
         _POLICY_DIMENSION_MASK_STATE.mask = dimension_mask
 
-        import numpy as np
-
-        weights = 1.0 / np.maximum(
-            np.asarray(groupmate_counts, dtype=np.float32) + 1.0,
-            1.0,
-        )
         _POLICY_DIMENSION_MASK_STATE.sample_weights = (
-            action_masks.new_tensor(weights)
-            * cached["loss_masks"].to(action_masks.dtype)
+            None if native_buffer else _poca_inverse_group_size_weights(
+                self.policy,
+                batch,
+                action_masks,
+                groupmate_counts=groupmate_counts,
+            )
         )
         slot_limits = cached["slot_limits"]
     else:
@@ -1648,7 +1644,8 @@ def masked_poca_update(self, batch, num_sequences, *, collect_stats=True):
             communication_activity=communication_activity,
         )
         _POLICY_DIMENSION_MASK_STATE.sample_weights = (
-            _poca_inverse_group_size_weights(
+            None if isinstance(batch, NativePocaBuffer)
+            else _poca_inverse_group_size_weights(
                 self.policy,
                 batch,
                 action_masks,

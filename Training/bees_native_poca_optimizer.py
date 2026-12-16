@@ -414,9 +414,10 @@ def native_poca_normalize_advantages(advantages, weights=None):
 
 
 def native_poca_normalize_buffer_advantages(
-    buffer, *, cached_advantages=None, groupmate_counts=None, loss_masks=None,
+    buffer, *, cached_advantages=None,
 ):
-    """Normalize native rollout advantages in their owning storage."""
+    """Match ML-Agents POCA's unweighted, sample-standardized advantages."""
+    import math
     import numpy as np
 
     from bees_native_poca_buffer import NativePocaBuffer, NativePocaFieldKey as FieldKey
@@ -438,13 +439,18 @@ def native_poca_normalize_buffer_advantages(
     if advantages.size == 0:
         return advantages
     count = int(advantages.shape[0])
-    counts = (
-        native_poca_groupmate_counts(buffer, count)
-        if groupmate_counts is None else groupmate_counts
-    )
-    masks = buffer[FieldKey.MASKS] if loss_masks is None else loss_masks
-    weights = native_poca_group_size_weights(counts, count, masks)
-    normalized = native_poca_normalize_advantages(advantages, weights)
+    mean = float(np.mean(advantages, dtype=np.float32))
+    np.subtract(advantages, mean, out=advantages)
+    if count == 1:
+        # torch.std() in ML-Agents uses the default unbiased correction and
+        # therefore returns NaN for a single sample.
+        advantages.fill(np.nan)
+    else:
+        scratch = np.empty_like(advantages)
+        np.multiply(advantages, advantages, out=scratch)
+        variance = float(np.sum(scratch, dtype=np.float32)) / (count - 1)
+        advantages /= math.sqrt(max(0.0, variance)) + 1e-10
+    normalized = advantages
     if cached_advantages is None:
         if field_view is not advantages or normalized is not field_view:
             advantage_field.set(normalized)
