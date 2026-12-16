@@ -141,6 +141,52 @@ def _normalize_update_advantages(policy, buffer, **options):
     return compat._normalize_poca_advantages(policy, buffer, **options)
 
 
+def _sync_distributed_poca_agent_normalizer(optimizer, groupmate_counts, row_count):
+    """Give every distributed critic the full-buffer POCA agent-count scale."""
+    import numpy as np
+    import torch
+
+    distributed = torch.distributed
+    if not distributed.is_available() or not distributed.is_initialized():
+        return
+    if distributed.get_world_size() <= 1:
+        return
+    critic = getattr(optimizer, "critic", None)
+    if critic is None:
+        critic = getattr(optimizer, "_critic", None)
+    body = getattr(critic, "network_body", None)
+    current = getattr(body, "_current_max_agents", None)
+    if current is None:
+        return
+    if groupmate_counts is None:
+        raise RuntimeError(
+            "distributed POCA cannot synchronize a missing group observation field"
+        )
+    counts = np.asarray(groupmate_counts, dtype=np.int32)
+    if (counts.shape != (row_count,) or np.any(counts < 0)):
+        raise RuntimeError(
+            "distributed POCA needs one valid groupmate count per experience"
+        )
+    candidate = current.new_tensor(
+        1 + (int(counts.max()) if counts.size else 0)
+    )
+    with torch.no_grad():
+        current.copy_(torch.maximum(current, candidate))
+        # The critic's running maximum is checkpoint state, not a gradient.
+        # Synchronize it before rank-local minibatch forwards can observe
+        # different agent-count scales.
+        if distributed.get_backend() == "gloo":
+            synchronized = current.detach().to(device="cpu")
+            distributed.all_reduce(
+                synchronized, op=distributed.ReduceOp.MAX,
+            )
+            current.copy_(synchronized.to(device=current.device))
+        else:
+            distributed.all_reduce(
+                current, op=distributed.ReduceOp.MAX,
+            )
+
+
 def native_poca_update_policy(self):
     """Apply an update, retiring the trainer if its state becomes uncertain."""
     if getattr(self, "_bees_failed_update", False):
@@ -271,6 +317,19 @@ def _run_native_poca_update_policy(self):
         tensor_cache = _build_poca_update_tensor_cache(
             self.optimizer,
             update_buffer,
+        )
+    if native_workers > 1:
+        groupmate_counts = (
+            tensor_cache["groupmate_counts"]
+            if tensor_cache is not None else
+            _poca_groupmate_counts(
+                self.policy,
+                update_buffer,
+                buffer_length,
+            )
+        )
+        _sync_distributed_poca_agent_normalizer(
+            self.optimizer, groupmate_counts, buffer_length,
         )
     cache_built_at = time.perf_counter()
     normalization_started = time.perf_counter()
