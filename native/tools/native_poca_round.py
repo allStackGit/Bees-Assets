@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from math import isfinite
 
 MAX_NATIVE_TRAINER_CONFIG_BYTES = 16 << 20
+MAX_NATIVE_POCA_BUFFER_SIZE = 65_536
+MAX_NATIVE_POCA_BATCH_SIZE = 4_096
+MAX_NATIVE_POCA_TIME_HORIZON = 2_048
 
 
 def read_native_trainer_document(path):
@@ -188,6 +191,11 @@ class NativePocaSettings:
             values["learning_rate"] <= 0 or values["beta"] < 0 or
             not 0 < values["epsilon"] < 1 or not 0 <= values["lambd"] <= 1):
             raise ValueError("native POCA hyperparameters are outside supported ranges")
+        if (values["batch_size"] > MAX_NATIVE_POCA_BATCH_SIZE or
+            values["buffer_size"] > MAX_NATIVE_POCA_BUFFER_SIZE):
+            raise ValueError(
+                "native POCA batch or experience buffer exceeds its memory bound"
+            )
         hyperparameters = NativePocaHyperparameters(
             batch_size=values["batch_size"],
             buffer_size=values["buffer_size"],
@@ -233,6 +241,8 @@ class NativePocaSettings:
              (not isfinite(max_steps) or not max_steps.is_integer())) or
             type(time_horizon) is not int or time_horizon <= 0):
             raise ValueError("native POCA max_steps and time_horizon must be positive integers")
+        if time_horizon > MAX_NATIVE_POCA_TIME_HORIZON:
+            raise ValueError("native POCA time horizon exceeds its memory bound")
         max_steps = int(max_steps)
         if not 0 < max_steps <= (1 << 63) - 1:
             raise ValueError("native POCA max_steps and time_horizon must be positive integers")
