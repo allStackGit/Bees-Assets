@@ -71,7 +71,6 @@ from bees_poca_tensor_cache import (
     _poca_current_obs_slot_limits, _poca_build_packed_entity_plan,
     _bees_movement_activity,
     _build_poca_update_tensor_cache,
-    _is_bees_action_spec,
     _poca_groupmate_counts,
     _structured_training_slot_limits,
 )
@@ -120,6 +119,7 @@ from bees_native_policy_contract import (
     _POLICY_DIMENSION_MASK_STATE,
     _build_bees_continuous_activity_mask,
     _build_bees_policy_dimension_mask,
+    _is_bees_action_spec,
 )
 from typing import Callable, Optional
 

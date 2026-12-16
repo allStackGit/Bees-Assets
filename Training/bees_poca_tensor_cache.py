@@ -2,7 +2,7 @@
 
 from bees_learner_stall_diagnostics import learner_stage
 from bees_native_policy_contract import (
-    BEES_OBSERVATION_SIZE, BEES_CONTINUOUS_ACTIONS, BEES_DISCRETE_BRANCHES,
+    BEES_OBSERVATION_SIZE, _is_bees_action_spec,
 )
 from bees_poca_group_cache import _PocaRaggedGroupObs, _build_poca_group_obs_cache
 from bees_poca_runtime_state import (
@@ -14,12 +14,6 @@ BEES_SELF_SHIP_TYPE_INDEX = 1
 BEES_SELF_IS_MOBILE_INDEX = 16
 BEES_CAPABILITY_SPECIAL_PHASE_INDEX = 29
 BEES_BARGE_SHIP_TYPE_SCALAR = -1.0 / 23.0
-
-
-def _is_bees_action_spec(action_spec) -> bool:
-    if action_spec is None or action_spec.continuous_size != BEES_CONTINUOUS_ACTIONS:
-        return False
-    return tuple(int(size) for size in action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES
 
 
 def _bees_movement_activity(policy, batch, observations=None):
