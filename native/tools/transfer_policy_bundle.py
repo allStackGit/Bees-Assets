@@ -197,10 +197,16 @@ def export_bundle_archive(receipt_path, job, orders, archive_path):
             with tarfile.open(fileobj=archive_writer, mode="w|", format=tarfile.PAX_FORMAT) as archive:
                 archive.addfile(archive_info("rollout-bundle.json", len(raw)), io.BytesIO(raw))
                 for name, expected in sorted(files.items()):
-                    source = bundle_root.joinpath(*PurePosixPath(name).parts)
+                    source = bundle_root
+                    for part in PurePosixPath(name).parts:
+                        source = source / part
+                        if source.is_symlink():
+                            raise ValueError(
+                                f"collector artifact uses a symlink: {name}"
+                            )
                     # Never follow a collector artifact through a symlink or
                     # outside the approved bundle root, on any platform.
-                    if (source.is_symlink() or not source.is_file() or
+                    if (not source.is_file() or
                             not source.resolve(strict=True).is_relative_to(bundle_root)):
                         raise ValueError(f"collector artifact escaped its bundle: {name}")
                     with stable_bundle_file(source) as (stream, metadata):
