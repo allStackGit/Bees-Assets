@@ -7209,8 +7209,9 @@ impl CombatWorld {
             else { self.reserve_entity_ids(id_count)? };
         let mut next_fragment_id = first_fragment_id;
 
-        let pending = std::mem::take(&mut self.pending_asteroid_breakups);
-        for parent in pending {
+        let pending_count = self.pending_asteroid_breakups.len();
+        for parent_index in 0..pending_count {
+            let parent = self.pending_asteroid_breakups[parent_index];
             let breakup = AsteroidBreakup::for_size_class(parent.size_class);
             for _ in 0..breakup.collision_asteroid_shards {
                 let profile = if let Some(old) = self.pooled_shard_prototypes.pop() {
@@ -7290,6 +7291,7 @@ impl CombatWorld {
                 });
             }
         }
+        self.pending_asteroid_breakups.drain(..pending_count).for_each(drop);
         Ok(())
     }
 
