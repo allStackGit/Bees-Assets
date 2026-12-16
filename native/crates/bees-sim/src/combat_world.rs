@@ -73,6 +73,10 @@ use crate::simulation::{GameRules, RandomStream, World};
 use crate::telemetry::StepCounts;
 use crate::vision::{HiveMindObserver, VisionError, VisionSweepCounts, VisionFirstSighting};
 
+/// A projectile can retain trigger entries across fixed steps, but malformed
+/// or pathological worlds must not let that backlog grow without bound.
+const MAX_PENDING_CONTACTS: usize = 1_048_576;
+
 // Child module owns the complete live collider-vision refresh and keeps
 // the 140K+ combat gameplay implementation focused on authoritative state.
 mod vision;
@@ -169,6 +173,7 @@ pub enum CombatWorldError {
     InvalidQueenConfiguration,
     InvalidLiveProjectileSpawn,
     InvalidRecoveryCheckpoint,
+    ContactQueueBackpressure,
     InvalidProjectilePower,
     InvalidProjectileType(u8),
     /// Never fabricate simplified behavior for unported weapons.
@@ -2920,9 +2925,13 @@ impl CombatWorld {
             movement.pending_contacts.iter().chain(&movement.processing_contacts).any(|pair|
                 pair.ship_id <= 0 || pair.projectile_id <= 0
             ) ||
+            movement.pending_contacts.len() > MAX_PENDING_CONTACTS ||
+            movement.processing_contacts.len() > MAX_PENDING_CONTACTS ||
             movement.pending_obstacle_contacts.iter().chain(
                 &movement.processing_obstacle_contacts,
-            ).any(|pair| pair.projectile_id <= 0 || pair.obstacle_id <= 0)
+            ).any(|pair| pair.projectile_id <= 0 || pair.obstacle_id <= 0) ||
+            movement.pending_obstacle_contacts.len() > MAX_PENDING_CONTACTS ||
+            movement.processing_obstacle_contacts.len() > MAX_PENDING_CONTACTS
         {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
@@ -7448,12 +7457,17 @@ impl CombatWorld {
         // Swap buffers instead of allocating a queue for every frame.
         std::mem::swap(&mut self.processing_contacts, &mut self.pending_contacts);
         self.pending_contacts.clear();
+        self.pending_contacts.try_reserve(self.processing_contacts.len())
+            .map_err(|_| CombatWorldError::ContactQueueBackpressure)?;
         self.processed_this_tick.clear();
         std::mem::swap(
             &mut self.processing_obstacle_contacts,
             &mut self.pending_obstacle_contacts,
         );
         self.pending_obstacle_contacts.clear();
+        self.pending_obstacle_contacts.try_reserve(
+            self.processing_obstacle_contacts.len(),
+        ).map_err(|_| CombatWorldError::ContactQueueBackpressure)?;
         self.processed_obstacles_this_tick.clear();
 
         // Unity's Projectile.FixedUpdate drains one projectile's ship queue,
@@ -7673,6 +7687,13 @@ impl CombatWorld {
         self.update_striker_bombs(dt)?;
         self.update_explosion_timelines(dt)?;
         let new_contacts = self.physics.step(dt, collision_matrix)?;
+        if self.pending_contacts.len().checked_add(new_contacts.len())
+            .is_none_or(|count| count > MAX_PENDING_CONTACTS) ||
+            self.pending_obstacle_contacts.len() > MAX_PENDING_CONTACTS {
+            return Err(CombatWorldError::ContactQueueBackpressure);
+        }
+        self.pending_contacts.try_reserve(new_contacts.len())
+            .map_err(|_| CombatWorldError::ContactQueueBackpressure)?;
         self.pending_contacts.extend_from_slice(new_contacts);
         let integrated_id_limit = self.next_entity_id;
         let map_object_impacts = self.dispatch_projectile_obstacle_entries(dt)?;
