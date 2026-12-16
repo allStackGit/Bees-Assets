@@ -459,6 +459,7 @@ impl CombatWorld {
         let random_width = source_clamp(10.0, -half_width, half_width);
         let random_height = source_clamp(10.0, -half_height, half_height);
         let origin = self.physics.ships()[striker_index].motion.position;
+        let mut last_sampled_point = center;
         for _ in 0..21 {
             let mut offset = Vec2::ZERO;
             for _ in 0..35 {
@@ -476,6 +477,7 @@ impl CombatWorld {
                 if offset != Vec2::ZERO && in_bounds { break; }
             }
             let point = origin + offset;
+            last_sampled_point = point;
             if body.primary_contains_point(point) { return point; }
         }
         for x in (-half_width as i32)..(half_width as i32) {
@@ -484,7 +486,10 @@ impl CombatWorld {
                 if body.primary_contains_point(point) { return point; }
             }
         }
-        body.primary_closest_point_readonly(origin)
+        // Ship.GetRandomPointOnShip returns its final RandomCoordinate
+        // sample when neither the 21 samples nor integer-grid fallback
+        // finds a point inside the hull.
+        last_sampled_point
     }
 
     /// Striker.TryToDropBombs is a contact-triggered ship special. Find an
