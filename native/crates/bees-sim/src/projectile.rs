@@ -1,10 +1,10 @@
-//! Ported projectile motion, range expiry, and delayed-impact attribution.
+//! Projectile motion, range expiry, and delayed-impact attribution shared by
+//! the native game and training simulation.
 //!
 //! These are the source rules from Projectile.SetMovement,
 //! Projectile.FixedUpdate, Projectile.Setup and
-//! Projectile.InheritCommandAttributionFrom. The future shared physics world
-//! will resolve contacts before calling `has_exceeded_range`; this module
-//! intentionally does not invent a substitute for Unity's collision solver.
+//! Projectile.InheritCommandAttributionFrom. `CombatWorld` resolves physical
+//! contacts before checking range expiry, preserving Unity's callback order.
 
 use crate::geometry::{projectile_velocity, Vec2};
 
@@ -61,9 +61,8 @@ impl ProjectileMotion {
     }
 
     /// Match the existing `DistanceToPoint(StartingPosition) > Range` check.
-    /// Equality with the range is still alive. The physics solver owns
-    /// position updates; the projectile's collision callbacks must be handled
-    /// before this check, as they currently are in Unity.
+    /// Equality with the range is still alive. CombatWorld owns position
+    /// updates and resolves collision callbacks before this check, as Unity does.
     #[inline]
     pub fn has_exceeded_range(&self) -> bool {
         (self.position - self.starting_position)
