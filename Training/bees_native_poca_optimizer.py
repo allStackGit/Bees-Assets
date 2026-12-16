@@ -103,12 +103,27 @@ class NativePocaActionLogProbs:
     def flatten(self):
         import torch
 
-        values = []
         if self.continuous_tensor is not None:
-            values.append(self.continuous_tensor)
-        if self.discrete_list is not None:
-            values.append(torch.stack(self.discrete_list, dim=-1))
-        return torch.cat(values, dim=1)
+            reference = self.continuous_tensor
+            continuous_size = reference.shape[-1]
+            output_shape = reference.shape[:-1]
+        elif self.discrete_list:
+            reference = self.discrete_list[0]
+            continuous_size = 0
+            output_shape = reference.shape
+        else:
+            # Keep the same error behavior as torch.cat on an empty field list.
+            return torch.cat([], dim=1)
+
+        discrete_size = len(self.discrete_list) if self.discrete_list is not None else 0
+        flat = reference.new_empty(
+            (*output_shape, continuous_size + discrete_size)
+        )
+        if self.continuous_tensor is not None:
+            flat[..., :continuous_size].copy_(self.continuous_tensor)
+        for branch_index, branch in enumerate(self.discrete_list or ()):
+            flat[..., continuous_size + branch_index].copy_(branch)
+        return flat
 
 
 def native_poca_action_from_buffer(buffer, *, device=None):
