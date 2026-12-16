@@ -55,6 +55,10 @@ MAX_COMPRESSED_PAYLOAD_BYTES = 512 * 1024 * 1024
 # Bound compressed request bodies independently of the learner trajectory queue.
 MAX_BUFFERED_UPLOAD_BODY_BYTES = 1024 * 1024 * 1024
 MAX_DECOMPRESSED_PAYLOAD_BYTES = 1024 * 1024 * 1024
+# A count-bounded queue alone permits max_queued_batches full-size uploads to
+# accumulate. Bound retained trajectory payloads independently at one maximum
+# decoded batch, while preserving the existing per-request size contract.
+MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES = MAX_DECOMPRESSED_PAYLOAD_BYTES
 MIN_AUTH_TOKEN_CHARS = 32
 
 
@@ -371,6 +375,7 @@ class WanActorBroker:
             "config": None,
         }
         self._trajectory_batches: queue.Queue = queue.Queue(maxsize=options.max_queued_batches)
+        self._queued_trajectory_payload_bytes = 0
         # Only decoding holds these permits; WAN body transfer must not.
         # Keep CPU-intensive decompression bounded independently of buffered bytes.
         self._upload_decode_slots = threading.BoundedSemaphore(
@@ -407,6 +412,8 @@ class WanActorBroker:
                 "upload_decoder_waits_total": self._upload_decoder_waits_total,
                 "upload_buffered_body_bytes": self._upload_buffered_body_bytes,
                 "upload_buffered_body_limit_bytes": MAX_BUFFERED_UPLOAD_BODY_BYTES,
+                "queued_trajectory_payload_bytes": self._queued_trajectory_payload_bytes,
+                "queued_trajectory_payload_limit_bytes": MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES,
             }
 
     def reserve_upload_body(self, length: int) -> bool:
@@ -764,6 +771,7 @@ class WanActorBroker:
     def close(self) -> None:
         with self._condition:
             self._closed = True
+            self._discard_queued_batches_locked()
             self._condition.notify_all()
         if self._server is not None:
             self._server.shutdown()
@@ -862,9 +870,24 @@ class WanActorBroker:
         self._cohort_blocked_actors.clear()
         while True:
             try:
-                self._trajectory_batches.get_nowait()
+                batch = self._trajectory_batches.get_nowait()
             except queue.Empty:
+                if self._queued_trajectory_payload_bytes < 0:
+                    raise RuntimeError("WAN actor trajectory queue byte accounting underflow")
+                self._condition.notify_all()
                 return
+            self._queued_trajectory_payload_bytes -= int(
+                batch.get("_queued_payload_bytes", 0)
+            )
+
+    def _release_queued_payload_bytes(self, batch: Mapping[str, Any]) -> None:
+        with self._condition:
+            self._queued_trajectory_payload_bytes -= int(
+                batch.get("_queued_payload_bytes", 0)
+            )
+            if self._queued_trajectory_payload_bytes < 0:
+                raise RuntimeError("WAN actor trajectory queue byte accounting underflow")
+            self._condition.notify_all()
 
     def initialize_control(self, config: Any) -> int:
         with self._condition:
@@ -981,17 +1004,45 @@ class WanActorBroker:
             if not isinstance(steps, list) or not steps:
                 raise ValueError("trajectory must contain at least one experience step")
 
+        retained_bytes = len(serialized_payload) if isinstance(
+            serialized_payload, (bytes, bytearray)
+        ) else len(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+        if retained_bytes <= 0 or retained_bytes > MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES:
+            raise queue.Full
         item = {
             "actor_id": actor_id,
             "policy_versions": dict(payload["policy_versions"]),
             "control_epoch": int(payload["control_epoch"]),
             "trajectories": trajectories,
+            "_queued_payload_bytes": retained_bytes,
         }
+        queue_started = time.perf_counter() if timings is not None else 0.0
+        deadline = time.monotonic() + 10.0
         with self._condition:
             if actor_id in self._cohort_blocked_actors:
                 raise queue.Full
-        queue_started = time.perf_counter() if timings is not None else 0.0
-        self._trajectory_batches.put(item, timeout=10.0)
+            while True:
+                if self._closed:
+                    raise RuntimeError("WAN actor broker closed")
+                if actor_id in self._cohort_blocked_actors:
+                    raise queue.Full
+                within_byte_budget = (
+                    self._queued_trajectory_payload_bytes + retained_bytes
+                    <= MAX_QUEUED_TRAJECTORY_PAYLOAD_BYTES
+                )
+                if within_byte_budget and not self._trajectory_batches.full():
+                    try:
+                        self._trajectory_batches.put_nowait(item)
+                    except queue.Full:
+                        pass
+                    else:
+                        self._queued_trajectory_payload_bytes += retained_bytes
+                        self._condition.notify_all()
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise queue.Full
+                self._condition.wait(timeout=remaining)
         if timings is not None:
             timings["queue"] = time.perf_counter() - queue_started
         return len(trajectories)
@@ -1027,6 +1078,7 @@ class WanActorBroker:
         try:
             while True:
                 batch = self._trajectory_batches.get(timeout=timeout_seconds)
+                self._release_queued_payload_bytes(batch)
                 if self._batch_is_current(batch):
                     return batch
         except queue.Empty as exc:
@@ -1061,6 +1113,7 @@ class WanActorBroker:
                 )
             try:
                 batch = self._trajectory_batches.get(timeout=remaining)
+                self._release_queued_payload_bytes(batch)
             except queue.Empty as exc:
                 with self._condition:
                     self._cohort_blocked_actors.clear()
