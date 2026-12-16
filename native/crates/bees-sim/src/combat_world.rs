@@ -1315,6 +1315,8 @@ pub struct CombatWorld {
     range_visible_map_objects: HashSet<i64>,
     range_visible_map_objects_by_side: HashMap<i32, HashSet<i64>>,
     extraction: Option<extraction::ExtractionState>,
+    /// Reused exact-hit slots for an active extraction trigger.
+    extraction_hit_indices: Vec<usize>,
     /// Same Level-owned learned visibility in gameplay, evaluation and
     /// training. Replaced with the world on episode reset.
     discovery: LevelDiscovery,
@@ -1673,6 +1675,7 @@ impl CombatWorld {
             range_visible_map_objects: HashSet::new(),
             range_visible_map_objects_by_side: HashMap::new(),
             extraction: None,
+            extraction_hit_indices: Vec::new(),
             discovery: LevelDiscovery::new(),
             vision_observer_ids: HashSet::new(),
             vision_ship_candidates: Vec::new(),

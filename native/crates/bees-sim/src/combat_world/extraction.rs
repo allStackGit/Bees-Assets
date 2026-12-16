@@ -240,6 +240,7 @@ impl CombatWorld {
     }
 
     pub fn step_extraction(&mut self, collisions: &CollisionMatrix) -> Result<u64, CombatWorldError> {
+        self.extraction_hit_indices.clear();
         let Some(state) = self.extraction.as_ref() else { return Ok(0) };
         let zone = state.zone;
         if !state.active && zone.requires_player_activation {
@@ -301,8 +302,10 @@ impl CombatWorld {
             hull_tests += u64::from(eligible);
             eligible
         });
-        let hits: Vec<_> = self.physics.ship_slots_overlapping_box(zone.bounds(), candidates)?.collect();
-        for index in hits {
+        let hits = self.physics.ship_slots_overlapping_box(zone.bounds(), candidates)?;
+        self.extraction_hit_indices.extend(hits);
+        for hit_index in 0..self.extraction_hit_indices.len() {
+            let index = self.extraction_hit_indices[hit_index];
             let ship_id = self.ships[index].entity_id;
             if self.extraction.as_ref().is_some_and(|state|
                 state.escort_ship_id == Some(ship_id)
