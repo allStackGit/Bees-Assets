@@ -16624,6 +16624,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if not all(groups) or len({id(p) for p in params}) != len(params):
             return None
 
+        # Compare the two actor objectives at identical weights and rows.
+        # Keep the original combined-gradient probe for continuity.
+        parameter_names = {id(p): name.split(".") for name, p in self.policy.actor.named_parameters()}
+        objective_groups = {"actor": list(range(len(groups[0])))}
+        heads = {"movement": "movement", "weapon_aim": "aiming",
+                 "weapon_fire": "firing", "special": "special",
+                 "communication": "communication"}
+        for i, p in enumerate(groups[0]):
+            parts = parameter_names[id(p)]
+            role = next((label for field, label in heads.items() if field in parts), "shared")
+            objective_groups.setdefault(role, []).append(i)
+            if role == "aiming" and "concentration_logits" in parts:
+                objective_groups.setdefault("aim_concentration", []).append(i)
+        objective_sums = {}
+
         # Preserve optimizer state, gradient buffers and critic normalization.
         # Probe time counts toward total update time, not minibatch timings.
         states = (_POCA_UPDATE_CACHE_STATE, _POCA_TIMING_STATE,
@@ -16645,9 +16660,28 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     dtype=np.int64,
                 )
                 _POCA_UPDATE_CACHE_STATE.minibatch = None
-                grads = _masked_poca_update_impl(optimizer, update_buffer, probe_rows)
+                grads, reward_grads, entropy_grads = _masked_poca_update_impl(
+                    optimizer, update_buffer, probe_rows)
                 offset = 0
                 with torch.no_grad():
+                    for name, indices in objective_groups.items():
+                        def flatten(selected):
+                            return torch.cat([
+                                (torch.zeros_like(groups[0][i]) if selected[i] is None
+                                 else selected[i].detach()).reshape(-1).float()
+                                for i in indices
+                            ])
+                        reward = flatten(reward_grads)
+                        entropy = flatten(entropy_grads)
+                        products = torch.stack((reward.dot(reward), entropy.dot(entropy),
+                                                reward.dot(entropy)))
+                        if name not in objective_sums:
+                            objective_sums[name] = (reward, entropy, products)
+                        else:
+                            rsum, esum, psum = objective_sums[name]
+                            rsum.add_(reward)
+                            esum.add_(entropy)
+                            psum.add_(products)
                     for role, group in enumerate(groups):
                         vector = torch.cat([
                             (torch.zeros_like(p) if g is None else g.detach()).reshape(-1).float()
@@ -16661,10 +16695,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             delta = vector - means[role]
                             means[role].add_(delta, alpha=1.0 / draw)
                             m2[role].add_(delta.dot(vector - means[role]))
-                del grads
+                del grads, reward_grads, entropy_grads
 
             metrics = {
                 "gradient_noise_sample_update": update_index,
+                "gradient_objective_step": int(self.get_step),
                 "gradient_noise_probe_rows": probe_rows,
                 "gradient_noise_probe_draws": draws,
                 "gradient_noise_minibatch_rows": batch_size,
@@ -16685,6 +16720,32 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 if resolved:
                     metrics[name + "_gradient_noise_scale"] = scale
                     metrics[name + "_gradient_noise_to_signal"] = scale / batch_size
+            # Independent-draw cross products remove the same-draw sampling
+            # variance from the signal estimates. Estimates may be unresolved
+            # or nonpositive; never report a made-up ratio in that case.
+            for name, (rsum, esum, psum) in objective_sums.items():
+                products = torch.stack((rsum.dot(rsum), esum.dot(esum), rsum.dot(esum)))
+                mean_products = products / (draws * draws)
+                signal_products = (products - psum) / (draws * (draws - 1))
+                mr, me, md, sr, se, sd = torch.cat((mean_products, signal_products)).cpu().tolist()
+                if not all(math.isfinite(x) for x in (mr, me, md, sr, se, sd)):
+                    continue
+                prefix = name + "_objective_"
+                metrics[prefix + "reward_mean_norm"] = math.sqrt(max(0.0, mr))
+                metrics[prefix + "entropy_mean_norm"] = math.sqrt(max(0.0, me))
+                if mr > 0.0:
+                    metrics[prefix + "entropy_to_reward_mean_norm"] = math.sqrt(max(0.0, me) / mr)
+                metrics[prefix + "reward_signal_squared"] = sr
+                metrics[prefix + "entropy_signal_squared"] = se
+                metrics[prefix + "signal_dot"] = sd
+                metrics[prefix + "signal_resolved"] = int(sr > 0.0 and se > 0.0)
+                if sr > 0.0 and se > 0.0:
+                    metrics[prefix + "entropy_to_reward_signal"] = math.sqrt(se / sr)
+                    cosine = sd / math.sqrt(sr * se)
+                    # Finite-sample estimates can violate the cosine bound.
+                    if abs(cosine) <= 1.0:
+                        metrics[prefix + "signal_cosine"] = cosine
+                    metrics[prefix + "reward_direction_multiplier"] = 1.0 + sd / sr
             return metrics
         except torch.cuda.OutOfMemoryError:
             print("[Bees gradient noise] Probe exceeded device memory; sample omitted.", flush=True)
@@ -18580,7 +18641,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         sample['clip_fraction'] = float(outside.float().mean().cpu())
                         sample['effective_clip_fraction'] = float(effective.float().mean().cpu())
                 return torch.autograd.grad(policy_loss, gradient_noise_probe, allow_unused=True), sample
-            return torch.autograd.grad(loss, gradient_noise_probe, allow_unused=True)
+            # The noise probe owns disjoint actor/critic parameters and has
+            # disabled graph replay and dual-device execution. Differentiate
+            # the exact signed, weighted entropy term separately, using the
+            # same forward pass and normalized advantages as the reward loss.
+            actor_params = tuple(p for p in self.policy.actor.parameters() if p.requires_grad)
+            reward_grads = torch.autograd.grad(
+                policy_loss, actor_params, retain_graph=True, allow_unused=True)
+            entropy_grads = torch.autograd.grad(
+                -_entropy_loss_scale(decay_bet) * entropy_mean, actor_params,
+                retain_graph=True, allow_unused=True)
+            combined_grads = torch.autograd.grad(loss, gradient_noise_probe, allow_unused=True)
+            return combined_grads, reward_grads, entropy_grads
 
         graph_eligible = bool(
             actor_update
