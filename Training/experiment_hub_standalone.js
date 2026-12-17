@@ -11,7 +11,7 @@ const path=require('node:path');
 const {spawn,spawnSync}=require('node:child_process');
 const {ExperimentHub}=require('./experiment_hub_core');
 const {JobExporter}=require('./experiment_hub_job_export');
-const {curriculumOpponentControl,observationCheckpoints}=require('./experiment_hub_curriculum_opponents');
+const {curriculumOpponentControl,observationCheckpoints,savedEvaluationCheckpoints}=require('./experiment_hub_curriculum_opponents');
 const localServices=require('./experiment_hub_local_services');
 const {BeesBridge}=require('./experiment_hub_bees_bridge');
 const {route:hubRoute}=require('./experiment_hub_admin');
@@ -648,6 +648,9 @@ function createAdminServer(hub,{frontend,dataRoot,releases=null,runtime=null,
             if(req.method==='POST'&&route==='/api/hub/local-services/remote-evaluator/reconcile') {
                 return json(res,200,hub.reconcileEvaluatorAction(await readJson(req)));
             }
+            if(route==='/api/hub/bees/saved-opponents'&&['GET','POST'].includes(req.method))
+                return json(res,200,savedEvaluationCheckpoints(hub,dataRoot,req.method==='POST'
+                    ?await readJson(req):{job_id:url.searchParams.get('job_id')},req.method==='POST'));
             if(route==='/api/hub/curriculum-opponents'&&['GET','POST'].includes(req.method))
                 return json(res,200,curriculumOpponentControl(hub,dataRoot,req.method==='POST'
                     ?await readJson(req):{job_id:url.searchParams.get('job_id')},req.method==='POST'));

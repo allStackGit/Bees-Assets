@@ -8841,6 +8841,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const data=await response.json();
         if(!response.ok)throw Error(data.error||'Checkpoint history unavailable');
         const receipts=new Map((data.evaluations||[]).map(row=>[row.job_id,row.points]));
+        const savedResponse=await fetch('/api/hub/bees/saved-opponents',{cache:'no-store',
+            signal:AbortSignal.timeout(60000)});
+        const savedData=await savedResponse.json();
+        if(!savedResponse.ok)throw Error(savedData.error||'Saved opponent inventory unavailable');
+        const savedByJob=new Map();
+        for(const row of savedData.checkpoints||[]) {
+            if(!savedByJob.has(row.job_id))savedByJob.set(row.job_id,[]);
+            savedByJob.get(row.job_id).push(row);
+        }
         for(const job of eligible) {
             const baseline=job.bees_baseline_checkpoint;
             if(baseline)add(job,baseline.checkpoint_sha256,baseline.steps_completed);
@@ -8848,6 +8857,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 add(job,job.checkpoint_model_sha256,job.final_progress?.steps_completed);
             for(const receipt of receipts.get(job.id)||[])
                 if(receipt.dispatch_id===job.dispatch_id)add(job,receipt.checkpoint_sha256,receipt.steps_completed);
+            for(const row of savedByJob.get(job.id)||[])add(job,row.model_sha256,row.step);
         }
         return choices;
     }
@@ -9000,7 +9010,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 reuse.disabled=automatic;
                 inventoryMessage.hidden=automatic;
                 note.textContent=automatic
-                    ?'Evaluate against the preceding curriculum stages’ frozen checkpoints, using the current stage environment. The opponent pool grows at curriculum transitions up to the selected limit. No manual opponents are required.'
+                    ?'Evaluate against the preceding curriculum stages’ frozen checkpoints and explicitly saved evaluation opponents, using the current stage environment. The pool grows up to the selected limit. No manual opponents are required.'
                     :'Choose the Design to attach this evaluation to and the saved environment to benchmark. Freeze one or more checkpoint models by their exact SHA-256. Each opponent is evaluated against both candidate factions, with equal match counts per faction. Frozen opponents currently need to be on the same learner machine.';
             };
             mode.addEventListener('change',updateMode);
@@ -10062,6 +10072,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if(curriculumSummary)learningCell.append(recordHeading(curriculumSummary));
             const energyDetail=energyUsageDetail(j);
             if(energyDetail)learningCell.append(energyDetail);
+            if(j.project_id==='bees_native'&&j.assigned_machine_id&&!j.evaluation_history_only)
+                learningCell.append(button('Save evaluation opponent',()=>openSavedEvaluationCheckpointDialog(j)));
             if(j.project_id==='bees_native'&&(j.frozen_parameters?.curriculum_training_opponents||j.frozen_parameters?.curriculum_evaluation_opponents))
                 learningCell.append(button('Manage curriculum opponents',()=>openCurriculumOpponentDialog(j)));
             const fullLearning=learningSummary(j)+evaluation+availability+regressionText;
@@ -13018,6 +13030,57 @@ document.addEventListener('DOMContentLoaded', () => {
         dialog.addEventListener('close',()=>dialog.remove(),{once:true});
         document.body.append(dialog);dialog.showModal();
     }
+
+    function openSavedEvaluationCheckpointDialog(job) {
+        const dialog=document.createElement('dialog');
+        const heading=document.createElement('h3');
+        heading.textContent='Save evaluation opponent — '+hubJobLabel(job);
+        const note=document.createElement('p');
+        const choices=document.createElement('select'),message=document.createElement('p');
+        const retained=document.createElement('p');
+        message.setAttribute('role','status');
+        const save=button('Save selected checkpoint',async()=>{
+            if(!choices.value)return;
+            save.disabled=true;refresh.disabled=true;
+            try {
+                const row=JSON.parse(choices.value);
+                const result=await action('hub/bees/saved-opponents',{job_id:job.id,
+                    step:row.step,model_sha256:row.model_sha256});
+                render(result);
+                message.textContent='Saved checkpoint '+result.saved.step.toLocaleString()+
+                    ' ('+result.saved.model_sha256.slice(0,12)+').';
+            }catch(error){message.textContent=String(error.message||error);}
+            finally{refresh.disabled=false;save.disabled=!choices.value;}
+        });
+        const refresh=button('Refresh',load);
+        function render(data) {
+            const known=new Set(data.checkpoints.map(row=>row.model_sha256));
+            choices.replaceChildren(...data.candidates.filter(row=>!known.has(row.model_sha256)).map(row=>
+                new Option('Checkpoint '+row.step.toLocaleString()+' · '+row.model_sha256.slice(0,12),JSON.stringify(row))));
+            retained.textContent='Saved: '+(data.checkpoints.map(row=>row.step.toLocaleString()).join(', ')||'none');
+            note.textContent='Retain an already exported training checkpoint without interrupting training. '+
+                'Saved models are available for manual evaluation selection. '+(data.automatic_enabled
+                    ?data.automatic_supported
+                        ?'They also enter this run’s automatic evaluation pool at the next evaluation queue boundary.'
+                        :'This run has an older frozen runtime. Its automatic evaluation pool will use saved models after a compatible continuation with the updated runtime.'
+                    :'This run does not use automatic evaluation opponents.');
+            save.disabled=!choices.value;
+            if(!data.candidates.length)message.textContent='No verified ordinary training checkpoints are available yet.';
+        }
+        async function load() {
+            save.disabled=true;refresh.disabled=true;
+            try {
+                const response=await fetch('/api/hub/bees/saved-opponents?job_id='+encodeURIComponent(job.id),{cache:'no-store'});
+                const data=await response.json();
+                if(!response.ok)throw Error(data.error||'Checkpoint inventory unavailable');
+                message.textContent='';render(data);
+            }catch(error){message.textContent=String(error.message||error);}
+            finally{refresh.disabled=false;}
+        }
+        dialog.append(heading,note,choices,retained,refresh,save,button('Close',()=>dialog.close()),message);
+        dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+        document.body.append(dialog);dialog.showModal();void load();
+    }
     function openCurriculumOpponentDialog(job) {
         const dialog=document.createElement('dialog');
         dialog.style.width='min(900px, 90vw)';
@@ -13069,11 +13132,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 table.append(header);
                 const rows=[];
-                const unique=[...new Map(data.entries.map(row=>[row.model_sha256,row])).values()]
-                    .sort((a,b)=>b.completed_stage-a.completed_stage);
+                const unique=[...new Map(data.entries.filter(row=>name==='evaluation'||row.completed_stage!==null)
+                    .map(row=>[row.model_sha256,row])).values()]
+                    .sort((a,b)=>b.step-a.step||(b.completed_stage??-1)-(a.completed_stage??-1));
                 for(const row of unique) {
                     const tr=document.createElement('tr'),sha=row.model_sha256;
-                    for(const value of [row.completed_stage?'After stage '+row.completed_stage:'Initial policy',
+                    for(const value of [row.completed_stage===null?'Saved checkpoint':
+                        row.completed_stage?'After stage '+row.completed_stage:'Initial policy',
                         row.step.toLocaleString(),sha.slice(0,12),pool.excluded.includes(sha)?'Excluded':
                         data.retained[name].includes(sha)?'Retained':'Archived']) {
                         const td=document.createElement('td');td.textContent=value;tr.append(td);

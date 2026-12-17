@@ -27,6 +27,7 @@ const {MAX_NATIVE_REMOTE_ENVS}=require('./experiment_hub_bees_wan_identity');
 const {gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
 const {ObservationArchive}=require('./experiment_hub_observations');
 const {ThroughputHistory}=require('./experiment_hub_throughput');
+const {hasSavedEvaluationOpponent}=require('./experiment_hub_curriculum_opponents');
 // A split Bees lease has exactly one optimizer device and one isolated
 // collector inference device. It is not data-parallel PPO.
 function beesSplitGpu(job,machine=null) {
@@ -7678,7 +7679,8 @@ class ExperimentHub {
                 const evaluated=this.evaluationHistory.load(job.id,job.project_id).records.some(
                     row=>row.dispatch_id===job.dispatch_id&&row.checkpoint_sha256===opponent.model_sha256);
                 const baseline=job.bees_baseline_checkpoint?.checkpoint_sha256===opponent.model_sha256;
-                if(!final&&!evaluated&&!baseline)
+                if(!final&&!evaluated&&!baseline&&
+                    !hasSavedEvaluationOpponent(path.dirname(this.file),job,opponent.model_sha256))
                     throw Error('Frozen Bees opponent has no verified checkpoint or evaluation receipt.');
             }
         }

@@ -703,7 +703,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 throw Error('Frozen opponent belongs to an incompatible Bees observation/action policy ABI.');
             const completed=path.join(sourceRoot,'checkpoint-evaluations','completed',opponent.model_sha256,'model.onnx');
             const baseline=path.join(sourceRoot,'checkpoint-evaluations','baseline','model.onnx');
-            let source=[completed,baseline].find(file=>fs.existsSync(file)&&
+            const saved=path.join(sourceRoot,'saved-evaluation-opponents',opponent.model_sha256,'model.onnx');
+            let source=[completed,baseline,saved].find(file=>fs.existsSync(file)&&
                 fs.realpathSync(file)===file&&fs.statSync(file).isFile()&&fileHash(file)===opponent.model_sha256);
             let step;
             if(!source) {
@@ -823,15 +824,18 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         const seen=new Set();
         for(const o of data.opponents) {
             if(!o||Object.keys(o).sort().join(',')!=='completed_stage,model_sha256,step'||
-                !Number.isSafeInteger(o.completed_stage)||o.completed_stage<0||o.completed_stage>=data.stage||
+                (o.completed_stage!==null&&(!Number.isSafeInteger(o.completed_stage)||
+                    o.completed_stage<0||o.completed_stage>=data.stage))||
                 !Number.isSafeInteger(o.step)||o.step<0||o.step>chosen.step||
                 !SHA.test(String(o.model_sha256||''))||seen.has(o.model_sha256))
                 throw Error('Invalid curriculum evaluation opponent.');
             seen.add(o.model_sha256);
-            const dir=path.join(root,'curriculum-opponents','stage-'+String(o.completed_stage).padStart(3,'0'));
-            const stored=read(path.join(dir,'identity.json'),4096);
+            const saved=o.completed_stage===null;
+            const dir=saved?path.join(root,'saved-evaluation-opponents',o.model_sha256):
+                path.join(root,'curriculum-opponents','stage-'+String(o.completed_stage).padStart(3,'0'));
+            const stored=read(path.join(dir,saved?'snapshot.json':'identity.json'),4096);
             const model=path.join(dir,'model.onnx');
-            if(stored.completed_stage!==o.completed_stage||stored.step!==o.step||
+            if((saved?stored.schema_version!==1:stored.completed_stage!==o.completed_stage)||stored.step!==o.step||
                 stored.model_sha256!==o.model_sha256||fs.realpathSync(model)!==model||
                 !fs.statSync(model).isFile()||fileHash(model)!==o.model_sha256)
                 throw Error('Curriculum evaluation opponent bytes or boundary identity changed.');
@@ -1024,7 +1028,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     const expectedMatches=multiplier*(partitioned?
                         Math.floor(job.evaluation_matches/groupCount)+(shard<job.evaluation_matches%groupCount?1:0):
                         job.evaluation_matches);
-                    const seedIndex=job.curriculum_evaluation_context?.opponents[index].completed_stage??index;
+                    const row=job.curriculum_evaluation_context?.opponents[index];
+                    const seedIndex=row?row.completed_stage===null?
+                        65+parseInt(row.model_sha256.slice(0,8),16):row.completed_stage:index;
                     const expectedSeed=((job.evaluation_seed??job.seed)+131071+seedIndex*65537+
                         (partitioned?shard*104729:0))%2147483648;
                     if(group?.case!==label||group.opponent!==opponent||
@@ -1136,7 +1142,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     curriculum_evaluation_stage:{value:job.curriculum_evaluation_context.stage,unit:'count'},
                     curriculum_evaluation_opponents:{value:cases.length,unit:'count'},
                     ...Object.fromEntries(job.curriculum_evaluation_context.opponents.map((o,i)=>[
-                        'opponent_stage_'+o.completed_stage+'_win_rate',
+                        o.completed_stage===null?
+                            'opponent_checkpoint_'+o.step+'_'+o.model_sha256.slice(0,8)+'_win_rate':
+                            'opponent_stage_'+o.completed_stage+'_win_rate',
                         {value:data.cases[i].wins/data.cases[i].matches,unit:'ratio'},
                     ])),
                 }:{}),...Object.fromEntries([...shipTotals].flatMap(([name,row])=>[

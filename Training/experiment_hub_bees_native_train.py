@@ -1620,7 +1620,11 @@ def benchmark_partition(job: dict, index: int, shard=None):
     matches = job["evaluation_matches"]
     multiplier = evaluation_match_count(job) // matches
     if job.get("curriculum_evaluation_context"):
-        index = job["curriculum_evaluation_context"]["opponents"][index]["completed_stage"]
+        row = job["curriculum_evaluation_context"]["opponents"][index]
+        index = row["completed_stage"]
+        if index is None:
+            # Stable for each saved opponent as the pool grows.
+            index = 65 + int(row["model_sha256"][:8], 16)
     seed = (job.get("evaluation_seed", job["seed"]) + 131071 + index * 65537) % (2**31)
     if shard is None:
         return matches * multiplier, seed
@@ -1682,8 +1686,11 @@ def evaluation_opponent(job: dict, opponent: str) -> str:
         if job.get("curriculum_evaluation_context"):
             row = next(row for row in job["curriculum_evaluation_context"]["opponents"]
                        if row["model_sha256"] == sha)
-            return str(require_file(Path(job["output_root"]) / "curriculum-opponents" /
-                                    f"stage-{row['completed_stage']:03d}" / "model.onnx", sha))
+            root = Path(job["output_root"])
+            folder = (root / "saved-evaluation-opponents" / sha
+                      if row["completed_stage"] is None else
+                      root / "curriculum-opponents" / f"stage-{row['completed_stage']:03d}")
+            return str(require_file(folder / "model.onnx", sha))
         return str(require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha))
     return "scripted:" + opponent
 

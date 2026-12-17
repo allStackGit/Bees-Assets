@@ -86,6 +86,37 @@ def entries(root, verify=False):
     return rows
 
 
+def saved_evaluation_entries(root, verify=False):
+    """Explicitly retained ordinary checkpoints; never training opponents."""
+    archive = root.parent / "saved-evaluation-opponents"
+    if not archive.exists():
+        return []
+    if archive.is_symlink() or not archive.is_dir() or archive.resolve() != archive:
+        raise ValueError("Invalid saved evaluation opponent archive.")
+    rows = []
+    for directory in sorted(archive.iterdir()):
+        if directory.name.startswith("."):
+            continue
+        if not SHA.fullmatch(directory.name) or directory.is_symlink() or not directory.is_dir():
+            raise ValueError("Invalid saved evaluation opponent directory.")
+        row = read_json(directory / "snapshot.json", 4096)
+        if (set(row) != {"schema_version", "step", "model_sha256"} or
+                row["schema_version"] != 1 or row["model_sha256"] != directory.name or
+                type(row["step"]) is not int or row["step"] < 0):
+            raise ValueError("Invalid saved evaluation opponent identity.")
+        model = regular(directory / "model.onnx")
+        if model.stat().st_size < 1 or (verify and digest(model) != directory.name):
+            raise ValueError("Saved evaluation opponent model changed.")
+        rows.append({"completed_stage": None, "step": row["step"],
+                     "model_sha256": directory.name, "path": str(model)})
+    return rows
+
+
+def opponent_order(row):
+    stage = row["completed_stage"]
+    return (row["step"], -1 if stage is None else stage, row["model_sha256"])
+
+
 def validate_control(value, expected_limits):
     if not isinstance(value, dict) or set(value) != {"schema_version", *POOL_KEYS} or value["schema_version"] != 1:
         raise ValueError("Invalid curriculum opponent control.")
@@ -111,15 +142,16 @@ def selected(rows, control):
         return []
     # A skipped stage or identical export may have the same SHA. Treat it as
     # one opponent, keeping its latest boundary identity.
-    unique = {row["model_sha256"]: row for row in rows if row["model_sha256"] not in control["excluded"]}
-    eligible = sorted(unique.values(), key=lambda row: row["completed_stage"])
+    unique = {row["model_sha256"]: row for row in sorted(rows, key=opponent_order)
+              if row["model_sha256"] not in control["excluded"]}
+    eligible = sorted(unique.values(), key=opponent_order)
     pinned = set(control["pinned"])
     retained = [row for row in eligible if row["model_sha256"] in pinned]
     unpinned = [row for row in eligible if row["model_sha256"] not in pinned]
     remaining = control["limit"] - len(retained)
     if remaining > 0:
         retained.extend(unpinned[-remaining:])
-    return sorted(retained, key=lambda row: row["completed_stage"])
+    return sorted(retained, key=opponent_order)
 
 
 def initialize(root, job, initial_step):
@@ -150,6 +182,21 @@ def initialize(root, job, initial_step):
                     old = previous_control[name]
                     limit = old["limit"] if old_limits[name] == desired[name] else desired[name]
                     control[name] = {**old, "limit": limit}
+        if desired["evaluation"]:
+            saved = [row for row in saved_evaluation_entries(previous, verify=True)
+                     if row["step"] <= initial_step]
+            if saved:
+                destination = root / "saved-evaluation-opponents"
+                destination.mkdir(mode=0o700)
+                for row in saved:
+                    target = destination / row["model_sha256"]
+                    shutil.copytree(Path(row["path"]).parent, target)
+                    if digest(target / "model.onnx") != row["model_sha256"]:
+                        raise ValueError("Saved evaluation opponent changed during continuation.")
+            known = {row["model_sha256"] for row in entries(archive) + saved}
+            for key in ("pinned", "excluded"):
+                control["evaluation"][key] = [
+                    sha for sha in control["evaluation"][key] if sha in known]
     validate_control(control, desired)
     atomic_json(archive / "control.json", control)
     from bees_wan_transport import curriculum_stage_at
@@ -239,6 +286,7 @@ def freeze_evaluation_context(root, plan, expected_limits, step, directory):
         raise ValueError("Invalid active curriculum stage for evaluation.")
     controls = validate_control(read_json(root / "control.json"), expected_limits)
     available = [row for row in entries(root) if row["completed_stage"] < stage and row["step"] <= step]
+    available.extend(row for row in saved_evaluation_entries(root) if row["step"] <= step)
     opponents = selected(available, controls["evaluation"])
     if not opponents:
         raise ValueError("Automatic evaluation pool has no retained opponents.")
@@ -275,17 +323,20 @@ def effective_evaluation_job(job, directory, step, model_sha):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_POOL:
         raise ValueError("Invalid immutable curriculum evaluation pool.")
     archive = Path(job["output_root"]) / "curriculum-opponents"
-    known = {row["completed_stage"]: row for row in entries(archive)}
+    known = {(row["completed_stage"], row["step"], row["model_sha256"]): row
+             for row in entries(archive) + saved_evaluation_entries(archive)}
     seen = set()
     for row in rows:
         if (not isinstance(row, dict) or set(row) != {"completed_stage", "step", "model_sha256"} or
-                type(row["completed_stage"]) is not int or not 0 <= row["completed_stage"] < stage or
+                (row["completed_stage"] is not None and
+                 (type(row["completed_stage"]) is not int or not 0 <= row["completed_stage"] < stage)) or
                 type(row["step"]) is not int or not 0 <= row["step"] <= step or
+                not isinstance(row["model_sha256"], str) or not SHA.fullmatch(row["model_sha256"]) or
                 row["model_sha256"] in seen):
             raise ValueError("Invalid curriculum evaluation opponent identity.")
-        stored = known.get(row["completed_stage"])
-        if stored is None or any(stored[key] != row[key] for key in row):
-            raise ValueError("Curriculum evaluation opponent is not an archived boundary model.")
+        stored = known.get((row["completed_stage"], row["step"], row["model_sha256"]))
+        if stored is None:
+            raise ValueError("Curriculum evaluation opponent is not an archived model.")
         if digest(Path(stored["path"])) != row["model_sha256"]:
             raise ValueError("Curriculum evaluation opponent bytes changed.")
         seen.add(row["model_sha256"])
