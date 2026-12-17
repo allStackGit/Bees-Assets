@@ -10072,10 +10072,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(curriculumSummary)learningCell.append(recordHeading(curriculumSummary));
             const energyDetail=energyUsageDetail(j);
             if(energyDetail)learningCell.append(energyDetail);
-            if(j.project_id==='bees_native'&&j.assigned_machine_id&&!j.evaluation_history_only)
-                learningCell.append(button('Save evaluation opponent',()=>openSavedEvaluationCheckpointDialog(j)));
-            if(j.project_id==='bees_native'&&(j.frozen_parameters?.curriculum_training_opponents||j.frozen_parameters?.curriculum_evaluation_opponents))
-                learningCell.append(button('Manage curriculum opponents',()=>openCurriculumOpponentDialog(j)));
+            appendBeesOpponentControls(learningCell,j);
             const fullLearning=learningSummary(j)+evaluation+availability+regressionText;
             if(fullLearning&&fullLearning!=='—')
                 learningCell.append(recordDetail('job-progress:'+j.id,
@@ -11007,7 +11004,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 (j.capacity_released_at?' · capacity released':'')+
                 (['finished','stopped','failed','unverified'].includes(j.status)&&
                     j.execution_diagnostic?' · '+j.execution_diagnostic:''));
-            cell(tr,[hubBeesCurriculumSummary(j,progress?.steps_completed),learningSummary(j)].filter(Boolean).join(' · '));
+            const learningCell=cell(tr,[hubBeesCurriculumSummary(j,progress?.steps_completed),learningSummary(j)].filter(Boolean).join(' · '));
+            appendBeesOpponentControls(learningCell,j);
             cell(tr,progress?.source_modified_at
                 ?new Date(progress.source_modified_at).toLocaleString():'—');
             const final=j.final_resource_usage;
@@ -13031,6 +13029,15 @@ document.addEventListener('DOMContentLoaded', () => {
         document.body.append(dialog);dialog.showModal();
     }
 
+    function appendBeesOpponentControls(cell,job) {
+        if(job.project_id!=='bees_native'||!job.assigned_machine_id||job.evaluation_history_only)return;
+        const controls=document.createElement('div');
+        controls.className='hub-controls';
+        controls.append(button('Save evaluation opponent',()=>openSavedEvaluationCheckpointDialog(job)));
+        if(job.frozen_parameters?.curriculum_training_opponents||job.frozen_parameters?.curriculum_evaluation_opponents)
+            controls.append(button('Manage curriculum opponents',()=>openCurriculumOpponentDialog(job)));
+        cell.append(controls);
+    }
     function openSavedEvaluationCheckpointDialog(job) {
         const dialog=document.createElement('dialog');
         const heading=document.createElement('h3');
