@@ -2027,6 +2027,29 @@ def _release_scatter_read_lease(fd):
     os.close(fd)
 
 
+def collector_backing_valid(fd, info):
+    """Sealed memfds, or anonymous disk overflow owned by this local job."""
+    import errno,fcntl,os,stat
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid():
+        return False
+    seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
+    try:
+        if fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals==seals:
+            return True
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL,errno.ENOTTY,errno.EOPNOTSUPP):
+            raise
+    root = os.environ.get("BEES_LOCAL_EXPERIENCE_SPILL_ROOT")
+    if not root or info.st_nlink or stat.S_IMODE(info.st_mode)!=0o600:
+        return False
+    target = os.readlink(f"/proc/self/fd/{fd}")
+    if not target.endswith(" (deleted)"):
+        return False
+    path = target[:-10]
+    return (os.path.dirname(path)==os.path.realpath(root)
+            and os.path.basename(path).startswith(("bees-experience-","#")))
+
+
 class CollectorSharedStorage:
     """Fixed reusable backing slots, plus a bounded-size spill allocation.
 
@@ -2061,6 +2084,20 @@ class CollectorSharedStorage:
         self.reusable = reusable
         self.numeric_rewards = numeric_rewards
         self.small_scatter_extents = small_scatter_extents
+        self.spill_root = None
+        self.spill_memory = None
+        self.disk_spills = 0
+        self.disk_spill_bytes = 0
+        self._last_trim = 0.0
+        if reusable:
+            import os
+            root = os.environ.get("BEES_LOCAL_EXPERIENCE_SPILL_ROOT")
+            if root:
+                from bees_runtime_capacity import ExperiencePoolMemory
+                self.spill_root = os.path.realpath(root)
+                self.spill_memory = ExperiencePoolMemory.create()
+                if self.spill_memory is None:
+                    raise RuntimeError("Local experience memory budget unavailable.")
         # Reserve the fixed backing files once at session startup. Linux
         # memfd pages are committed on first write, not all at ftruncate.
         for _ in range(self.SLOT_COUNT if reusable else 0):
@@ -2117,9 +2154,70 @@ class CollectorSharedStorage:
             os.close(fd)
             raise
 
+    def _disk_file(self, size):
+        """Reclaimable overflow; the last mapping/FD release deletes the file."""
+        import os,tempfile
+        try:
+            from pathlib import Path
+            root = Path(self.spill_root)
+            mounts = []
+            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+                left,right = line.split(" - ",1)
+                name = left.split()[4]
+                for escaped,char in ((r"\040"," "),(r"\011","\t"),
+                                     (r"\012","\n"),(r"\134","\\")):
+                    name = name.replace(escaped,char)
+                mount = Path(name)
+                if root==mount or mount in root.parents:
+                    mounts.append((len(mount.parts),right.split()[0]))
+            if not mounts or max(mounts)[1] in ("tmpfs","ramfs","hugetlbfs"):
+                raise OSError("Experience overflow requires disk-backed storage.")
+            space = os.statvfs(root)
+            reserve = max(1024**3,space.f_blocks*space.f_frsize//20)
+            if space.f_bavail*space.f_frsize < size+reserve:
+                raise OSError("Insufficient disk headroom for experience overflow.")
+            with tempfile.TemporaryFile(prefix="bees-experience-",dir=root) as stream:
+                os.fchmod(stream.fileno(),0o600)
+                # Reserve disk blocks up front, not during a Unity mmap write.
+                os.posix_fallocate(stream.fileno(),0,size)
+                if not collector_backing_valid(stream.fileno(),os.fstat(stream.fileno())):
+                    raise OSError("Invalid anonymous experience overflow backing.")
+                fd = os.dup(stream.fileno())
+            self.disk_spills += 1
+            self.disk_spill_bytes += size
+            return fd
+        except (OSError,ValueError) as exc:
+            # Never replace a failed pressure spill with anonymous RAM.
+            raise RuntimeError("Cannot allocate local experience overflow: "+str(exc)) from exc
+
+    def _trim_idle(self):
+        """Decommit only slots with neither sender views nor a receiver lease."""
+        import fcntl,mmap,time
+        now = time.monotonic()
+        if now-self._last_trim<0.25 or not hasattr(mmap,"MADV_REMOVE"):
+            return
+        self._last_trim = now
+        for fd in self.idle:
+            if fd in self.quarantined:
+                continue
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            try:
+                self.fixed_mappings[fd].madvise(mmap.MADV_REMOVE)
+            except (OSError,ValueError):
+                pass
+            finally:
+                fcntl.flock(fd,fcntl.LOCK_UN)
+
     def _new(self, size):
         import os,mmap,fcntl,ctypes,weakref
         size = max(self.SLAB_BYTES,(size+mmap.PAGESIZE-1)//mmap.PAGESIZE*mmap.PAGESIZE)
+        memory = self.spill_memory
+        pressure = memory is not None and memory.sample()<=2*memory.reserve+size
+        if pressure:
+            self._trim_idle()
         fd = None
         pooled = False
         if size == self.SLAB_BYTES:
@@ -2138,9 +2236,11 @@ class CollectorSharedStorage:
                 self.reuses += 1
                 break
         if fd is None:
-            fd = self._file(size)
+            fd = self._disk_file(size) if pressure else self._file(size)
             self.spills += 1
             self.large_spills += int(size>self.SLAB_BYTES)
+        if memory is not None and (pooled or not pressure):
+            memory.account_retained(size)
         try:
             if pooled:
                 # Persistent mmap owns the reserved address range.
@@ -2157,11 +2257,13 @@ class CollectorSharedStorage:
                              self.registry,self.lock,key,fd,self.idle,
                              self.closed,pooled).atexit = False
             return mapping
-        except BaseException:
+        except BaseException as exc:
             if pooled:
                 self.idle.append(fd)
             else:
                 os.close(fd)
+            if pressure and isinstance(exc,(OSError,MemoryError)):
+                raise RuntimeError("Cannot map local experience under memory pressure.") from exc
             raise
 
     def empty(self,shape,dtype):
@@ -2413,7 +2515,6 @@ class LocalScatterFrame:
                 or set(part[0] for part in descriptors)!=set(range(len(files)))):
             raise ValueError("Invalid local scatter trajectory extent.")
         mappings,paths = [],[]
-        seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
         registered = hasattr(conn,"borrow_extent")
         for length in files:
             if registered:
@@ -2424,9 +2525,7 @@ class LocalScatterFrame:
             fd = recv_handle(conn)
             try:
                 info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
-                        or info.st_size!=length
-                        or fcntl.fcntl(fd,fcntl.F_GET_SEALS)&seals!=seals):
+                if info.st_size!=length or not collector_backing_valid(fd,info):
                     raise ValueError("Invalid local scatter trajectory descriptor.")
                 # Receiver mutations must not alter the sender's immutable
                 # retry bytes. Private mappings share pages until written.

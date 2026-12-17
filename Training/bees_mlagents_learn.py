@@ -895,6 +895,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         idle_workers = [worker for worker in scheduling_workers
                         if not worker.waiting and slot_key(worker) not in pending
                         and worker.worker_id != retiring and worker.worker_id not in blocked]
+        admit_battles = getattr(self,"_bees_admit_battle_slots",None)
+        if admit_battles is not None:
+            idle_workers = admit_battles(idle_workers)
         if not idle_workers:
             return
 

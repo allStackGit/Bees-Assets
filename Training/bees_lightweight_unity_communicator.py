@@ -1362,6 +1362,7 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
             self.arena = arena
             self.boundary = None
             self.epoch = 0
+            self.at_battle_start = True
             self.waiting = True
             self.previous_step = EnvironmentStep.empty(self.worker_id)
             self.previous_all_action_info = {}
@@ -1391,6 +1392,9 @@ def create_manager(factory, options, count, timer_interval, *, arena_count=0, ob
                     or (previous is not None and boundary.sequence <= previous.sequence)):
                 raise UnityCommunicationException("Unexpected arena observation boundary.")
             self.boundary = boundary
+            self.at_battle_start = (previous is None or any(
+                name.startswith("Bees/FullTeamReturns/End/")
+                for name in response.payload.environment_stats))
             self._action_layout = None
             self.direct_behaviors.clear()
             self.waiting = False

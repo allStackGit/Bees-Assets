@@ -4876,6 +4876,8 @@ class BrokerClient:
                               collector_storage_pool_reuses_total=storage.reuses,
                               collector_storage_spills_total=storage.spills,
                               collector_storage_large_spills_total=storage.large_spills,
+                              collector_storage_disk_spills_total=storage.disk_spills,
+                              collector_storage_disk_spill_bytes_total=storage.disk_spill_bytes,
                               collector_storage_quarantined_slots=len(storage.quarantined),
                               collector_numeric_fallback_reasons=dict(storage.numeric_fallbacks),
                               collector_observation_retained_rows_total=storage.observation_retained_rows,
@@ -7364,6 +7366,11 @@ class ActorSession:
         from bees_wan_transport import supports_prepared_poca, supports_full_team_returns, is_current_self_play_behavior
 
         full_team_returns = "--bees-full-team-returns" in (options.env_settings.env_args or [])
+        if (full_team_returns and tagged == "1"
+                and self._experience_pool_memory is not None
+                and self.client._collector_shared_storage is not None
+                and self.client._collector_shared_storage.spill_memory is not None):
+            self.manager._bees_admit_battle_slots = self._admit_battle_slots
         manager_type = _compact_observation_manager_type(
             _full_team_agent_manager_type() if full_team_returns else AgentManager)
         if full_team_returns:
@@ -8170,6 +8177,24 @@ class ActorSession:
             return (self._pool_blocked_workers if self._experience_pool_memory is not None
                     else frozenset(self._upload_blocked_since))
 
+    def _admit_battle_slots(self, ready):
+        """Apply the RAM gate to battle admission, not battle completion."""
+        memory = self._experience_pool_memory
+        if memory.sample()>2*memory.reserve:
+            return ready
+        continuing = [slot for slot in ready if not slot.at_battle_start]
+        if continuing:
+            return continuing
+        pending = getattr(self.manager,"_bees_inference_workers",())
+        if any(slot.waiting or slot._bees_schedule_key in pending
+               or not getattr(slot,"at_battle_start",True)
+               for slot in self.manager._bees_scheduling_slots()):
+            return []
+        # A learner may require more completed steps to fill its PPO buffer.
+        # Keep one battle per collector eligible when no battle is active;
+        # pressure overflow is reclaimable, not another unbounded memfd.
+        return ready[:1]
+
     def _blocked_upload_workers(self):
         # The OS sample can involve filesystem reads. Never hold the
         # uploader's queue/accounting lock across them.
@@ -8188,7 +8213,8 @@ class ActorSession:
                 # uploads. Rotate the allowed workers by policy cycle so
                 # sustained partial throttling cannot strand an arena.
                 quarters = self._pool_supply_quarters
-                if pressure and self._upload_pending:
+                if (pressure and self._upload_pending
+                        and getattr(self.manager,"_bees_admit_battle_slots",None) is None):
                     quarters = 0
                 if quarters == 4:
                     self._pool_blocked_workers = frozenset()

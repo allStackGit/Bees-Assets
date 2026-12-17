@@ -376,7 +376,7 @@ class ActionMemory:
         return IndexedObservationRow(positions,values)
 
     def _indexed_chunk(self,arena,pid,fd,offset,token):
-        import fcntl
+        from bees_wan_transport import collector_backing_valid
         if not pid or not token or offset%64:
             raise ValueError("Invalid indexed observation extent.")
         key = (pid,fd,offset,token)
@@ -385,10 +385,8 @@ class ActionMemory:
             source = os.open(f"/proc/{pid}/fd/{fd}",os.O_RDONLY|os.O_CLOEXEC)
             try:
                 info = os.fstat(source)
-                seals = fcntl.F_SEAL_SEAL|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
-                        or offset+OBS_CHUNK_BYTES>info.st_size
-                        or fcntl.fcntl(source,fcntl.F_GET_SEALS)&seals!=seals):
+                if (offset+OBS_CHUNK_BYTES>info.st_size
+                        or not collector_backing_valid(source,info)):
                     raise ValueError("Invalid shared observation chunk backing.")
                 base = offset//mmap.PAGESIZE*mmap.PAGESIZE
                 delta = offset-base
