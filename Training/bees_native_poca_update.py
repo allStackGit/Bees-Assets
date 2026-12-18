@@ -142,7 +142,7 @@ def _normalize_update_advantages(policy, buffer, **options):
 
 
 def _sync_distributed_poca_agent_normalizer(optimizer, groupmate_counts, row_count):
-    """Give every distributed critic the full-buffer POCA agent-count scale."""
+    """Synchronize the critic's running maximum before distributed updates."""
     import numpy as np
     import torch
 
@@ -167,14 +167,9 @@ def _sync_distributed_poca_agent_normalizer(optimizer, groupmate_counts, row_cou
         raise RuntimeError(
             "distributed POCA needs one valid groupmate count per experience"
         )
-    candidate = current.new_tensor(
-        1 + (int(counts.max()) if counts.size else 0)
-    )
     with torch.no_grad():
-        current.copy_(torch.maximum(current, candidate))
         # The critic's running maximum is checkpoint state, not a gradient.
-        # Synchronize it before rank-local minibatch forwards can observe
-        # different agent-count scales.
+        # Keep its existing value aligned before processing new minibatches.
         if distributed.get_backend() == "gloo":
             synchronized = current.detach().to(device="cpu")
             distributed.all_reduce(
@@ -185,6 +180,7 @@ def _sync_distributed_poca_agent_normalizer(optimizer, groupmate_counts, row_cou
             distributed.all_reduce(
                 current, op=distributed.ReduceOp.MAX,
             )
+    return counts, current
 
 
 def native_poca_update_policy(self):
@@ -282,10 +278,10 @@ def _run_native_poca_update_policy(self):
     )
     batch_size = max(batch_size, self.policy.sequence_length)
     native_rank, native_workers = native_poca_distributed_context()
-    if (batch_size % native_workers != 0 or
-            batch_size // native_workers < self.policy.sequence_length):
+    if batch_size % (native_workers * self.policy.sequence_length) != 0:
         raise ValueError(
-            "Global native PPO minibatch cannot be divided among GPU learners"
+            "Global native PPO minibatch cannot be divided into whole "
+            "sequences for each GPU learner"
         )
     shard_batch_size = batch_size // native_workers
     update_started = time.perf_counter()
@@ -318,6 +314,7 @@ def _run_native_poca_update_policy(self):
             self.optimizer,
             update_buffer,
         )
+    distributed_normalizer = None
     if native_workers > 1:
         groupmate_counts = (
             tensor_cache["groupmate_counts"]
@@ -328,7 +325,7 @@ def _run_native_poca_update_policy(self):
                 buffer_length,
             )
         )
-        _sync_distributed_poca_agent_normalizer(
+        distributed_normalizer = _sync_distributed_poca_agent_normalizer(
             self.optimizer, groupmate_counts, buffer_length,
         )
     cache_built_at = time.perf_counter()
@@ -587,6 +584,19 @@ def _run_native_poca_update_policy(self):
             # shuffled sequence IDs without reordering their source storage.
             if tensor_cache is None and not native_update_buffer:
                 update_buffer.shuffle(sequence_length)
+                if distributed_normalizer is not None:
+                    # The legacy buffer shuffles its rows in place, unlike
+                    # the native indexed path. Read counts in that new order.
+                    shuffled_counts = _poca_groupmate_counts(
+                        self.policy, update_buffer, buffer_length,
+                    )
+                    if shuffled_counts is None:
+                        raise RuntimeError(
+                            "distributed POCA cannot read shuffled group counts"
+                        )
+                    distributed_normalizer = (
+                        shuffled_counts, distributed_normalizer[1],
+                    )
             else:
                 np.random.shuffle(epoch_order)
 
@@ -621,6 +631,23 @@ def _run_native_poca_update_policy(self):
                 )
 
             for offset_index, i in enumerate(offsets):
+                if distributed_normalizer is not None:
+                    # The single learner advances this maximum from the
+                    # current minibatch. Use the same global rows on every
+                    # rank before their separate critic forwards.
+                    import torch
+
+                    counts, current_max = distributed_normalizer
+                    global_start = i - native_rank * shard_sequences_per_batch
+                    global_sequences = epoch_order[
+                        global_start:global_start + sequences_per_batch
+                    ]
+                    global_rows = _native_poca_sequence_indices(
+                        global_sequences, sequence_length,
+                    )
+                    batch_max = 1 + int(counts[global_rows].max())
+                    with torch.no_grad():
+                        current_max.clamp_min_(batch_max)
                 completed_minibatches += 1
                 minibatch_started = (
                     time.perf_counter() if diagnostics_enabled else None
