@@ -69,11 +69,12 @@ def latest_job(root):
         try:
             job = json.loads(owned_regular(file).read_text())
             if (job.get("job_id") == file.parent.name and job.get("game_binary")
-                    and job.get("training_script") and job.get("curriculum")):
+                    and job.get("training_script") and
+                    (job.get("curriculum") or job.get("opponent_snapshot_interval"))):
                 return file.parent, job
         except (OSError, ValueError, AttributeError):
             continue
-    raise RuntimeError("No local Bees curriculum training jobs found in " + str(root))
+    raise RuntimeError("No local Bees automatic-opponent training jobs found in " + str(root))
 
 
 def owned_regular(file):
@@ -102,20 +103,42 @@ def boundary_identity(job_root, job, stage):
     return {**row, "job_id": job["job_id"]}, model
 
 
+def periodic_identity(job_root, job, step):
+    from bees_curriculum_opponents import read_json, SHA
+    if type(step) is not int or not 0 < step < 1000000000000:
+        raise ValueError("Invalid periodic checkpoint step.")
+    folder = job_root / "curriculum-opponents" / f"step-{step}"
+    row = read_json(owned_regular(folder / "identity.json"), 4096)
+    if (set(row) != {"completed_stage", "step", "model_sha256"} or
+            row["completed_stage"] is not None or row["step"] != step or
+            not isinstance(row["model_sha256"], str) or not SHA.fullmatch(row["model_sha256"])):
+        raise ValueError("Invalid periodic checkpoint identity.")
+    model = owned_regular(folder / "model.onnx")
+    if model.stat().st_size < 1:
+        raise ValueError("Empty periodic checkpoint model.")
+    return {**row, "job_id": job["job_id"]}, model
+
+
 def observation_checkpoints(root):
     try:
         job_root, job = latest_job(root)
     except RuntimeError:
         return []
     rows = []
-    for stage in range(1, len(job["curriculum"]["stages"]) + 1):
+    for stage in range(1, len((job.get("curriculum") or {}).get("stages", [])) + 1):
         try:
             row, _ = boundary_identity(job_root, job, stage)
         except (OSError, ValueError, KeyError, TypeError):
             # A removed or incomplete entry is not a selectable checkpoint.
             continue
         rows.append(row)
-    return rows
+    for folder in (job_root / "curriculum-opponents").glob("step-*"):
+        try:
+            row, _ = periodic_identity(job_root, job, int(folder.name[5:]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        rows.append(row)
+    return sorted(rows, key=lambda row: row["step"])
 
 
 def historical_snapshot(root, checkpoint):
@@ -125,9 +148,14 @@ def historical_snapshot(root, checkpoint):
         raise ValueError("Select a valid archived curriculum checkpoint.")
     job_root = root / "artifacts/bees_native" / checkpoint["job_id"]
     job = json.loads(owned_regular(job_root / "job.json").read_text())
-    if job.get("job_id") != checkpoint["job_id"] or not job.get("curriculum"):
+    if job.get("job_id") != checkpoint["job_id"]:
         raise ValueError("Historical observation job identity changed.")
-    row, model = boundary_identity(job_root, job, checkpoint["completed_stage"])
+    if checkpoint["completed_stage"] is None:
+        row, model = periodic_identity(job_root, job, checkpoint["step"])
+    else:
+        if not job.get("curriculum"):
+            raise ValueError("Historical observation curriculum unavailable.")
+        row, model = boundary_identity(job_root, job, checkpoint["completed_stage"])
     if row != checkpoint:
         raise ValueError("Historical observation checkpoint identity changed. Refresh the list.")
     return job, row, model
@@ -199,11 +227,15 @@ def prepare_snapshot(root, work, checkpoint=None, model_only=False):
         step, model, digest = latest_snapshot(job_root, job)
         # Derive the environment from the exported model's own step, not a
         # separately sampled progress file that can advance during export.
-        stage = max((index for index, row in enumerate(job["curriculum"]["stages"], 1)
+        stage = None
+    from bees_curriculum_opponents import opponent_plan
+    stages = opponent_plan(job)["stages"]
+    if stage is None:
+        stage = max((index for index, row in enumerate(stages, 1)
                      if row["start_step"] <= step), default=0)
-    if not 1 <= stage <= len(job["curriculum"]["stages"]):
-        raise RuntimeError("Selected job has no valid curriculum stage.")
-    scenario = job["curriculum"]["stages"][stage - 1]
+    if not 1 <= stage <= len(stages):
+        raise RuntimeError("Selected job has no valid environment.")
+    scenario = stages[stage - 1]
     shutil.copyfile(model, destination)
     with destination.open("rb") as stream:
         digest_state = hashlib.sha256()
@@ -212,7 +244,9 @@ def prepare_snapshot(root, work, checkpoint=None, model_only=False):
     if digest_state.hexdigest() != digest:
         raise RuntimeError("Observation model failed SHA-256 verification.")
 
-    source = f"Stage {stage} checkpoint" if checkpoint is not None else f"Latest snapshot (stage {stage})"
+    source = ("Periodic checkpoint" if checkpoint is not None and checkpoint["completed_stage"] is None
+              else f"Stage {stage} checkpoint" if checkpoint is not None
+              else f"Latest snapshot (stage {stage})" if job.get("curriculum") else "Latest snapshot")
     label = f"{source} | {step:,} steps"
     if model_only:
         print("Network 2 checkpoint:", step, "job:", job["job_id"], flush=True)

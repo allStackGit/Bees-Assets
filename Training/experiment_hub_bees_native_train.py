@@ -245,6 +245,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
     optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_opponent_environments", "evaluation_outcomes_only", "historical_opponents", "curriculum", "curriculum_training_opponents", "curriculum_evaluation_opponents",
+                     "opponent_snapshot_interval", "opponent_snapshot_on_stage_change",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
                      "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity", "metric_logging_mask", "wan_tailnet_host"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
@@ -401,9 +402,10 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         raise ValueError("Unsupported frozen post-training evaluation profile.")
     if type(job.get("evaluation_outcomes_only", False)) is not bool:
         raise ValueError("Invalid Bees evaluation outcome reporting preference.")
-    from bees_curriculum_opponents import evaluation_enabled, limits as validate_opponent_limits
+    from bees_curriculum_opponents import evaluation_enabled, limits as validate_opponent_limits, snapshot_schedule
+    snapshot_schedule(job)
     auto_evaluation = validate_opponent_limits(job)["evaluation"]
-    if auto_evaluation and (not job.get("curriculum") or not job.get("local_collectors") or
+    if auto_evaluation and (not job.get("local_collectors") or
             job["evaluation_profile"] != "design-v1" or not job.get("evaluation_schedule") or
             job["evaluation_schedule"].get("external") or job["evaluation_schedule"].get("stop_on_regression") or
             job["evaluation_schedule"].get("stop_min_trials") is not None):
@@ -445,9 +447,8 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             raise ValueError("Invalid frozen opponent evaluation environments.")
     auto_training = job.get("curriculum_training_opponents", 0)
     if (type(auto_training) is not int or not 0 <= auto_training <= 64 or
-            auto_training and (not job.get("curriculum") or not job.get("local_collectors") or
-                               job.get("historical_opponents"))):
-        raise ValueError("Automatic training opponents require a curriculum, isolated collectors and no manual pool.")
+            auto_training and (not job.get("local_collectors") or job.get("historical_opponents"))):
+        raise ValueError("Automatic training opponents require isolated collectors and no manual pool.")
     historical = job.get("historical_opponents", [])
     if not isinstance(historical, list) or len(historical) > 64:
         raise ValueError("Invalid frozen historical checkpoint pool.")
@@ -1687,9 +1688,14 @@ def evaluation_opponent(job: dict, opponent: str) -> str:
             row = next(row for row in job["curriculum_evaluation_context"]["opponents"]
                        if row["model_sha256"] == sha)
             root = Path(job["output_root"])
-            folder = (root / "saved-evaluation-opponents" / sha
-                      if row["completed_stage"] is None else
-                      root / "curriculum-opponents" / f"stage-{row['completed_stage']:03d}")
+            if row["completed_stage"] is None:
+                from bees_curriculum_opponents import read_json
+                periodic = root / "curriculum-opponents" / f"step-{row['step']}"
+                identity = periodic / "identity.json"
+                folder = (periodic if identity.exists() and read_json(identity, 4096) == row
+                          else root / "saved-evaluation-opponents" / sha)
+            else:
+                folder = root / "curriculum-opponents" / f"stage-{row['completed_stage']:03d}"
             return str(require_file(folder / "model.onnx", sha))
         return str(require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha))
     return "scripted:" + opponent
@@ -1969,7 +1975,7 @@ def main():
         if type(initial_step) is not int or initial_step<0 or initial_step>=job["max_steps"]:
             raise ValueError("Continuation maximum steps must exceed its verified parent checkpoint.")
     trainer=freeze_trainer(job,root)
-    from bees_curriculum_opponents import ENV as CURRICULUM_OPPONENT_ENV, enabled as auto_opponents_enabled, initialize as initialize_opponents, limits as opponent_limits
+    from bees_curriculum_opponents import ENV as CURRICULUM_OPPONENT_ENV, enabled as auto_opponents_enabled, initialize as initialize_opponents, limits as opponent_limits, opponent_plan
     curriculum_opponents = initialize_opponents(root, job, initial_step) if auto_opponents_enabled(job) else None
     collectors = job.get("local_collectors", 0)
     native_wan = job["schema_version"] == 3
@@ -2071,8 +2077,10 @@ def main():
     child_env.pop(CURRICULUM_OPPONENT_ENV, None)
     if curriculum_opponents is not None:
         child_env[CURRICULUM_OPPONENT_ENV] = json.dumps({
-            "root": str(curriculum_opponents), "curriculum": job["curriculum"],
+            "root": str(curriculum_opponents), "curriculum": opponent_plan(job),
             "limits": opponent_limits(job), "initial_step": initial_step,
+            "opponent_snapshot_interval": job.get("opponent_snapshot_interval", 0),
+            "opponent_snapshot_on_stage_change": job.get("opponent_snapshot_on_stage_change", 1),
         })
     # A random abstract Unix address is private to this Linux job's
     # process namespace; authenticated local collectors pass sealed FDs.

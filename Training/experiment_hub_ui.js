@@ -2145,7 +2145,7 @@ function approvedTinyBrainsProfiles(machines) {
                 const options=[new Option(prefix+'Latest network','')];
                 if(index===1)options.unshift(new Option(prefix+'Same as network 1','same'));
                 for(const [key,row] of [...checkpoints].reverse())
-                    options.push(new Option(prefix+'Stage '+row.completed_stage+' · '+row.step.toLocaleString()+' steps',key));
+                    options.push(new Option(prefix+(row.completed_stage===null?'Periodic checkpoint':'Stage '+row.completed_stage)+' · '+row.step.toLocaleString()+' steps',key));
                 if(previous&&previous!=='same'&&!checkpoints.has(previous))
                     options.push(new Option(prefix+'Selected checkpoint no longer available',previous));
                 select.replaceChildren(...options);
@@ -8933,7 +8933,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     loadedRevision=config.id+':'+config.revision;
                     save.disabled=false;
                     message.textContent=config.parameters.curriculum_training_opponents>0
-                        ?'Automatic curriculum pool is enabled (limit '+config.parameters.curriculum_training_opponents+'). Saving here switches back to manual selection.'
+                        ?'Automatic opponent pool is enabled (limit '+config.parameters.curriculum_training_opponents+'). Saving here switches back to manual selection.'
                         :choices.length?'Select checkpoints, then save a new Design revision.':
                         'No compatible verified checkpoints are available yet.';
                 }catch(error){if(id===serial)message.textContent=String(error.message||error);}
@@ -8995,7 +8995,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const frequency=numeric('hub-bees-suite-frequency',5,1,1000000);
             const reuse=select('hub-bees-suite-reuse');
             const mode=select('hub-bees-suite-mode');
-            mode.append(new Option('Manual frozen opponents','manual'),new Option('Automatic curriculum checkpoints','automatic'));
+            mode.append(new Option('Manual frozen opponents','manual'),new Option('Automatic opponent snapshots','automatic'));
             const limit=numeric('hub-bees-suite-limit',20,1,64);
             const inventoryMessage=document.createElement('p');
             inventoryMessage.className='muted';
@@ -9062,11 +9062,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     const automatic=mode.value==='automatic';
                     if(!config||(!automatic&&!source&&!previous))throw Error('Select a target and source Design.');
                     const maxOpponents=Number(limit.value);
-                    if(automatic&&(!config.parameters.curriculum||!Number.isSafeInteger(maxOpponents)||
+                    if(automatic&&(!(config.parameters.opponent_snapshot_interval>0||
+                        (config.parameters.opponent_snapshot_on_stage_change??1)===1&&config.parameters.curriculum)||!Number.isSafeInteger(maxOpponents)||
                         maxOpponents<1||maxOpponents>64||
                         !state.machines.some(m=>m.design_catalog?.bees_native?.curriculum_opponent_pools===true&&
                             m.design_catalog.bees_native.runtime_version===config.parameters.runtime_version)))
-                        throw Error('Automatic evaluation requires a curriculum, a current worker release, and a limit from 1 to 64.');
+                        throw Error('Automatic evaluation requires an enabled opponent snapshot schedule, a current worker release, and a limit from 1 to 64.');
                     if(!advertisedEvaluationSuites().has('bees_design_v1'))throw Error('Activate a current Bees worker release first.');
                     const definition=automatic?{environment_args:[],opponents:[],faction_balanced:true}:{...(previous?previous.parameters.evaluation_definition:{
                         environment_args:[...(source.parameters.environment_args||[])].filter(a=>!a.startsWith('--rl-scenario-seed')),
@@ -9090,7 +9091,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         evaluation_monitor:{suite_id:'bees_design_v1',min_trials:2*n*(automatic?1:definition.opponents.length),
                             every_n_checkpoints:every,include_baseline:true,include_final:true,
                             preferred_metrics:['bee_win_rate','human_win_rate','bee_win_count','human_win_count','bee_loss_count','human_loss_count','bee_draw_count','human_draw_count','bee_timeout_count','human_timeout_count']}});
-                    message.textContent='Saved revision '+saved.revision+(automatic?' with automatic curriculum evaluation opponents.':' with balanced Bee/Human checkpoint evaluations, including baseline and final.');
+                    message.textContent='Saved revision '+saved.revision+(automatic?' with automatic evaluation opponents.':' with balanced Bee/Human checkpoint evaluations, including baseline and final.');
                     await reload();
                 }catch(error){message.textContent=String(error.message||error);}
             }),message);
@@ -13035,7 +13036,7 @@ document.addEventListener('DOMContentLoaded', () => {
         controls.className='hub-controls';
         controls.append(button('Save evaluation opponent',()=>openSavedEvaluationCheckpointDialog(job)));
         if(job.frozen_parameters?.curriculum_training_opponents||job.frozen_parameters?.curriculum_evaluation_opponents)
-            controls.append(button('Manage curriculum opponents',()=>openCurriculumOpponentDialog(job)));
+            controls.append(button('Manage automatic opponents',()=>openCurriculumOpponentDialog(job)));
         cell.append(controls);
     }
     function openSavedEvaluationCheckpointDialog(job) {
@@ -13094,7 +13095,7 @@ document.addEventListener('DOMContentLoaded', () => {
         dialog.style.maxHeight='85vh';
         dialog.style.overflow='auto';
         const heading=document.createElement('h3');
-        heading.textContent='Curriculum opponents — '+hubJobLabel(job);
+        heading.textContent='Automatic opponents — '+hubJobLabel(job);
         const note=document.createElement('p');
         note.textContent='Retain the newest checkpoints up to each limit. Pin older models to protect them from eviction; exclude a model to remove it persistently. Checkpoints and completed evaluations are never deleted. Changes apply at the next policy publication or evaluation queue boundary.';
         const content=document.createElement('div'),message=document.createElement('p');
@@ -13118,7 +13119,7 @@ document.addEventListener('DOMContentLoaded', () => {
         function render(data) {
             snapshot=data;content.replaceChildren();
             const stage=document.createElement('p');
-            stage.textContent='Stage '+data.stage+' · boundary step '+data.step.toLocaleString();
+            stage.textContent='Stage '+data.stage+' · last snapshot/stage step '+data.step.toLocaleString();
             content.append(stage);
             const readers={};
             for(const name of ['training','evaluation']) {
@@ -13139,12 +13140,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 table.append(header);
                 const rows=[];
-                const unique=[...new Map(data.entries.filter(row=>name==='evaluation'||row.completed_stage!==null)
+                const unique=[...new Map(data.entries.filter(row=>name==='evaluation'||row.completed_stage!==null||row.periodic===true)
                     .map(row=>[row.model_sha256,row])).values()]
                     .sort((a,b)=>b.step-a.step||(b.completed_stage??-1)-(a.completed_stage??-1));
                 for(const row of unique) {
                     const tr=document.createElement('tr'),sha=row.model_sha256;
-                    for(const value of [row.completed_stage===null?'Saved checkpoint':
+                    for(const value of [row.periodic===true?'Periodic checkpoint':row.completed_stage===null?'Saved checkpoint':
                         row.completed_stage?'After stage '+row.completed_stage:'Initial policy',
                         row.step.toLocaleString(),sha.slice(0,12),pool.excluded.includes(sha)?'Excluded':
                         data.retained[name].includes(sha)?'Retained':'Archived']) {

@@ -103,7 +103,7 @@ function jobPath(artifacts,context) {
 function normalize(parameters,context,approved) {
     const allowed=new Set([
         'max_steps','envs','device','seed','hyperparameters','environment_args','curriculum',
-        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','batch_inference','checkpoint_interval',
+        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','opponent_snapshot_interval','opponent_snapshot_on_stage_change','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity',
     ]);
@@ -188,23 +188,30 @@ function normalize(parameters,context,approved) {
         !Number.isSafeInteger(matches)||matches<1||matches>100||
         !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647)
         throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
+    const snapshotInterval=parameters.opponent_snapshot_interval??0;
+    const snapshotBoundary=parameters.opponent_snapshot_on_stage_change??1;
+    const automaticSchedule=Boolean(snapshotInterval||snapshotBoundary&&curriculum);
+    if(!Number.isSafeInteger(snapshotInterval)||snapshotInterval<0||snapshotInterval>100000000000||
+        (snapshotInterval!==0&&snapshotInterval<1000)||![0,1].includes(snapshotBoundary)||
+        (snapshotInterval||snapshotBoundary!==1)&&!approved.periodic_opponents)
+        throw Error('Invalid or unsupported opponent snapshot schedule.');
     const evaluationDefinition=validateDefinition(parameters);
     const curriculumEvaluationOpponents=parameters.curriculum_evaluation_opponents??0;
-    if(curriculumEvaluationOpponents&&(!approved.curriculum_evaluation||!localCollectors))
+    if(curriculumEvaluationOpponents&&(!automaticSchedule||!approved.curriculum_evaluation||!localCollectors))
         throw Error('Activate a current isolated learner for automatic curriculum evaluations.');
     const historicalOpponents=validateHistoricalOpponents(parameters);
     const curriculumTrainingOpponents=parameters.curriculum_training_opponents??0;
     if(!Number.isSafeInteger(curriculumTrainingOpponents)||curriculumTrainingOpponents<0||curriculumTrainingOpponents>64||
-        curriculumTrainingOpponents&&(!curriculum||!approved.curriculum_opponents||!localCollectors||historicalOpponents.length||
+        curriculumTrainingOpponents&&(!automaticSchedule||!approved.curriculum_opponents||!localCollectors||historicalOpponents.length||
             (overrides.self_play_latest_ratio??approved.trainer_defaults.self_play_latest_ratio)>=1))
-        throw Error('Automatic curriculum training opponents require a current isolated learner, a curriculum, no manually selected opponents, and a base latest ratio below 100%.');
+        throw Error('Automatic curriculum training opponents require a current isolated learner, an enabled snapshot schedule, no manually selected opponents, and a base latest ratio below 100%.');
     if(historicalOpponents.length&&(!approved.historical_checkpoint_pool||!localCollectors))
         throw Error('Activate a current isolated Bees learner to use frozen historical checkpoints.');
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
     if(evaluationDefinition?.faction_balanced&&!approved.faction_evaluation)throw Error('Activate a faction-balanced evaluation-capable worker release.');
     return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,wanActorSlots,wanActorCapacity,interval,
         localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,historicalOpponents,curriculumTrainingOpponents,curriculumEvaluationOpponents,
-        environmentArgs:envArgs.slice(),curriculum,hyperparameters:{...overrides}};
+        snapshotInterval,snapshotBoundary,environmentArgs:envArgs.slice(),curriculum,hyperparameters:{...overrides}};
 }
 
 const DESIGN_FIELDS=Object.freeze([
@@ -439,12 +446,13 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const curriculumOpponents=curriculumSampling&&fs.existsSync(path.join(pinned.root,'bees_curriculum_opponents.py'))&&
         fs.readFileSync(runner,'utf8').includes('"curriculum_training_opponents"');
     const curriculumEvaluation=curriculumOpponents&&fs.readFileSync(runner,'utf8').includes('"curriculum_evaluation_opponents"');
+    const periodicOpponents=curriculumEvaluation&&fs.readFileSync(runner,'utf8').includes('"opponent_snapshot_interval"');
     const curriculumTransport=path.join(pinned.root,'bees_wan_transport.py');
     const compressedCurriculum=curriculumSampling&&fs.existsSync(curriculumTransport)&&
         fs.readFileSync(curriculumTransport,'utf8').includes('CURRICULUM_GZIP_PREFIX = "gzip:"');
     const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,faction_evaluation:factionEvaluation,
         compressed_curriculum:compressedCurriculum,curriculum_opponents:curriculumOpponents,
-        curriculum_evaluation:curriculumEvaluation,
+        curriculum_evaluation:curriculumEvaluation,periodic_opponents:periodicOpponents,
         curriculum_experience_sampling:curriculumSampling,
         local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
@@ -768,8 +776,12 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 (context.frozen_parameters?.evaluation_seed??context.frozen_parameters?.seed)||
             job.evaluation_matches!==(context.frozen_parameters?.evaluation_matches??8)||
             (job.curriculum_evaluation_opponents??0)!==(context.frozen_parameters?.curriculum_evaluation_opponents??0)||
-            job.curriculum_evaluation_opponents&&JSON.stringify(job.curriculum)!==JSON.stringify(
-                resolveCurriculum(context.frozen_parameters.environment_args??[],context.frozen_parameters.curriculum))||
+            (job.opponent_snapshot_interval??0)!==(context.frozen_parameters?.opponent_snapshot_interval??0)||
+            (job.opponent_snapshot_on_stage_change??1)!==(context.frozen_parameters?.opponent_snapshot_on_stage_change??1)||
+            job.curriculum_evaluation_opponents&&JSON.stringify(job.curriculum??null)!==JSON.stringify(
+                context.frozen_parameters.curriculum?resolveCurriculum(context.frozen_parameters.environment_args??[],context.frozen_parameters.curriculum):null)||
+            job.curriculum_evaluation_opponents&&!job.curriculum&&
+                JSON.stringify(job.environment_args)!==JSON.stringify(validateEnvironmentArgs(context.frozen_parameters.environment_args??[]))||
             (job.evaluation_profile==='design-v1'&&JSON.stringify(validateDefinition(job))!==
                 JSON.stringify(validateDefinition(context.frozen_parameters))))
             throw Error('Bees evaluation suite differs from its frozen job.');
@@ -812,12 +824,13 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         const identity=read(path.join(chosen.dir,'snapshot.json'),4096);
         const file=path.join(chosen.dir,'evaluation-context.json');
         const data=read(file,65536);
+        const stages=job.curriculum?.stages??[{start_step:0,environment_args:job.environment_args??[]}];
         if(identity.schema_version!==1||identity.model_sha256!==chosen.sha||identity.step!==chosen.step||
             identity.evaluation_context_sha256!==fileHash(file)||
             data.schema_version!==1||!Number.isSafeInteger(data.stage)||data.stage<1||
-            data.stage>job.curriculum.stages.length||
-            job.curriculum.stages[data.stage-1].start_step>chosen.step||
-            JSON.stringify(data.environment_args)!==JSON.stringify(job.curriculum.stages[data.stage-1].environment_args
+            data.stage>stages.length||
+            stages[data.stage-1].start_step>chosen.step||
+            JSON.stringify(data.environment_args)!==JSON.stringify(stages[data.stage-1].environment_args
                 .filter(arg=>!arg.toLowerCase().startsWith('--rl-scenario-seed')))||
             !Array.isArray(data.opponents)||data.opponents.length<1||data.opponents.length>64)
             throw Error('Curriculum evaluation snapshot differs from its frozen stage or identity.');
@@ -830,8 +843,12 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 !SHA.test(String(o.model_sha256||''))||seen.has(o.model_sha256))
                 throw Error('Invalid curriculum evaluation opponent.');
             seen.add(o.model_sha256);
-            const saved=o.completed_stage===null;
-            const dir=saved?path.join(root,'saved-evaluation-opponents',o.model_sha256):
+            const periodic=path.join(root,'curriculum-opponents','step-'+o.step);
+            const periodicRow=o.completed_stage===null&&fs.existsSync(path.join(periodic,'identity.json'))
+                ?read(path.join(periodic,'identity.json'),4096):null;
+            const isPeriodic=periodicRow&&periodicRow.model_sha256===o.model_sha256;
+            const saved=o.completed_stage===null&&!isPeriodic;
+            const dir=isPeriodic?periodic:saved?path.join(root,'saved-evaluation-opponents',o.model_sha256):
                 path.join(root,'curriculum-opponents','stage-'+String(o.completed_stage).padStart(3,'0'));
             const stored=read(path.join(dir,saved?'snapshot.json':'identity.json'),4096);
             const model=path.join(dir,'model.onnx');
@@ -888,8 +905,13 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 wan_release_sha256:approved.wan_release_sha256,
                 ...(tailnetHost?{wan_tailnet_host:tailnetHost,wan_broker_port:port}:{})}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(curriculumOpponents?[
-                {key:'curriculum_training_opponents',label:'Automatic curriculum training opponent limit (0 = manual)',
+                {key:'curriculum_training_opponents',label:'Automatic training opponent limit (0 = manual)',
                     section:'training',type:'integer',default:0,min:0,max:64},
+            ]:[]),...(periodicOpponents?[
+                {key:'opponent_snapshot_interval',label:'Opponent snapshot interval (steps; 0 = off)',
+                    section:'training',type:'integer',default:0,min:0,max:100000000000},
+                {key:'opponent_snapshot_on_stage_change',label:'Snapshot opponents on curriculum change (1 = on, 0 = off)',
+                    section:'training',type:'integer',default:1,min:0,max:1},
             ]:[]),...(localCollectorPipeline?[
                 {key:'local_collectors',label:'Local collector processes (-1 = automatic, 0 = inline)',
                     section:'environment',type:'integer',default:-1,min:-1,max:8},
@@ -1320,6 +1342,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 ...(frozen.historicalOpponents.length?{historical_opponents:frozen.historicalOpponents}:{}),
                 ...(frozen.curriculumTrainingOpponents?{curriculum_training_opponents:frozen.curriculumTrainingOpponents}:{}),
                 ...(frozen.curriculumEvaluationOpponents?{curriculum_evaluation_opponents:frozen.curriculumEvaluationOpponents}:{}),
+                ...(frozen.snapshotInterval?{opponent_snapshot_interval:frozen.snapshotInterval}:{}),
+                ...(frozen.snapshotBoundary!==1?{opponent_snapshot_on_stage_change:frozen.snapshotBoundary}:{}),
                 environment_args:frozen.environmentArgs,
                 metric_logging_mask:metricLoggingMask,
                 ...(frozen.curriculum?{curriculum:frozen.curriculum}:{}),

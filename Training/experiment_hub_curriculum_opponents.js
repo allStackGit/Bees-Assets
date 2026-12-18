@@ -217,21 +217,23 @@ function curriculumOpponentControl(hub,dataRoot,body,write=false) {
     const active=JSON.parse(regular(path.join(archive,'active-stage.json'),4096));
     if(!object(active,['stage','step'])||!Number.isSafeInteger(active.stage)||active.stage<1||active.stage>64||
         !Number.isSafeInteger(active.step)||active.step<0)throw Error('Invalid current curriculum stage.');
-    const entries=fs.readdirSync(archive).filter(name=>/^stage-[0-9]{3}$/.test(name)).sort().map(name=>{
+    const entries=fs.readdirSync(archive).filter(name=>/^(stage-[0-9]{3}|step-[0-9]{1,12})$/.test(name)).sort().map(name=>{
         const folder=directory(path.join(archive,name));
         const row=JSON.parse(regular(path.join(folder,'identity.json'),4096));
         const model=path.join(folder,'model.onnx'),stat=fs.lstatSync(model);
+        const periodic=name.startsWith('step-');
         if(!object(row,['completed_stage','step','model_sha256'])||
-            row.completed_stage!==Number(name.slice(6))||row.completed_stage>64||
+            (periodic?row.completed_stage!==null||row.step<1||name!=='step-'+row.step:
+                row.completed_stage!==Number(name.slice(6))||row.completed_stage>64)||
             !Number.isSafeInteger(row.step)||row.step<0||!SHA.test(row.model_sha256)||
             !stat.isFile()||stat.isSymbolicLink()||fs.realpathSync(model)!==model||stat.size<1)
             throw Error('Invalid archived curriculum checkpoint.');
-        return row;
-    });
+        return periodic?{...row,periodic:true}:row;
+    }).sort(opponentOrder);
     const saved=supportsSavedEvaluation(local)?savedEntries(jobRoot):[];
     const known={training:new Set(entries.map(r=>r.model_sha256)),
         evaluation:new Set([...entries,...saved].map(r=>r.model_sha256))};
-    const available=[...entries.filter(row=>row.completed_stage<active.stage&&row.step<=active.step),...saved];
+    const available=[...entries.filter(row=>(row.completed_stage===null||row.completed_stage<active.stage)&&row.step<=active.step),...saved];
     validate(controls,limits,known);
     if(write) {
         if(body.revision!==revision)throw Object.assign(Error('Pool controls changed. Refresh before saving.'),{status:409});
@@ -270,10 +272,10 @@ function observationCheckpoints(dataRoot) {
         try {
             job=JSON.parse(regular(path.join(jobRoot,'job.json'),4*1024*1024));
             if(job?.job_id!==id||!job.game_binary||!job.training_script||
-                !Array.isArray(job.curriculum?.stages))continue;
+                (!Array.isArray(job.curriculum?.stages)&&!job.opponent_snapshot_interval))continue;
         }catch {continue;}
         const checkpoints=[];
-        for(let stage=1;stage<=Math.min(64,job.curriculum.stages.length);stage++) {
+        for(let stage=1;stage<=Math.min(64,job.curriculum?.stages?.length??0);stage++) {
             try {
                 const folder=path.join(jobRoot,'curriculum-opponents',
                     'stage-'+String(stage).padStart(3,'0'));
@@ -286,7 +288,19 @@ function observationCheckpoints(dataRoot) {
                 checkpoints.push({...row,job_id:id});
             }catch { /* An unpublished or removed boundary is not selectable. */ }
         }
-        return {checkpoints};
+        const archive=path.join(jobRoot,'curriculum-opponents');
+        if(trustedRoot(archive))for(const name of fs.readdirSync(archive).filter(n=>/^step-[0-9]{1,12}$/.test(n))) {
+            try {
+                const folder=directory(path.join(archive,name));
+                const row=JSON.parse(regular(path.join(folder,'identity.json'),4096));
+                if(!object(row,['completed_stage','step','model_sha256'])||
+                    row.completed_stage!==null||!Number.isSafeInteger(row.step)||row.step<1||
+                    name!=='step-'+row.step||typeof row.model_sha256!=='string'||!SHA.test(row.model_sha256)||
+                    regularStat(path.join(folder,'model.onnx')).size<1)continue;
+                checkpoints.push({...row,job_id:id});
+            }catch { /* An unpublished or removed periodic checkpoint is not selectable. */ }
+        }
+        return {checkpoints:checkpoints.sort(opponentOrder)};
     }
     return {checkpoints:[]};
 }

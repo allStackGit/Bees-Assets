@@ -30,6 +30,26 @@ def limits(job):
     return result
 
 
+def snapshot_schedule(job):
+    interval = job.get("opponent_snapshot_interval", 0)
+    boundary = job.get("opponent_snapshot_on_stage_change", 1)
+    if (type(interval) is not int or not 0 <= interval <= 100000000000
+            or (interval and interval < 1000)
+            or type(boundary) is not int or boundary not in (0, 1)):
+        raise ValueError("Invalid opponent snapshot schedule.")
+    if enabled(job) and not (interval or (boundary and job.get("curriculum"))):
+        raise ValueError("Automatic opponents require a step interval or curriculum boundary snapshots.")
+    return interval, bool(boundary)
+
+
+def opponent_plan(job):
+    # Metadata only: a fixed environment is not a training curriculum.
+    return job.get("curriculum") or {"stages": [{
+        "index": 1, "start_step": 0, "end_step": job["max_steps"],
+        "environment_args": job.get("environment_args", []),
+    }]}
+
+
 def digest(path):
     result = hashlib.sha256()
     with path.open("rb") as stream:
@@ -83,7 +103,22 @@ def entries(root, verify=False):
         rows.append({**row, "path": str(model)})
     if any(b["step"] < a["step"] for a, b in zip(rows, rows[1:])):
         raise ValueError("Curriculum opponent chronology changed.")
-    return rows
+    for directory in sorted(root.glob("step-*")):
+        if (not re.fullmatch(r"step-[0-9]{1,12}", directory.name) or
+                directory.is_symlink() or not directory.is_dir()):
+            raise ValueError("Invalid periodic opponent directory.")
+        row = read_json(directory / "identity.json", 4096)
+        if (set(row) != {"completed_stage", "step", "model_sha256"} or
+                row["completed_stage"] is not None or type(row["step"]) is not int or
+                not 0 < row["step"] < 1000000000000 or
+                directory.name != f"step-{row['step']}" or
+                not isinstance(row["model_sha256"], str) or not SHA.fullmatch(row["model_sha256"])):
+            raise ValueError("Invalid periodic opponent identity.")
+        model = regular(directory / "model.onnx")
+        if verify and digest(model) != row["model_sha256"]:
+            raise ValueError("Periodic opponent model digest changed.")
+        rows.append({**row, "path": str(model)})
+    return sorted(rows, key=opponent_order)
 
 
 def saved_evaluation_entries(root, verify=False):
@@ -171,7 +206,7 @@ def initialize(root, job, initial_step):
             previous_control = validate_control(read_json(previous / "control.json"), old_limits)
             for row in entries(previous, verify=True):
                 if row["step"] > initial_step:
-                    raise ValueError("Parent curriculum opponent is newer than its continuation checkpoint.")
+                    continue
                 directory = Path(row["path"]).parent
                 destination = archive / directory.name
                 shutil.copytree(directory, destination)
@@ -182,6 +217,10 @@ def initialize(root, job, initial_step):
                     old = previous_control[name]
                     limit = old["limit"] if old_limits[name] == desired[name] else desired[name]
                     control[name] = {**old, "limit": limit}
+        known_training = {row["model_sha256"] for row in entries(archive)}
+        for key in ("pinned", "excluded"):
+            control["training"][key] = [
+                sha for sha in control["training"][key] if sha in known_training]
         if desired["evaluation"]:
             saved = [row for row in saved_evaluation_entries(previous, verify=True)
                      if row["step"] <= initial_step]
@@ -201,7 +240,7 @@ def initialize(root, job, initial_step):
     atomic_json(archive / "control.json", control)
     from bees_wan_transport import curriculum_stage_at
     atomic_json(archive / "active-stage.json", {
-        "stage": curriculum_stage_at(job["curriculum"], initial_step), "step": initial_step,
+        "stage": curriculum_stage_at(opponent_plan(job), initial_step), "step": initial_step,
     })
     return archive
 
@@ -212,6 +251,9 @@ class CurriculumOpponentPool:
         self.plan = config["curriculum"]
         self.limits = config["limits"]
         self.initial_step = config["initial_step"]
+        self.interval = config.get("opponent_snapshot_interval", 0)
+        self.boundary = bool(config.get("opponent_snapshot_on_stage_change", 1))
+        self.last_bucket = self.initial_step // self.interval if self.interval else 0
         from bees_wan_transport import curriculum_stage_at
         self.stage = curriculum_stage_at(self.plan, self.initial_step)
         self.rows = entries(self.root, verify=True)
@@ -225,7 +267,7 @@ class CurriculumOpponentPool:
         return selected(self.rows, self.control[name])
 
     def _capture(self, trainer, stage, step):
-        directory = self.root / f"stage-{stage:03d}"
+        directory = self.root / (f"step-{step}" if stage is None else f"stage-{stage:03d}")
         if directory.exists():
             return
         if getattr(trainer, "_bees_poca_update_future", None) is not None:
@@ -242,8 +284,8 @@ class CurriculumOpponentPool:
             atomic_json(temporary / "identity.json", row)
             temporary.rename(directory)
             self.rows.append({**row, "path": str(directory / "model.onnx")})
-            self.rows.sort(key=lambda row: row["completed_stage"])
-            print(f"[Bees curriculum] Frozen stage {stage} opponent {sha[:12]} at step {step}.", flush=True)
+            self.rows.sort(key=opponent_order)
+            print(f"[Bees opponents] Frozen {'periodic' if stage is None else f'stage {stage}'} opponent {sha[:12]} at step {step}.", flush=True)
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
@@ -254,23 +296,36 @@ class CurriculumOpponentPool:
         # A parent may stop on the boundary after its final optimizer drain.
         # Use that exact resumed policy for the missing boundary, not a future
         # policy or a fabricated checkpoint from a skipped stage.
-        if (self.stage > 1 and self.initial_step == self.plan["stages"][self.stage - 1]["start_step"]
-                and not any(row["completed_stage"] == self.stage - 1 for row in self.rows)):
+        if (self.boundary and self.stage > 1 and
+                self.initial_step == self.plan["stages"][self.stage - 1]["start_step"]
+                and not any(row["completed_stage"] == self.stage - 1 or
+                            row["step"] == self.initial_step for row in self.rows)):
             self._capture(trainer, self.stage - 1, int(trainer.get_step))
+        if (self.interval and self.initial_step and self.initial_step % self.interval == 0
+                and not any(row["step"] == self.initial_step for row in self.rows)):
+            self._capture(trainer, None, int(trainer.get_step))
 
     def completed_update(self, trainer):
         from bees_wan_transport import curriculum_stage_at
         step = int(trainer.get_step)
         stage = curriculum_stage_at(self.plan, step)
-        if stage <= self.stage:
-            return
-        # The preceding active stage owns this completed update. If one update
-        # crosses several tiny stages, do not invent intermediate policies.
-        self._capture(trainer, self.stage, step)
-        self.stage = stage
-        atomic_json(self.root / "active-stage.json", {"stage": stage, "step": step})
-        self.pending_stage = (stage, step)
-        return True
+        changed = stage > self.stage
+        bucket = step // self.interval if self.interval else 0
+        periodic = bucket > self.last_bucket
+        # A single completed optimizer update can satisfy both schedules.
+        # Never fabricate an intermediate model for a skipped threshold.
+        if changed and self.boundary:
+            self._capture(trainer, self.stage, step)
+        elif periodic and not any(row["step"] == step for row in self.rows):
+            self._capture(trainer, None, step)
+        if periodic:
+            self.last_bucket = bucket
+        if changed or periodic:
+            self.stage = stage
+            atomic_json(self.root / "active-stage.json", {"stage": stage, "step": step})
+        if changed:
+            self.pending_stage = (stage, step)
+        return changed
 
 
 def evaluation_enabled(job):
@@ -285,7 +340,9 @@ def freeze_evaluation_context(root, plan, expected_limits, step, directory):
             type(current["step"]) is not int or not 0 <= current["step"] <= step):
         raise ValueError("Invalid active curriculum stage for evaluation.")
     controls = validate_control(read_json(root / "control.json"), expected_limits)
-    available = [row for row in entries(root) if row["completed_stage"] < stage and row["step"] <= step]
+    available = [row for row in entries(root) if
+                 (row["completed_stage"] is None or row["completed_stage"] < stage)
+                 and row["step"] <= step]
     available.extend(row for row in saved_evaluation_entries(root) if row["step"] <= step)
     opponents = selected(available, controls["evaluation"])
     if not opponents:
@@ -313,7 +370,7 @@ def effective_evaluation_job(job, directory, step, model_sha):
         raise ValueError("Immutable curriculum evaluation context changed.")
     context = read_json(file)
     stage = context.get("stage")
-    plan = job["curriculum"]
+    plan = opponent_plan(job)
     if (context.get("schema_version") != 1 or type(stage) is not int or
             not 1 <= stage <= len(plan["stages"]) or plan["stages"][stage - 1]["start_step"] > step or
             context.get("environment_args") != [arg for arg in plan["stages"][stage - 1]["environment_args"]
@@ -349,7 +406,7 @@ def evaluation_snapshot_identity(job, directory, step, model_sha):
     identity = {"schema_version": 1, "step": step, "model_sha256": model_sha}
     if evaluation_enabled(job):
         identity["evaluation_context_sha256"] = freeze_evaluation_context(
-            Path(job["output_root"]) / "curriculum-opponents", job["curriculum"],
+            Path(job["output_root"]) / "curriculum-opponents", opponent_plan(job),
             limits(job), step, directory)
     atomic_json(directory / "snapshot.json", identity)
     return identity

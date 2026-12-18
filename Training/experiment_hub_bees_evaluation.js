@@ -33,11 +33,13 @@ function validateDefinition(parameters) {
     if(!Number.isSafeInteger(auto)||auto<0||auto>64)
         throw Error('Automatic curriculum evaluation limit must be 0–64.');
     if(auto) {
-        if(parameters.evaluation_profile!=='design-v1'||!parameters.curriculum||
+        if(parameters.evaluation_profile!=='design-v1'||
+            !(parameters.opponent_snapshot_interval>0||
+                (parameters.opponent_snapshot_on_stage_change??1)===1&&parameters.curriculum)||
             !value||Object.keys(value).sort().join(',')!=='environment_args,faction_balanced,opponents'||
             !Array.isArray(value.environment_args)||value.environment_args.length||
             !Array.isArray(value.opponents)||value.opponents.length||value.faction_balanced!==true)
-            throw Error('Automatic curriculum evaluation requires a curriculum and no manual evaluation environment or opponents.');
+            throw Error('Automatic evaluation requires an enabled opponent snapshot schedule and no manual evaluation environment or opponents.');
         return {environment_args:[],opponents:[],faction_balanced:true};
     }
     if(parameters.evaluation_profile!=='design-v1') {

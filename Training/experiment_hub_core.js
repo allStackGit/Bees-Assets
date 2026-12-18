@@ -63,6 +63,8 @@ function supportsJobRuntime(machine,job) {
             (!job.frozen_parameters?.curriculum||pinned?.curriculum_experience_sampling===true)&&
             (!job.frozen_parameters?.curriculum_training_opponents||pinned?.fields?.some(f=>f.key==='curriculum_training_opponents'))&&
             (!job.frozen_parameters?.curriculum_evaluation_opponents||pinned?.curriculum_opponent_pools===true)&&
+            (!(job.frozen_parameters?.opponent_snapshot_interval||job.frozen_parameters?.opponent_snapshot_on_stage_change===0)||
+                pinned?.fields?.some(f=>f.key==='opponent_snapshot_interval'))&&
             (!job.frozen_parameters?.evaluation_definition?.faction_balanced||pinned?.faction_balanced_evaluation===true)&&
             (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
                 pinned?.fields?.some(field=>field.key==='local_collectors'))&&
@@ -633,7 +635,7 @@ function measuredBeesInference(parameters,resources,history,machineId=null) {
     // Never infer inference speed from GPU utilization percentages.
     const fields=['worker_payload_sha256','runtime_version','trainer_sha256',
         'hyperparameters','environment_args','seed','max_steps','checkpoint_interval',
-        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents',
+        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','opponent_snapshot_interval','opponent_snapshot_on_stage_change',
         'local_collectors','envs','auto_envs','max_policy_lag','wan_actors','batch_inference'];
     const byHost=new Map();
     for(const job of history) {
@@ -746,7 +748,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
         'environment_args','curriculum','worker_sha256','trainer_sha256','runtime_version',
-        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','batch_inference','checkpoint_interval',
+        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','curriculum_training_opponents','curriculum_evaluation_opponents','opponent_snapshot_interval','opponent_snapshot_on_stage_change','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
@@ -811,14 +813,20 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         if(!local)
             throw Error('Bees curriculum requires isolated collectors (automatic or explicit).');
     }
+    const snapshotInterval=parameters.opponent_snapshot_interval??0;
+    const snapshotBoundary=parameters.opponent_snapshot_on_stage_change??1;
+    if(!Number.isSafeInteger(snapshotInterval)||snapshotInterval<0||snapshotInterval>100000000000||
+        (snapshotInterval!==0&&snapshotInterval<1000)||![0,1].includes(snapshotBoundary))
+        throw Error('Invalid opponent snapshot schedule.');
+    const automaticSchedule=Boolean(snapshotInterval||snapshotBoundary&&parameters.curriculum);
     validateBeesEvaluation(parameters);
-    if(parameters.curriculum_evaluation_opponents&&!local)
+    if(parameters.curriculum_evaluation_opponents&&(!local||!automaticSchedule))
         throw Error('Automatic curriculum evaluation requires isolated collectors.');
     const autoTraining=parameters.curriculum_training_opponents??0;
     if(!Number.isSafeInteger(autoTraining)||autoTraining<0||autoTraining>64||
-        autoTraining&&(!parameters.curriculum||!local||parameters.historical_opponents?.length||
+        autoTraining&&(!automaticSchedule||!local||parameters.historical_opponents?.length||
             parameters.hyperparameters?.self_play_latest_ratio===1))
-        throw Error('Automatic curriculum training opponents need a curriculum, isolated collectors, no manual pool, and historical controller roles.');
+        throw Error('Automatic training opponents need an enabled snapshot schedule, isolated collectors, no manual pool, and historical controller roles.');
     if(validateHistoricalOpponents(parameters).length&&!local)
         throw Error('Frozen historical opponents require isolated local collectors.');
     beesTrainerSettings.validate(parameters.hyperparameters??{});

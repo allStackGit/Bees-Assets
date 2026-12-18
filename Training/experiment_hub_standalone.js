@@ -440,8 +440,8 @@ function validObserveCheckpoint(row) {
     return row&&typeof row==='object'&&!Array.isArray(row)&&
         Object.keys(row).sort().join(',')==='completed_stage,job_id,model_sha256,step'&&
         typeof row.job_id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.job_id)&&
-        Number.isSafeInteger(row.completed_stage)&&row.completed_stage>=1&&row.completed_stage<=64&&
-        Number.isSafeInteger(row.step)&&row.step>=0&&
+        (row.completed_stage===null||Number.isSafeInteger(row.completed_stage)&&row.completed_stage>=1&&row.completed_stage<=64)&&
+        Number.isSafeInteger(row.step)&&row.step>=(row.completed_stage===null?1:0)&&
         typeof row.model_sha256==='string'&&/^[a-f0-9]{64}$/.test(row.model_sha256);
 }
 
