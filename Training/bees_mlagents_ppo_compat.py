@@ -2628,7 +2628,10 @@ def _poca_compact_group_action_cache(chunks,size,counts,*,staged=None,first=0):
                 staged.group_lookup[:,first:first+size].fill(0)
             staged.group_valid[first:first+size] = True
             return True
-        lookup_rows = staged.group_lookup[:maximum,first:first+size]
+        # A later cohort may expose the entire retained lookup width. Pad
+        # every reserved column, including positions above this cohort's
+        # maximum, so recycled storage cannot expose prior-update action IDs.
+        lookup_rows = staged.group_lookup[:,first:first+size]
         lookup = lookup_rows[:,:,0]
         continuous,discrete = staged.group_tables
     jobs = []
