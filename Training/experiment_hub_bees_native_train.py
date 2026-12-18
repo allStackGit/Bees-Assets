@@ -2516,9 +2516,9 @@ def main():
                 initial_density=max(1,job["num_envs"]//collectors)
                 local_arenas_per_process=min(8,initial_density)
                 if initial_density>=4 and cpu_budget>=4*collectors:
-                    local_arenas_per_process=min(8,initial_density)
+                    local_arenas_per_process=8
                     if cpu_budget>=max(32,8*collectors):
-                        local_arenas_per_process=min(16,initial_density)
+                        local_arenas_per_process=16
             elif shared_gpu and os.environ.get("BEES_TAGGED_ARENA_TRANSPORT", "1") == "1":
                 # Fixed jobs specify the number of independent arenas,
                 # not the number of OS processes. Preserve that exact
@@ -2539,7 +2539,7 @@ def main():
         if not 1<=local_arenas_per_process<=16:
             raise ValueError("Local Unity arena group must be between 1 and 16.")
         if job.get("auto_envs"):
-            initial_processes=max(collectors,job["num_envs"]//local_arenas_per_process)
+            initial_processes=max(collectors,math.ceil(job["num_envs"]/local_arenas_per_process))
             retained = (population_override if population_override is not None else
                         continuation_population(local_arenas_per_process))
             if retained is not None:

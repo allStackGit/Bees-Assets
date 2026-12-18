@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using Newtonsoft.Json;
 using Unity.MLAgents;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -84,6 +85,7 @@ internal static class RlOneVsOneTrainingBootstrap
     [Serializable]
     private sealed class CurriculumSelfPlay
     {
+        [JsonProperty(Required = Required.Always)]
         public float latest_ratio;
     }
 
@@ -212,7 +214,9 @@ internal static class RlOneVsOneTrainingBootstrap
         {
             return;
         }
-        CurriculumDefinition plan = JsonUtility.FromJson<CurriculumDefinition>(
+        // An omitted self_play is an inherited ratio, not a zero-valued override.
+        // Unity's inline serializer can materialize missing nested classes.
+        CurriculumDefinition plan = JsonConvert.DeserializeObject<CurriculumDefinition>(
             DecodeCurriculumArgument(encoded));
         if (plan == null || plan.stages == null || plan.stages.Length < 1 ||
             plan.stages.Length > 64 || plan.initial_stage < 1 || plan.initial_stage > plan.stages.Length ||
