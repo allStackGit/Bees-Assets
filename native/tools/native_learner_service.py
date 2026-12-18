@@ -73,6 +73,7 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
             self._respond(2, str(error))
             return
 
+        failed = False
         try:
             if log_path is None:
                 self.server.train_capture(argv)
@@ -82,9 +83,11 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
         except SystemExit as error:
             clear_resident_learner()
             code = error.code if type(error.code) is int else int(error.code is not None)
-            response = code, "resident learner exited during the round"
+            failed = True
+            response = code or 1, "resident learner exited during the round"
         except BaseException as error:
             clear_resident_learner()
+            failed = True
             if log_path is not None:
                 try:
                     with open(log_path, "a", encoding="utf-8") as failed_log:
@@ -97,6 +100,11 @@ class _LearnerHandler(socketserver.StreamRequestHandler):
         else:
             response = 0, None
         self._respond(*response)
+        if failed:
+            # A failed update can leave device state partially advanced or
+            # the accelerator context unusable. Exit after replying so the
+            # session can restore a fresh learner from its durable checkpoint.
+            raise SystemExit(1)
 
     def _respond(self, returncode, error=None):
         response = {"returncode": returncode}
