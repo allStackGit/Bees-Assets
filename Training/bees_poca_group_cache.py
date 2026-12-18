@@ -162,6 +162,11 @@ def _build_poca_group_obs_cache(
         dedup_index_bytes = (
             (size + actual_members) * 64 + actual_members * 8
         ) * np.dtype(np.intp).itemsize
+        # Shared team projections retain one integer per member and a
+        # reference to each distinct team snapshot during packing.
+        dedup_index_bytes += (size + actual_members) * (
+            np.dtype(np.int32).itemsize + 2 * np.dtype(np.intp).itemsize
+        )
         if lookup_bytes + source_bytes + dedup_index_bytes >= packed_limit:
             return _PocaRaggedGroupObs(fields)
         unique_sources = np.empty(actual_members, dtype=np.int64)
@@ -211,8 +216,7 @@ def _build_poca_group_obs_cache(
         unique_candidates = {}
         focal_to_unique = {}
         group_identity = {}
-        position_lookups = []
-        input_rows = 0
+        input_rows = actual_members
 
         def source_row(source_code):
             if source_code < 0:
@@ -238,8 +242,6 @@ def _build_poca_group_obs_cache(
             return unique_index
 
         def intern_group_row(row, source):
-            nonlocal input_rows
-            input_rows += 1
             # Captured group rows often reference the same immutable array.
             # Keep the array alive with the index so object IDs cannot be reused
             # during this cache build. Other inputs still use bitwise equality.
@@ -280,22 +282,52 @@ def _build_poca_group_obs_cache(
             add_candidate(unique_candidates, key, unique_index, unique_bits)
             return unique_index
 
-        for position in range(max_groupmates):
-            source_rows = np.flatnonzero(counts > position).astype(
-                np.int64,
-                copy=False,
-            )
-            if source_rows.size == 0:
-                position_lookups.append(None)
+        lookups = np.full((max_groupmates, size), -1, dtype=np.int32)
+        shared_groups = {}
+        for source_index, count in enumerate(counts):
+            count = int(count)
+            if not count:
                 continue
-            lookup = np.full(size, -1, dtype=np.int32)
-            for source_index in source_rows:
-                row = field[int(source_index)][position]
-                lookup[int(source_index)] = intern_group_row(
-                    row,
-                    ("group", int(source_index), int(position)),
-                )
-            position_lookups.append(lookup)
+            column = field[source_index]
+            projection = getattr(column, "shared_observation_rows", None)
+            shared = projection() if callable(projection) else None
+            if shared is None:
+                for position in range(count):
+                    lookups[position, source_index] = intern_group_row(
+                        column[position], ("group", source_index, position),
+                    )
+                continue
+
+            rows, excluded = shared
+            if len(rows) != count + 1 or not 0 <= excluded < len(rows):
+                raise ValueError("invalid shared native POCA group projection")
+            key = id(rows)
+            group = shared_groups.get(key)
+            if group is None:
+                indices = np.full(len(rows), -1, dtype=np.int32)
+                group = [rows, indices, excluded]
+                shared_groups[key] = group
+                for member in range(len(rows)):
+                    if member == excluded:
+                        continue
+                    position = member if member < excluded else member - 1
+                    indices[member] = intern_group_row(
+                        rows.observation_at(member), ("group", source_index, position),
+                    )
+            else:
+                _, indices, missing = group
+                # The first focal row omitted one member. Resolve it once
+                # when another focal row includes that member.
+                if missing is not None and missing != excluded:
+                    position = missing if missing < excluded else missing - 1
+                    indices[missing] = intern_group_row(
+                        rows.observation_at(missing), ("group", source_index, position),
+                    )
+                    group[2] = None
+            lookups[:excluded, source_index] = indices[:excluded]
+            lookups[excluded:count, source_index] = indices[excluded + 1:]
+        del shared_groups
+        position_lookups = [lookups[position] for position in range(max_groupmates)]
 
         unique_rows = unique_count
         # When every group row already exists in the focal tensor, keep a

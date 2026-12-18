@@ -307,6 +307,9 @@ class NativeGroupStatusRows:
         self._zero_rewards = None
         self._finite_rewards = None
 
+    def observation_at(self, index):
+        return self._entries[index][1].obs
+
     def __len__(self):
         return len(self._entries)
 
@@ -376,6 +379,11 @@ class NativeGroupStatusView:
         return (isinstance(self._entries, NativeGroupStatusRows) and
                 self._entries.rewards_are_finite_scalars())
 
+    def shared_observation_rows(self):
+        if not isinstance(self._entries, NativeGroupStatusRows):
+            return None
+        return self._entries, self._entries.index_of(self._excluded_agent_id)
+
     def __getitem__(self, index):
         from operator import index as integer_index
 
@@ -428,6 +436,11 @@ class NativeGroupStatusColumn(Sequence):
     def has_finite_scalar_rewards(self):
         return (self._column == "reward" and
                 self._statuses.rewards_are_finite_scalars())
+
+    def shared_observation_rows(self):
+        if self._column != "obs":
+            return None
+        return self._statuses.shared_observation_rows()
 
 
 class NativeGroupMembers:
