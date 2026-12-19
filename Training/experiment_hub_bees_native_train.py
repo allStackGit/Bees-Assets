@@ -788,14 +788,22 @@ class EventProgress:
         self.live_rate=None
         self.training_finished_at=None
         self.evaluation_started_at=None
+        self.optional_telemetry_errors=set()
 
     def _live_sample(self, name):
         filename=self.root/(name+".json")
         if not filename.exists():
             return None
-        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>(16384 if name.startswith("policy-lag-") or name in ("ppo-live","inference-live","overflow-inference-live") else 4096):
-            raise ValueError("Invalid local Bees learner telemetry file.")
-        data=json.loads(filename.read_text(encoding="utf-8"))
+        # Learner progress is a tiny fixed receipt. Diagnostics include
+        # per-objective and per-stage counters and can legitimately grow.
+        limit=4096 if name=="learner-live" else 65536
+        if filename.is_symlink() or not filename.is_file():
+            raise ValueError("Invalid local Bees learner telemetry file: "+name)
+        with filename.open("rb") as stream:
+            raw=stream.read(limit+1)
+        if len(raw)>limit:
+            raise ValueError("Oversized local Bees learner telemetry file: "+name)
+        data=json.loads(raw)
         if (not isinstance(data,dict) or data.get("schema_version")!=1 or
             data.get("job_id")!=self.job_id):
             raise ValueError("Bees learner telemetry identity changed.")
@@ -804,6 +812,20 @@ class EventProgress:
             not self.first-1 <= timestamp <= time.monotonic()+1):
             raise ValueError("Invalid Bees learner telemetry clock.")
         return data
+
+    def _optional_live_sample(self, name):
+        # Optional diagnostics cannot suspend authoritative step publication,
+        # memory sampling or adaptive capacity control.
+        try:
+            sample=self._live_sample(name)
+        except (OSError, ValueError) as error:
+            if name not in self.optional_telemetry_errors:
+                print(f"[Bees native Hub] Ignoring unavailable {name}: {error}",
+                      file=sys.stderr,flush=True)
+                self.optional_telemetry_errors.add(name)
+            return None
+        self.optional_telemetry_errors.discard(name)
+        return sample
 
     def poll(self):
         training=self.root/"results"/self.lineage_root_id
@@ -869,7 +891,7 @@ class EventProgress:
         if self.live_sample_at is not None:
             metrics["learner_progress_age_seconds"]={
                 "value":max(0,current-self.live_sample_at),"unit":"seconds"}
-        noise=self._live_sample("gradient-noise-live")
+        noise=self._optional_live_sample("gradient-noise-live")
         if noise is not None:
             for source in ("gradient_noise_sample_update", "gradient_noise_probe_rows",
                            "gradient_noise_probe_draws", "gradient_noise_minibatch_rows",
@@ -891,7 +913,7 @@ class EventProgress:
             metrics["gradient_noise_sample_age_seconds"]={
                 "value":max(0,current-noise["sampled_monotonic"]),"unit":"seconds"}
         for filename in ("policy-lag-broker-live","policy-lag-counts-live","policy-lag-probe-live"):
-            sample=self._live_sample(filename)
+            sample=self._optional_live_sample(filename)
             if sample is None:
                 continue
             for key,value in sample.items():
@@ -902,7 +924,7 @@ class EventProgress:
                 measurement=measured_metric(float(value),unit)
                 if measurement is not None:
                     metrics[key]=measurement
-        ppo=self._live_sample("ppo-live")
+        ppo=self._optional_live_sample("ppo-live")
         if ppo is not None:
             # Completed optimizer updates are authoritative even before the
             # next ML-Agents summary flush (including on terminal failure).
@@ -1059,7 +1081,7 @@ class EventProgress:
         # remains distinct, so the Hub need not infer bottlenecks from GPU busy.
         for filename,prefix in (("inference-live","shared_inference"),
                                 ("overflow-inference-live","overflow_inference")):
-            inference=self._live_sample(filename)
+            inference=self._optional_live_sample(filename)
             if inference is not None:
                 metrics[prefix+"_sample_age_seconds"]={
                     "value":max(0,current-inference["sampled_monotonic"]),"unit":"seconds"}
@@ -2513,12 +2535,14 @@ def main():
             # already exceeds available simulation CPU parallelism.
             local_arenas_per_process=1
             if shared_gpu and job.get("auto_envs"):
-                initial_density=max(1,job["num_envs"]//collectors)
-                local_arenas_per_process=min(8,initial_density)
-                if initial_density>=4 and cpu_budget>=4*collectors:
-                    local_arenas_per_process=8
-                    if cpu_budget>=max(32,8*collectors):
-                        local_arenas_per_process=16
+                # Start at the requested arena population, then measure
+                # higher capacity. Do not inflate a fresh job before the
+                # memory/throughput controller has its first sample.
+                ceiling=16 if cpu_budget>=max(32,8*collectors) else 8
+                arenas=job["num_envs"]
+                local_arenas_per_process=next(
+                    density for density in range(min(ceiling,arenas//collectors),0,-1)
+                    if arenas%density==0)
             elif shared_gpu and os.environ.get("BEES_TAGGED_ARENA_TRANSPORT", "1") == "1":
                 # Fixed jobs specify the number of independent arenas,
                 # not the number of OS processes. Preserve that exact
